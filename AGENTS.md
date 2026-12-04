@@ -26,6 +26,7 @@ Everything runs through [Task](https://taskfile.dev) (`taskfile.yaml`); run a `t
 | `task typos` | spellcheck |
 
 `task lint:fc` and `task test` are the gates; "done" means green there.
+From Linux, `task lint:fc` checks the macOS target through cargo-zigbuild without the default `local-whisper` feature, whose Metal build needs Apple's SDK; macOS checks its own target in full, and Linux only natively.
 
 On Linux the build links the system's GStreamer, which needs `libgstreamer1.0-dev` and `libgstreamer-plugins-base1.0-dev`.
 When Homebrew's `pkg-config` comes first on `PATH`, it resolves GLib from Homebrew and the binary loads two GLibs next to the system GStreamer, so build with `PKG_CONFIG=/usr/bin/pkg-config`.

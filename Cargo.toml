@@ -44,6 +44,14 @@ aggregate_targets = false
 # screenyap supports Linux and macOS only, so there is no Windows target.
 targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
 
+# GStreamer's build script looks for the target's system packages, which a foreign host does not
+# have, so Linux is checked and linted on Linux only; a build for it still fails loudly.
+[workspace.metadata.cargo-fc.target.'cfg(all(target_os = "linux", cross))'.subcommands.check]
+exclude_packages = { add = ["screenyap"] }
+
+[workspace.metadata.cargo-fc.target.'cfg(all(target_os = "linux", cross))'.subcommands.clippy]
+exclude_packages = { add = ["screenyap"] }
+
 [workspace.metadata.cargo-fc.subcommands.lint]
 # A warning on any target fails the lint run, while builds and tests keep warnings as warnings.
 pedantic = true

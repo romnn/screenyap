@@ -6,7 +6,16 @@
 
 mod audio;
 mod endpoint;
-mod local;
+
+cfg_select! {
+    feature = "local-whisper" => {
+        mod local;
+    }
+    _ => {
+        mod local_disabled;
+        use local_disabled as local;
+    }
+}
 
 use std::path::Path;
 use std::time::Duration;
@@ -79,7 +88,7 @@ impl Transcriber {
         if !self.endpoint.is_reachable().await {
             tracing::info!(
                 endpoint = %self.endpoint.describe(),
-                "nothing answers at the transcription endpoint; transcribing with the built-in engine"
+                "nothing answers at the transcription endpoint"
             );
             return local::transcribe(speech, &self.local_model).await;
         }

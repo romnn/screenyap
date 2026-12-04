@@ -25,6 +25,7 @@ Configuration in `config.toml`: `endpoint`, `model`, `api_key_env` and `local_mo
 
 ## Consequences
 
+The built-in engine is the default `local-whisper` cargo feature; a build without it reports the transcript as failed when the endpoint is unreachable.
 With Airtype running, screenyap never loads a model of its own.
 The first offline recording waits for a one-time model download.
 

@@ -9,9 +9,14 @@ readme.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+default = ["local-whisper"]
+# The built-in speech recognizer, the fallback when the transcription endpoint is unreachable.
+local-whisper = ["dep:clipy-local-stt"]
+
 [dependencies]
 clap = { version = "4.6.9", features = ["derive", "env"] }
-clipy-local-stt = { git = "https://github.com/clipy-recorder/clipy", rev = "c17dd8ddd707cd22c72a0b38d5e4bdb7342d0cb4", version = "0.1.0", default-features = false, features = ["whisper"] }
+clipy-local-stt = { git = "https://github.com/clipy-recorder/clipy", rev = "c17dd8ddd707cd22c72a0b38d5e4bdb7342d0cb4", version = "0.1.0", default-features = false, optional = true, features = ["whisper"] }
 color-eyre = "0.6.5"
 dirs = "7.0.0"
 futures-util = "0.3.34"
@@ -43,4 +48,16 @@ x11rb = { version = "0.14.0", features = ["shape", "randr", "image"] }
 zbus = "6.4.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-clipy-local-stt = { git = "https://github.com/clipy-recorder/clipy", rev = "c17dd8ddd707cd22c72a0b38d5e4bdb7342d0cb4", version = "0.1.0", default-features = false, features = ["whisper", "metal"] }
+clipy-local-stt = { git = "https://github.com/clipy-recorder/clipy", rev = "c17dd8ddd707cd22c72a0b38d5e4bdb7342d0cb4", version = "0.1.0", default-features = false, optional = true, features = ["whisper", "metal"] }
+
+[package.metadata.cargo-fc]
+# `default` is exactly `local-whisper`, so the rows with `default` cover it.
+exclude_features = ["local-whisper"]
+
+# whisper-rs-sys builds whisper.cpp through CMake, with Metal on macOS, which needs Apple's SDK,
+# so a check or lint of macOS from another OS leaves the built-in engine out.
+[package.metadata.cargo-fc.target.'cfg(all(target_os = "macos", cross))'.subcommands.check]
+exclude_features = { add = ["default"] }
+
+[package.metadata.cargo-fc.target.'cfg(all(target_os = "macos", cross))'.subcommands.clippy]
+exclude_features = { add = ["default"] }

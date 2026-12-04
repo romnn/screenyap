@@ -18,6 +18,7 @@ pub async fn transcribe(speech: Speech, model: &str) -> TranscriptOutcome {
             reason: format!("the endpoint cannot be reached and {model:?} is not a built-in model"),
         };
     };
+    tracing::info!(?model, "transcribing with the built-in engine");
     let transcribed =
         tokio::task::spawn_blocking(move || transcribe_blocking(&speech, model)).await;
     match transcribed {
