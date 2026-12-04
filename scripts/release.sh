@@ -34,7 +34,7 @@ done
 # The release is created once.
 # A rerun replaces the archives only while the release is a draft that a failed run left behind.
 # Once published, its archives are what users download, so they stay, and the cask takes its
-# hashes from the release's own checksums.
+# hashes from the digests GitHub computed for them.
 draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null || echo missing)
 case "$draft" in
 missing)
@@ -46,13 +46,15 @@ true)
 	gh release edit "$tag" --draft=false
 	;;
 false)
-	published=$(gh release download "$tag" --pattern checksums.txt --output -)
+	# GitHub computes each asset's digest itself; only a well-formed SHA-256 goes into the cask.
+	digests=$(gh release view "$tag" --json assets --jq '.assets[] | "\(.name) \(.digest)"')
 	for platform in "${!sha[@]}"; do
-		sha[$platform]=$(awk -v name="screenyap_${version}_${platform}.tar.gz" '$2 == name { print $1 }' <<<"$published")
-		[ -n "${sha[$platform]}" ] || {
-			echo "the published release has no checksum for ${platform}" >&2
+		digest=$(awk -v name="screenyap_${version}_${platform}.tar.gz" '$1 == name { print $2 }' <<<"$digests")
+		if [[ ! "$digest" =~ ^sha256:([0-9a-f]{64})$ ]]; then
+			echo "the published release has no SHA-256 digest for ${platform}" >&2
 			exit 1
-		}
+		fi
+		sha[$platform]=${BASH_REMATCH[1]}
 	done
 	;;
 esac
