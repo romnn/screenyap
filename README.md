@@ -150,6 +150,9 @@ Every setting is optional.
 # The default is ~/Videos/screenyap on Linux and ~/Movies/screenyap on macOS.
 output_dir = "~/Videos/screenyap"
 
+# A short chime when a recording starts and stops, played while the microphone is off.
+sounds = true
+
 # A recording key is modifiers and one other key; a drawing key is modifiers only.
 # Name a side to tell them apart, such as RightCtrl.
 [keys]

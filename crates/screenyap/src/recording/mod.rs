@@ -7,10 +7,11 @@ use color_eyre::eyre::{self, WrapErr as _};
 use tokio::task::JoinHandle;
 
 use crate::arec::{self, DrawMoment, Recording, Source, Still, VideoInfo};
+use crate::chime::Chime;
 use crate::drawing::{FinishedDrawing, Shape};
 use crate::geometry::{Point, Rect};
 use crate::keys::RecordingKind;
-use crate::platform::{Capture, CaptureRequest, CaptureSummary, Desktop, FRAMES_PER_SECOND};
+use crate::platform::{self, Capture, CaptureRequest, CaptureSummary, Desktop, FRAMES_PER_SECOND};
 use crate::transcribe::Transcriber;
 use crate::video::VideoSize;
 use stills::FRAMES_DIR;
@@ -25,6 +26,8 @@ pub struct ActiveRecording {
     source: Source,
     capture: Capture,
     drawings: Vec<PendingDrawing>,
+    /// Whether a chime marks the stop.
+    sounds: bool,
 }
 
 /// A drawing whose still image may still be searched for.
@@ -41,6 +44,9 @@ impl ActiveRecording {
     /// Creates the recording's folder, starts the capture and shows the overlay; `None` when the
     /// user cancels choosing the window to record.
     ///
+    /// With `sounds`, a chime plays first and has finished before the capture starts, so the
+    /// microphone never records it.
+    ///
     /// # Errors
     ///
     /// Returns an error when the folder cannot be created or the capture or overlay does not
@@ -49,6 +55,7 @@ impl ActiveRecording {
         desktop: &Desktop,
         kind: RecordingKind,
         output_dir: &Path,
+        sounds: bool,
     ) -> eyre::Result<Option<Self>> {
         desktop.prepare_take().await?;
         let (region, source) = match kind {
@@ -63,6 +70,9 @@ impl ActiveRecording {
                 None => return Ok(None),
             },
         };
+        if sounds {
+            chime(Chime::Start).await;
+        }
         let local = jiff::ZonedDateTime::now();
         let folder = create_folder(output_dir, &local.strftime("%Y-%m-%d_%H-%M-%S").to_string())?;
         let capture = match desktop
@@ -92,6 +102,7 @@ impl ActiveRecording {
             source,
             capture,
             drawings: Vec::new(),
+            sounds,
         }))
     }
 
@@ -151,6 +162,7 @@ impl ActiveRecording {
             source,
             capture,
             drawings,
+            sounds,
         } = self;
         // Each search gives up STILL_TIMEOUT after its drawing, so this wait is bounded, and the
         // last drawing's frame is recorded before the capture stops.
@@ -170,6 +182,10 @@ impl ActiveRecording {
         }
         let video = capture.mapping().video;
         let summary = capture.stop().await;
+        // The capture has stopped, so the microphone no longer records the chime.
+        if sounds {
+            chime(Chime::Stop).await;
+        }
         if let Err(err) = desktop.end_overlay().await {
             tracing::warn!(?err, "failed to remove the drawing overlay");
         }
@@ -266,5 +282,12 @@ fn remove_empty_folder(folder: &Path) {
         if let Err(err) = std::fs::remove_dir(&dir) {
             tracing::debug!(?err, dir = %dir.display(), "failed to remove an empty folder");
         }
+    }
+}
+
+/// Plays `chime`, logging rather than failing when there is no audio output.
+async fn chime(chime: Chime) {
+    if let Err(err) = platform::play(chime).await {
+        tracing::warn!(?err, ?chime, "failed to play the chime");
     }
 }

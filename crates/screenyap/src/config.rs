@@ -13,6 +13,8 @@ use crate::platform::KeyboardAccess;
 pub struct Config {
     /// Where recording folders are created; `~` expands to the home directory.
     pub output_dir: Option<PathBuf>,
+    /// Whether a chime marks a recording's start and stop; on unless set.
+    pub sounds: Option<bool>,
     pub keys: KeysConfig,
     pub transcription: TranscriptionConfig,
     pub linux: LinuxConfig,
@@ -144,6 +146,12 @@ impl Config {
             rectangle: &self.keys.rectangle,
             eraser: &self.keys.eraser,
         })
+    }
+
+    /// Whether a chime marks a recording's start and stop.
+    #[must_use]
+    pub fn sounds(&self) -> bool {
+        self.sounds.unwrap_or(true)
     }
 
     /// The folder recordings are written to.

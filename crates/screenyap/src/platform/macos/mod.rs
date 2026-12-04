@@ -8,12 +8,14 @@ mod displays;
 mod input;
 mod overlay;
 mod setup;
+mod sound;
 mod system;
 mod window;
 
 pub use app::block_on;
 pub use capture::Capture;
 pub use setup::setup;
+pub use sound::play;
 
 use std::sync::Arc;
 

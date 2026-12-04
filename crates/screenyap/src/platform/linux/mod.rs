@@ -6,6 +6,7 @@ mod capture;
 mod gnome_shell;
 mod input;
 mod notify;
+mod sound;
 mod x11;
 
 use std::future::Future;
@@ -18,6 +19,7 @@ use tokio::sync::{mpsc, oneshot};
 pub use capture::Capture;
 use capture::Screen;
 pub use input::setup;
+pub use sound::play;
 
 use crate::drawing::{FinishedDrawing, Tool};
 use crate::keys::{Action, KeyEvent, KeyTracker};

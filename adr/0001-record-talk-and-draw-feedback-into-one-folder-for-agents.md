@@ -1,6 +1,6 @@
 # 1. screenyap records talk-and-draw feedback into one folder an agent can read
 
-**Status:** accepted; item 7 amended by [ADR 12](0012-window-recordings-record-the-focused-window-or-a-dragged-area.md) · **Date:** 2026-12-04
+**Status:** accepted; item 7 amended by [ADR 12](0012-window-recordings-record-the-focused-window-or-a-dragged-area.md); the feedback amended by [ADR 21](0021-a-chime-marks-a-recordings-start-and-stop.md), which adds a chime · **Date:** 2026-12-04
 
 ## Context
 

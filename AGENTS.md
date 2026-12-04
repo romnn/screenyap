@@ -55,6 +55,7 @@ The binary's crate is `crates/screenyap`; each module owns one part of the workf
 | `arec/` | the AREC document |
 | `transcribe/` | the transcript, the endpoint client, the local fallback and audio decoding |
 | `daemon.rs`, `config.rs`, `main.rs` | the event loop, the configuration file, and wiring |
+| `chime.rs` | the start and stop chimes, as WAV files each platform's `sound.rs` plays |
 | `platform/` | everything that differs per platform, behind one API (`platform/mod.rs`), and the rules both backends share: the capture's timeline (`timing.rs`) and which monitor a recording covers (`placement.rs`) |
 | `platform/linux/input/` | the keyboard reader (`mod.rs`) and how `screenyap setup` grants it the keyboards, through a udev rule or the `input` group (`access.rs`) |
 | `platform/linux/capture/` | the ScreenCast portal (`portal.rs`), the GStreamer pipeline (`pipeline.rs`) and the crop (`crop.rs`) |
