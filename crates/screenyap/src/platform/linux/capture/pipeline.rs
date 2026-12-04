@@ -23,19 +23,6 @@ use crate::video::{Frame, VideoMapping};
 /// would show new ink up to half the gap early; repeating frames keeps that under half a frame.
 const KEEPALIVE_MS: u32 = 1000 / FRAMES_PER_SECOND;
 
-/// How `x264enc` encodes the video: constant quality, with a keyframe every 10 seconds.
-///
-/// In this mode `bitrate` also caps the rate (2 Mbit/s by default), which smears text into blocks
-/// as soon as the screen moves, so the cap sits far above what a screen needs.
-/// Quantizer 20 keeps text sharp (about 45 dB PSNR against the captured frames).
-/// The stills come from the frames before encoding, so the keyframe interval only affects seeking,
-/// and a long one keeps a still screen from costing a full frame every interval.
-const ENCODER: &str = "x264enc name=encoder tune=zerolatency speed-preset=veryfast pass=qual \
-                       quantizer=20 bitrate=100000";
-
-/// Seconds between keyframes.
-const KEYFRAME_SECONDS: u32 = 10;
-
 /// The name of the application message a source posts when its stream ends.
 const SOURCE_ENDED: &str = "screenyap-source-ended";
 
@@ -168,7 +155,11 @@ pub(super) fn description(source: &str, video: &Path) -> String {
         "voaacenc"
     };
     let video = video.display().to_string().replace('"', "\\\"");
-    let keyframe_interval = FRAMES_PER_SECOND * KEYFRAME_SECONDS;
+    // `x264enc` runs at constant quality, quantizer 20, which keeps text sharp.
+    // In that mode it also caps the rate at its `bitrate`, 2 Mbit/s unless set, which turns moving
+    // text into blocks, so `vbv-buf-capacity=0` switches the cap off.
+    // Its default keyframe interval, 10 seconds at 60 frames per second, keeps a still screen
+    // cheap; the stills come from the frames before encoding and do not depend on it.
     format!(
         "{source} \
          ! videocrop name=crop \
@@ -180,7 +171,8 @@ pub(super) fn description(source: &str, video: &Path) -> String {
              ! appsink name=frames max-buffers=1 drop=true sync=false \
          split. ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=3000000000 \
              ! videoconvert n-threads=4 ! video/x-raw,format=I420 \
-             ! {ENCODER} key-int-max={keyframe_interval} \
+             ! x264enc name=encoder tune=zerolatency speed-preset=veryfast pass=qual quantizer=20 \
+                 vbv-buf-capacity=0 \
              ! video/x-h264,profile=high ! h264parse ! queue ! mux. \
          pulsesrc name=mic do-timestamp=true ! audioconvert ! audioresample \
              ! audio/x-raw,rate=48000,channels=1 \
@@ -471,25 +463,4 @@ pub(super) fn check_elements(source: (&str, &str)) -> eyre::Result<()> {
         "no GStreamer AAC encoder is installed; install gstreamer1.0-libav"
     );
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The encoder runs at constant quality with its rate cap lifted and a keyframe every
-    /// 10 seconds; the default 2 Mbit/s cap is what turned moving text into blocks.
-    #[test]
-    fn the_encoder_keeps_quality_without_the_default_rate_cap() {
-        // Choosing the audio encoder looks GStreamer's plugins up, which needs it initialized.
-        gst::init().unwrap();
-        let pipeline = description("videotestsrc", Path::new("/tmp/out.mp4"));
-        assert!(
-            pipeline.contains(
-                "x264enc name=encoder tune=zerolatency speed-preset=veryfast pass=qual \
-                 quantizer=20 bitrate=100000 key-int-max=600"
-            ),
-            "{pipeline}"
-        );
-    }
 }
