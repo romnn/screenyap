@@ -66,11 +66,6 @@ tasks:
     cmds:
       - cargo fc nextest run -P default --all-targets --no-tests warn {{.CLI_ARGS}}
 
-  test:doc:
-    desc: "run the doctests"
-    cmds:
-      - cargo test --doc --workspace {{.CLI_ARGS}}
-
   test:integration:
     desc: "run the end-to-end tests, which record a real desktop session"
     cmds:

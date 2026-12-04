@@ -44,7 +44,6 @@ jobs:
             - uses: Swatinem/rust-cache@v2
               with:
                   cache-on-failure: true
+            # screenyap is a binary without a library, so it has no doctests to run.
             - name: Feature-combination tests
               run: task test:fc
-            - name: Doc-tests
-              run: task test:doc
