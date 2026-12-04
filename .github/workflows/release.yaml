@@ -1,0 +1,55 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/SchemaStore/schemastore/refs/heads/master/src/schemas/json/github-workflow.json
+name: release
+on:
+    push:
+        tags:
+            - "*"
+
+env:
+    MISE_GITHUB_TOKEN: ${{ github.token }}
+    MISE_AUTO_INSTALL: "0"
+    MISE_HTTP_RETRIES: "12"
+
+# The tests and builds run with a read-only token; only the publishing job writes.
+permissions:
+    contents: read
+
+jobs:
+    tests:
+        uses: ./.github/workflows/test.yaml
+
+    binaries:
+        needs: [tests]
+        uses: ./.github/workflows/binaries.yaml
+
+    release:
+        runs-on: ubuntu-24.04
+        needs: [binaries]
+        timeout-minutes: 15
+        permissions:
+            contents: write
+        steps:
+            - uses: actions/checkout@v7
+            - uses: jdx/mise-action@v5
+              with:
+                  auto_update: true
+                  install: false
+                  cache: true
+                  env: false
+            - run: mise install task
+            - uses: actions/download-artifact@v8
+              with:
+                  pattern: screenyap-*
+                  path: dist
+                  merge-multiple: true
+            # The runner has no git identity; the cask's commit names the same author as the tap's
+            # other casks.
+            - name: Name the tap commit's author
+              run: |
+                  git config --global user.name romnn
+                  git config --global user.email contact@romnn.com
+            - name: Release
+              run: task release
+              env:
+                  GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
+                  TAP_GITHUB_TOKEN: "${{ secrets.TAP_GITHUB_TOKEN }}"

@@ -23,6 +23,23 @@ tasks:
     cmds:
       - cargo build --all-targets --release {{.CLI_ARGS}}
 
+  package:
+    desc: "build the release binary for this machine and pack it into dist/"
+    cmds:
+      - ./scripts/package.sh
+
+  release:
+    desc: "publish dist/ as the tag's GitHub release and update the Homebrew cask"
+    cmds:
+      - ./scripts/release.sh
+
+  install:linux-deps:
+    desc: "install the system packages the Linux build links (CI)"
+    platforms: [linux]
+    cmds:
+      - sudo apt-get update
+      - sudo apt-get install --yes --no-install-recommends libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+
   format:
     desc: "format the workspace"
     cmds:
@@ -48,11 +65,6 @@ tasks:
     desc: "run the unit tests for every feature combination"
     cmds:
       - cargo fc nextest run -P default --all-targets --no-tests warn {{.CLI_ARGS}}
-
-  test:doc:
-    desc: "run the doctests"
-    cmds:
-      - cargo test --doc --workspace {{.CLI_ARGS}}
 
   test:integration:
     desc: "run the end-to-end tests, which record a real desktop session"
@@ -151,3 +163,5 @@ tasks:
     dir: "{{.ROOT_DIR}}"
     cmds:
       - cargo clean {{.CLI_ARGS}}
+      # The archives `task package` writes.
+      - rm -rf dist

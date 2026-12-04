@@ -8,6 +8,22 @@
 </p>
 
 <p align="center">
+    <a href="https://github.com/romnn/screenyap/actions/workflows/build.yaml"
+        ><img
+            alt="build status"
+            src="https://img.shields.io/github/actions/workflow/status/romnn/screenyap/build.yaml?branch=main&label=build"
+    /></a>
+    <a href="https://github.com/romnn/screenyap/actions/workflows/test.yaml"
+        ><img
+            alt="test status"
+            src="https://img.shields.io/github/actions/workflow/status/romnn/screenyap/test.yaml?branch=main&label=test"
+    /></a>
+    <a href="https://deps.rs/repo/github/romnn/screenyap"
+        ><img alt="dependency status" src="https://deps.rs/repo/github/romnn/screenyap/status.svg"
+    /></a>
+</p>
+
+<p align="center">
     <br />
     <picture>
         <source
@@ -53,7 +69,7 @@ On Debian and Ubuntu:
 ```bash
 sudo apt install build-essential cmake clang pkg-config \
     libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-pipewire \
-    gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly gstreamer1.0-libav
+    gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
 ```
 
 It runs on:
