@@ -22,7 +22,14 @@ Everything that does not touch the platform is plain, unit-tested Rust: key bind
 2. **Transcription (done):** endpoint client with chunking, local Whisper fallback.
 3. **Window recordings (done):** the focused window through the extension, a dragged area otherwise.
 4. **X11 sessions (done):** `ximagesrc` capture of the pointer's monitor, the focused window from the window manager, and a compositing manager required ([ADR 14](adr/0014-x11-sessions-record-the-pointers-monitor-and-need-a-compositing-manager.md)).
-5. **macOS:** event tap, `NSPanel`, ScreenCaptureKit; type-checked here, tested by the user on a Mac.
+5. **macOS (built, awaiting its first run on a Mac):** the event tap, the `NSPanel` overlay, ScreenCaptureKit into `AVAssetWriter`, and `screenyap setup` for its permissions ([ADR 15](adr/0015-macos-routes-the-pointer-in-an-event-tap-and-writes-with-avassetwriter.md), [ADR 16](adr/0016-the-macos-overlay-draws-ink-as-core-animation-shape-layers.md), [ADR 17](adr/0017-the-macos-capture-writes-each-image-at-its-capture-time.md)); type-checked here, tested by the user on a Mac.
+   The capture's frame timing is paused until it can be measured on a Mac; a review left these open in `platform/macos/capture.rs`:
+    - **Backpressure:** while the writer is busy, a newer image replaces a waiting one, so images are lost; the review asks for a bounded queue that fails the take when it cannot drain.
+    - **The end:** a stop less than two frames after the last frame ends the file early, and the last frame's duration is inferred rather than set to reach the stop.
+    - **Clocks:** a stream whose synchronization clock is not the host clock fails the take instead of being converted, audio included.
+    - **Surfaces:** the last image keeps its ScreenCaptureKit surface for repeats; the encoder should get a buffer screenyap owns.
+    - **First audio:** time zero is set before the writer has taken that sample, so a busy audio input drops it while the origin stays.
+    - **Frame rate:** frames are variable-rate and can land closer than 1/60 s, so the AREC's "60 frames per second" holds only roughly.
 6. **CI end to end** on X11, GNOME Wayland and macOS ([ADR 10](adr/0010-ci-records-real-drawings-end-to-end-on-every-platform.md)), built up alongside each platform rather than at the end.
 
 ## Spikes and their results

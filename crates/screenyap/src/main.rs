@@ -58,7 +58,7 @@ fn main() -> eyre::Result<()> {
     let options = Options::parse();
     let runtime = tokio::runtime::Runtime::new()?;
     if let Some(Command::Setup) = options.command {
-        return runtime.block_on(platform::setup());
+        return platform::block_on(&runtime, platform::setup());
     }
     let config_path = options
         .config
@@ -71,9 +71,10 @@ fn main() -> eyre::Result<()> {
         .as_deref()
         .and_then(|name| std::env::var(name).ok());
 
-    runtime.block_on(daemon::run(daemon::Options {
+    let options = daemon::Options {
         keys: KeyTracker::new(config.bindings()?),
         transcriber: Transcriber::new(&config.transcription, api_key)?,
         output_dir: config.output_dir(),
-    }))
+    };
+    platform::block_on(&runtime, daemon::run(options))
 }

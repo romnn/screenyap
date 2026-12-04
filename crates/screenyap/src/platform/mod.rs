@@ -12,7 +12,10 @@ use tokio::sync::mpsc;
 
 use crate::drawing::FinishedDrawing;
 use crate::geometry::Rect;
-use crate::keys::KeyEvent;
+use crate::keys::RecordingKind;
+
+mod placement;
+mod timing;
 
 cfg_select! {
     target_os = "linux" => {
@@ -25,7 +28,7 @@ cfg_select! {
     }
 }
 
-pub use imp::{Capture, Desktop, setup};
+pub use imp::{Capture, Desktop, block_on, setup};
 
 /// The frame rate of every recording.
 pub const FRAMES_PER_SECOND: u32 = 60;
@@ -33,19 +36,19 @@ pub const FRAMES_PER_SECOND: u32 = 60;
 /// The longest edge of the recorded video in pixels; larger captures are scaled down.
 pub const MAX_LONG_EDGE: u32 = 2560;
 
-/// Where the desktop sends what it observes.
+/// Where the desktop sends what the user does.
 ///
-/// Keys and drawings come from different sources with no order between them, so each has its
-/// own channel.
-/// Neither is bounded, so a busy daemon never stalls a keyboard or the overlay.
+/// The desktop runs the key tracker in its own input path, so the tool in use changes in the
+/// order the keys and the pointer arrive, and reports only what the daemon acts on.
+/// Neither channel is bounded, so a busy daemon never stalls the input path or the overlay.
 #[derive(Debug)]
 pub struct DesktopEvents {
-    /// Every key edge of every keyboard, in order.
-    pub keys: mpsc::UnboundedSender<KeyEvent>,
+    /// A recording chord went down: start a recording of this kind, or stop the running one.
+    pub recordings: mpsc::UnboundedSender<RecordingKind>,
     /// Every drawing the overlay finishes, in order.
     ///
-    /// [`Desktop::set_tool`] with `None` is a barrier: when it returns, every drawing finished
-    /// before it has been sent here or is in its return value.
+    /// [`Desktop::end_drawing`] is a barrier: when it returns, every drawing finished before it
+    /// has been sent here.
     pub drawings: mpsc::UnboundedSender<FinishedDrawing>,
 }
 

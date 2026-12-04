@@ -8,17 +8,33 @@ mod input;
 mod notify;
 mod x11;
 
+use std::future::Future;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use color_eyre::eyre;
+use tokio::sync::{mpsc, oneshot};
 
 pub use capture::Capture;
 use capture::Screen;
 pub use input::setup;
 
 use crate::drawing::{FinishedDrawing, Tool};
+use crate::keys::{Action, KeyEvent, KeyTracker};
 use crate::platform::{CaptureRequest, DesktopEvents, WindowInfo};
 use x11::Overlay;
+
+/// Runs `future` on `runtime` to its end.
+///
+/// # Errors
+///
+/// Returns the future's error.
+pub fn block_on(
+    runtime: &tokio::runtime::Runtime,
+    future: impl Future<Output = eyre::Result<()>> + Send + 'static,
+) -> eyre::Result<()> {
+    runtime.block_on(future)
+}
 
 /// The kind of session, which decides where the screen comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,8 +50,17 @@ enum Session {
 pub struct Desktop {
     session: Session,
     connection: zbus::Connection,
+    /// Shared with the task that routes keys, which changes the tool.
+    overlays: Arc<Overlays>,
+    /// Arms and disarms drawing for a take, through the task that routes keys.
+    drawing: mpsc::UnboundedSender<Drawing>,
+}
+
+/// Whoever draws: the X11 overlay, or the GNOME Shell extension for a take it draws.
+#[derive(Debug)]
+struct Overlays {
     /// Draws unless the extension does, and owns the clipboard either way.
-    overlay: Overlay,
+    x11: Overlay,
     /// The GNOME Shell extension's interface, on GNOME under Wayland, whether or not GNOME Shell
     /// runs it.
     extension: Option<gnome_shell::Extension>,
@@ -43,15 +68,125 @@ pub struct Desktop {
     extension_draws: AtomicBool,
 }
 
+impl Overlays {
+    /// The extension, if it draws the current take.
+    fn drawing_extension(&self) -> Option<&gnome_shell::Extension> {
+        self.extension
+            .as_ref()
+            .filter(|_| self.extension_draws.load(Ordering::Acquire))
+    }
+
+    /// Hands the pointer to the overlay with `tool`, or back to the apps with `None`, and
+    /// returns the drawing this finished, if one was in progress.
+    ///
+    /// The extension reports every drawing through its signal instead, so with it this returns
+    /// `None`, and its signal can still be on its way when this returns.
+    async fn set_tool(&self, tool: Option<Tool>) -> eyre::Result<Option<FinishedDrawing>> {
+        match self.drawing_extension() {
+            Some(extension) => extension.set_tool(tool).await.map(|()| None),
+            None => self.x11.set_tool(tool).await,
+        }
+    }
+}
+
+/// What the daemon asks of the task that routes keys.
+#[derive(Debug)]
+enum Drawing {
+    /// The overlay shows for a take: tool chords hand it the pointer, starting with one held now,
+    /// and `done` is answered once that one has.
+    Arm { done: oneshot::Sender<()> },
+    /// The take is stopping: tool chords no longer reach the overlay, the tool in use is put
+    /// away, and `done` is answered once the drawing that finished, if any, has been sent.
+    Disarm { done: oneshot::Sender<()> },
+}
+
+/// Turns key events into recording toggles for the daemon and, while a take is armed, tool
+/// changes for whoever draws, until the keyboards or the daemon go away.
+///
+/// Arming, tool changes and disarming all pass through this one task, so they apply in order.
+async fn route_keys(
+    mut tracker: KeyTracker,
+    mut keys: mpsc::UnboundedReceiver<KeyEvent>,
+    mut requests: mpsc::UnboundedReceiver<Drawing>,
+    overlays: Arc<Overlays>,
+    events: DesktopEvents,
+) {
+    let mut armed = false;
+    // The tool whose chord is held, armed or not, so arming applies a chord held through the
+    // start.
+    let mut held = None;
+    loop {
+        let delivered = tokio::select! {
+            key = keys.recv() => {
+                let Some(key) = key else { return };
+                let mut delivered = true;
+                for action in tracker.handle(key) {
+                    delivered &= match action {
+                        Action::ToggleRecording(kind) => events.recordings.send(kind).is_ok(),
+                        Action::SetTool(tool) => {
+                            held = tool;
+                            !armed || switch_tool(&overlays, tool, &events.drawings).await
+                        }
+                    };
+                }
+                delivered
+            }
+            request = requests.recv() => match request {
+                Some(Drawing::Arm { done }) => {
+                    armed = true;
+                    let delivered = match held {
+                        Some(tool) => switch_tool(&overlays, Some(tool), &events.drawings).await,
+                        None => true,
+                    };
+                    if done.send(()).is_err() {
+                        tracing::debug!("nobody waited for the drawing to start");
+                    }
+                    delivered
+                }
+                Some(Drawing::Disarm { done }) => {
+                    armed = false;
+                    let delivered = switch_tool(&overlays, None, &events.drawings).await;
+                    if done.send(()).is_err() {
+                        tracing::debug!("nobody waited for the drawing to end");
+                    }
+                    delivered
+                }
+                None => return,
+            },
+        };
+        if !delivered {
+            return;
+        }
+    }
+}
+
+/// Hands `tool` to whoever draws and sends the drawing this finished; false once the daemon is
+/// gone.
+async fn switch_tool(
+    overlays: &Overlays,
+    tool: Option<Tool>,
+    drawings: &mpsc::UnboundedSender<FinishedDrawing>,
+) -> bool {
+    match overlays.set_tool(tool).await {
+        Ok(Some(drawing)) => drawings.send(drawing).is_ok(),
+        Ok(None) => true,
+        Err(err) => {
+            tracing::warn!(?err, "failed to switch the drawing tool");
+            true
+        }
+    }
+}
+
 impl Desktop {
-    /// Connects to the desktop and starts sending its keys and drawings to `events`.
+    /// Connects to the desktop, and starts turning keys into recording toggles and tool changes
+    /// with `tracker` and sending them and the drawings to `events`.
     ///
     /// # Errors
     ///
     /// Returns an error when the session is not supported, there is no X server to draw on, or
     /// no keyboard can be read.
-    pub async fn connect(events: DesktopEvents) -> eyre::Result<Self> {
-        let DesktopEvents { keys, drawings } = events;
+    pub async fn connect(tracker: KeyTracker, events: DesktopEvents) -> eyre::Result<Self> {
+        let drawings = events.drawings.clone();
         gstreamer::init()?;
         let session = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
             Session::Wayland
@@ -69,13 +204,26 @@ impl Desktop {
         } else {
             None
         };
+        let overlays = Arc::new(Overlays {
+            x11: overlay,
+            extension,
+            extension_draws: AtomicBool::new(false),
+        });
+        let (keys, key_events) = mpsc::unbounded_channel();
         input::spawn(keys)?;
+        let (drawing, requests) = mpsc::unbounded_channel();
+        tokio::spawn(route_keys(
+            tracker,
+            key_events,
+            requests,
+            Arc::clone(&overlays),
+            events,
+        ));
         Ok(Self {
             session,
             connection,
-            overlay,
-            extension,
-            extension_draws: AtomicBool::new(false),
+            overlays,
+            drawing,
         })
     }
 
@@ -87,14 +235,16 @@ impl Desktop {
     /// Returns an error in an X11 session without a compositing manager, where the overlay's
     /// transparent windows would hide the screen.
     pub async fn prepare_take(&self) -> eyre::Result<()> {
-        let draws = match &self.extension {
+        let draws = match &self.overlays.extension {
             Some(extension) => extension.is_running().await,
             None => false,
         };
-        self.extension_draws.store(draws, Ordering::Release);
+        self.overlays
+            .extension_draws
+            .store(draws, Ordering::Release);
         // Checked for each take, since a compositing manager may start after screenyap.
         eyre::ensure!(
-            self.session == Session::Wayland || self.overlay.composited().await?,
+            self.session == Session::Wayland || self.overlays.x11.composited().await?,
             "screenyap draws on X11 through a compositing manager, and none is running; turn on \
              the window manager's compositing or start one, such as picom"
         );
@@ -107,39 +257,46 @@ impl Desktop {
         Ok(())
     }
 
-    /// The extension, if it draws the current take.
-    fn drawing_extension(&self) -> Option<&gnome_shell::Extension> {
-        self.extension
-            .as_ref()
-            .filter(|_| self.extension_draws.load(Ordering::Acquire))
-    }
-
     /// Shows the overlay for a recording.
     pub async fn begin_overlay(&self, capture: &Capture) -> eyre::Result<()> {
-        match self.drawing_extension() {
-            Some(extension) => extension.begin_overlay().await,
-            None => self.overlay.begin(capture.overlay_scale()),
+        match self.overlays.drawing_extension() {
+            Some(extension) => extension.begin_overlay().await?,
+            None => self.overlays.x11.begin(capture.overlay_scale())?,
         }
+        let (done, armed) = oneshot::channel();
+        self.drawing
+            .send(Drawing::Arm { done })
+            .map_err(|_| eyre::eyre!("the task that routes keys stopped"))?;
+        armed
+            .await
+            .map_err(|_| eyre::eyre!("the task that routes keys stopped"))
     }
 
     /// Removes the overlay and every drawing on it.
     pub async fn end_overlay(&self) -> eyre::Result<()> {
-        match self.drawing_extension() {
+        match self.overlays.drawing_extension() {
             Some(extension) => extension.end_overlay().await,
-            None => self.overlay.end(),
+            None => self.overlays.x11.end(),
         }
     }
 
-    /// Hands the pointer to the overlay with `tool`, or back to the apps with `None`, and
-    /// returns the drawing this finished, if one was in progress.
+    /// Puts the drawing tool away for good in this take and sends the drawing this finished.
     ///
-    /// The extension reports every drawing through its signal instead, so with it this returns
-    /// `None`, and its signal can still be on its way when this returns.
-    pub async fn set_tool(&self, tool: Option<Tool>) -> eyre::Result<Option<FinishedDrawing>> {
-        match self.drawing_extension() {
-            Some(extension) => extension.set_tool(tool).await.map(|()| None),
-            None => self.overlay.set_tool(tool).await,
-        }
+    /// It is the barrier a stop waits for: once it returns, every drawing finished before it has
+    /// been sent, apart from the extension's signals still on their way, and tool chords no
+    /// longer reach the overlay.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the task that routes keys has stopped.
+    pub async fn end_drawing(&self) -> eyre::Result<()> {
+        let (done, ended) = oneshot::channel();
+        self.drawing
+            .send(Drawing::Disarm { done })
+            .map_err(|_| eyre::eyre!("the task that routes keys stopped"))?;
+        ended
+            .await
+            .map_err(|_| eyre::eyre!("the task that routes keys stopped"))
     }
 
     /// What a window recording records: the focused window where the extension or an X11
@@ -149,15 +306,15 @@ impl Desktop {
     /// Wayland keeps the focused window and its position from other clients, so without the
     /// extension the area is chosen by hand.
     pub async fn window_to_record(&self) -> eyre::Result<Option<WindowInfo>> {
-        if let Some(extension) = self.drawing_extension() {
+        if let Some(extension) = self.overlays.drawing_extension() {
             return extension.focused_window().await;
         }
         if self.session == Session::X11
-            && let Some(window) = self.overlay.focused_window().await?
+            && let Some(window) = self.overlays.x11.focused_window().await?
         {
             return Ok(Some(window));
         }
-        let area = self.overlay.select_area().await?;
+        let area = self.overlays.x11.select_area().await?;
         Ok(area.map(|frame| WindowInfo { frame, title: None }))
     }
 
@@ -166,11 +323,11 @@ impl Desktop {
         match self.session {
             // The extension works in the compositor's logical coordinates, which the portal uses
             // too.
-            Session::Wayland if self.drawing_extension().is_some() => {
+            Session::Wayland if self.overlays.drawing_extension().is_some() => {
                 Capture::start(request, Screen::Portal { monitors: None }).await
             }
             Session::Wayland => {
-                let monitors = self.overlay.monitors().await?;
+                let monitors = self.overlays.x11.monitors().await?;
                 Capture::start(
                     request,
                     Screen::Portal {
@@ -180,9 +337,9 @@ impl Desktop {
                 .await
             }
             Session::X11 => {
-                let changes = self.overlay.screen_changes();
-                let monitors = self.overlay.monitors().await?;
-                let pointer = self.overlay.pointer().await?;
+                let changes = self.overlays.x11.screen_changes();
+                let monitors = self.overlays.x11.monitors().await?;
+                let pointer = self.overlays.x11.pointer().await?;
                 Capture::start(
                     request,
                     Screen::X11 {
@@ -198,12 +355,12 @@ impl Desktop {
 
     /// Resolves when the overlay can no longer draw, with the reason.
     pub async fn overlay_stopped(&self) -> String {
-        self.overlay.stopped().await
+        self.overlays.x11.stopped().await
     }
 
     /// Puts `text` on the clipboard.
     pub async fn copy_to_clipboard(&self, text: &str) -> eyre::Result<()> {
-        self.overlay.copy(text).await
+        self.overlays.x11.copy(text).await
     }
 
     /// Shows a desktop notification.

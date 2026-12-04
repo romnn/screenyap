@@ -1,99 +1,184 @@
-//! macOS: an `NSPanel` draws, an event tap reads keys, and ScreenCaptureKit records.
-//!
-//! This backend is not built yet; every method reports that.
+//! macOS: an event tap reads keys and routes the pointer, an `NSPanel` draws, and
+//! ScreenCaptureKit records into an `AVAssetWriter`.
+
+mod app;
+mod capture;
+mod clock;
+mod displays;
+mod input;
+mod overlay;
+mod setup;
+mod system;
+mod window;
+
+pub use app::block_on;
+pub use capture::Capture;
+pub use setup::setup;
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use color_eyre::eyre;
-use tokio::sync::watch;
+use objc2_core_graphics::CGEvent;
+use parking_lot::Mutex;
+use tokio::sync::{mpsc, oneshot};
 
-use crate::clock::MonotonicTime;
-use crate::drawing::{FinishedDrawing, Tool};
-use crate::platform::{CaptureRequest, CaptureSummary, DesktopEvents, WindowInfo};
-use crate::video::Frame;
-use crate::video::VideoMapping;
-
-const NOT_BUILT: &str = "screenyap does not support macOS yet";
-
-pub async fn setup() -> eyre::Result<()> {
-    eyre::bail!(NOT_BUILT)
-}
+use crate::drawing::FinishedDrawing;
+use crate::geometry::Point;
+use crate::keys::KeyTracker;
+use crate::platform::{CaptureRequest, DesktopEvents, WindowInfo};
+use input::Routing;
 
 /// The desktop session screenyap runs in.
 #[derive(Debug)]
-pub struct Desktop;
+pub struct Desktop {
+    /// Where the event tap sends the pointer, shared with the tap's thread.
+    routing: Arc<Mutex<Routing>>,
+    drawings: mpsc::UnboundedSender<FinishedDrawing>,
+}
 
 impl Desktop {
-    pub async fn connect(_events: DesktopEvents) -> eyre::Result<Self> {
-        eyre::bail!(NOT_BUILT)
+    /// Starts the event tap, which turns keys into recording toggles and tool changes with
+    /// `tracker` and sends toggles and drawings to `events`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when macOS refuses the event tap, until Accessibility is allowed.
+    pub fn connect(
+        tracker: KeyTracker,
+        events: DesktopEvents,
+    ) -> impl Future<Output = eyre::Result<Self>> {
+        let routing = Arc::new(Mutex::new(Routing::default()));
+        let connected =
+            input::spawn(tracker, Arc::clone(&routing), events.recordings).map(|()| Self {
+                routing,
+                drawings: events.drawings,
+            });
+        std::future::ready(connected)
     }
 
-    pub async fn prepare_take(&self) -> eyre::Result<()> {
-        eyre::bail!(NOT_BUILT)
+    /// Nothing differs between takes on macOS.
+    #[expect(
+        clippy::unused_self,
+        reason = "the platform API is a method everywhere; Linux checks its session per take"
+    )]
+    pub fn prepare_take(&self) -> impl Future<Output = eyre::Result<()>> {
+        std::future::ready(Ok(()))
     }
 
-    pub async fn begin_overlay(&self, _capture: &Capture) -> eyre::Result<()> {
-        eyre::bail!(NOT_BUILT)
+    /// Shows the overlay over the recorded display and arms drawing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when AppKit's loop has stopped.
+    pub async fn begin_overlay(&self, capture: &Capture) -> eyre::Result<()> {
+        let (display, drawings) = (capture.display(), self.drawings.clone());
+        let routing = Arc::clone(&self.routing);
+        // Presses go to the panel only once it is on screen; a chord held since before applies
+        // at the next press.
+        let shown = app::on_main(move |main| {
+            let shown = overlay::begin(main, display, drawings);
+            if shown {
+                routing.lock().arm(display.bounds);
+            }
+            shown
+        })
+        .await?;
+        eyre::ensure!(shown, "the overlay could not be shown");
+        Ok(())
     }
 
+    /// Removes the overlay and every drawing on it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when AppKit's loop has stopped.
     pub async fn end_overlay(&self) -> eyre::Result<()> {
-        eyre::bail!(NOT_BUILT)
+        app::on_main(|_| overlay::end()).await
     }
 
-    pub async fn set_tool(&self, _tool: Option<Tool>) -> eyre::Result<Option<FinishedDrawing>> {
-        eyre::bail!(NOT_BUILT)
+    /// Disarms drawing for this take and finishes a stroke in progress.
+    ///
+    /// It is the barrier a stop waits for: once it returns, every drawing finished before it has
+    /// been sent, because the overlay handles pointer events in order on the main thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when AppKit's loop has stopped.
+    pub async fn end_drawing(&self) -> eyre::Result<()> {
+        self.routing.lock().disarm();
+        app::on_main(|_| ()).await
     }
 
+    /// What a window recording records: the frontmost app's focused window, or else an area the
+    /// user drags out; `None` when the user cancels.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when AppKit's loop has stopped.
     pub async fn window_to_record(&self) -> eyre::Result<Option<WindowInfo>> {
-        eyre::bail!(NOT_BUILT)
+        let focused = tokio::task::spawn_blocking(|| {
+            window::frontmost_app().and_then(window::focused_window)
+        })
+        .await?;
+        if focused.is_some() {
+            return Ok(focused);
+        }
+        let display = displays::at(pointer());
+        let (reply, area) = oneshot::channel();
+        let routing = Arc::clone(&self.routing);
+        // The selection takes presses only once its panel is on screen, so a cancel cannot
+        // arrive before the panel it ends.
+        let shown = app::on_main(move |main| {
+            let shown = overlay::select(main, display, reply);
+            if shown {
+                routing.lock().select(display.bounds);
+            }
+            shown
+        })
+        .await?;
+        eyre::ensure!(shown, "the area selection could not be shown");
+        let area = area.await.ok().flatten();
+        Ok(area.map(|frame| WindowInfo { frame, title: None }))
     }
 
-    pub async fn start_capture(&self, _request: CaptureRequest) -> eyre::Result<Capture> {
-        eyre::bail!(NOT_BUILT)
+    /// Starts recording what `request` asks for.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when macOS refuses the capture or it delivers nothing.
+    pub async fn start_capture(&self, request: CaptureRequest) -> eyre::Result<Capture> {
+        Capture::start(request, pointer()).await
     }
 
+    /// Never returns: the overlay on macOS needs nothing that can go away.
     pub async fn overlay_stopped(&self) -> String {
         std::future::pending().await
     }
 
-    pub async fn copy_to_clipboard(&self, _text: &str) -> eyre::Result<()> {
-        eyre::bail!(NOT_BUILT)
+    /// Puts `text` on the clipboard.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the pasteboard refuses the text.
+    pub async fn copy_to_clipboard(&self, text: &str) -> eyre::Result<()> {
+        system::copy_to_clipboard(text).await
     }
 
-    pub async fn notify(&self, _summary: &str, _body: &str) -> eyre::Result<()> {
-        eyre::bail!(NOT_BUILT)
+    /// Shows a notification.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `osascript` fails.
+    pub async fn notify(&self, summary: &str, body: &str) -> eyre::Result<()> {
+        system::notify(summary, body).await
     }
 }
 
-/// A running capture.
-#[derive(Debug)]
-pub struct Capture {
-    mapping: VideoMapping,
-    frames: watch::Receiver<Option<Arc<Frame>>>,
-}
-
-impl Capture {
-    #[must_use]
-    pub fn mapping(&self) -> VideoMapping {
-        self.mapping
-    }
-
-    #[must_use]
-    pub fn frames(&self) -> watch::Receiver<Option<Arc<Frame>>> {
-        self.frames.clone()
-    }
-
-    #[must_use]
-    pub fn media_time(&self, _at: MonotonicTime) -> Option<Duration> {
-        None
-    }
-
-    pub async fn ended(&self) {
-        std::future::pending().await
-    }
-
-    pub async fn stop(self) -> eyre::Result<CaptureSummary> {
-        eyre::bail!(NOT_BUILT)
+/// Where the pointer is, in global coordinates.
+fn pointer() -> Point {
+    let location = CGEvent::location(CGEvent::new(None).as_deref());
+    Point {
+        x: location.x,
+        y: location.y,
     }
 }

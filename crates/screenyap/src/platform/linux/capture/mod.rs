@@ -20,7 +20,6 @@
 mod crop;
 mod pipeline;
 mod portal;
-mod timing;
 
 use std::os::fd::AsRawFd as _;
 use std::path::Path;
@@ -34,11 +33,12 @@ use tokio::sync::watch;
 
 use crate::clock::MonotonicTime;
 use crate::geometry::{Point, Rect};
+use crate::platform::placement::{Placement, place_on_monitors};
+use crate::platform::timing::Timing;
 use crate::platform::{CaptureRequest, CaptureSummary};
 use crate::video::{Frame, VideoMapping};
 use pipeline::Progress;
 use portal::PortalSession;
-use timing::Timing;
 
 /// How long the pipeline may take to deliver its first frame.
 const START_TIMEOUT: Duration = Duration::from_secs(15);
@@ -147,7 +147,7 @@ impl Capture {
         changes: watch::Receiver<u64>,
     ) -> eyre::Result<Self> {
         pipeline::check_elements(pipeline::X11_SOURCE)?;
-        let Placement { region, .. } = place_on_x11(monitors, pointer, request.region)?;
+        let Placement { region, .. } = place_on_monitors(monitors, pointer, request.region)?;
         // The source reads only the region, so nothing needs cropping afterwards.
         let source = pipeline::x11_source(region);
         let guard = pipeline::ScreenGuard {
@@ -300,13 +300,6 @@ impl Capture {
     }
 }
 
-/// Where a recording lies: the shared monitor and the part of it to record, both in overlay
-/// coordinates.
-struct Placement {
-    monitor: Rect,
-    region: Rect,
-}
-
 /// Places the requested `region` on the shared monitor; a recording covers one monitor.
 fn place(
     stream: &portal::PortalStream,
@@ -329,113 +322,4 @@ fn place(
         None => monitor,
     };
     Ok(Placement { monitor, region })
-}
-
-/// Places a recording on one of the X screen's `monitors`: the one holding the most of `region`,
-/// or for the whole screen the one under the pointer; a recording covers one monitor.
-fn place_on_x11(
-    monitors: &[Rect],
-    pointer: Point,
-    region: Option<Rect>,
-) -> eyre::Result<Placement> {
-    let overlap = |monitor: &Rect| {
-        region
-            .and_then(|region| region.intersect(monitor))
-            .map_or(0.0, |shared| shared.width * shared.height)
-    };
-    let monitor = match region {
-        Some(_) => monitors
-            .iter()
-            .max_by(|a, b| overlap(a).total_cmp(&overlap(b)))
-            .filter(|monitor| overlap(monitor) > 0.0)
-            .ok_or_else(|| eyre::eyre!("the area to record is on no monitor"))?,
-        None => monitors
-            .iter()
-            .find(|monitor| monitor.contains(pointer))
-            .or_else(|| monitors.first())
-            .ok_or_else(|| eyre::eyre!("the X screen has no monitors"))?,
-    };
-    let region = region
-        .and_then(|region| region.intersect(monitor))
-        .unwrap_or(*monitor);
-    // `ximagesrc` reads a last column or row of 0 as the far edge of the screen.
-    eyre::ensure!(
-        region.width >= 2.0 && region.height >= 2.0,
-        "the area to record is less than two pixels wide or high on its monitor"
-    );
-    Ok(Placement {
-        monitor: *monitor,
-        region,
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const LEFT: Rect = Rect {
-        x: 0.0,
-        y: 0.0,
-        width: 1920.0,
-        height: 1080.0,
-    };
-    const RIGHT: Rect = Rect {
-        x: 1920.0,
-        y: 0.0,
-        width: 2560.0,
-        height: 1440.0,
-    };
-
-    #[test]
-    fn a_screen_recording_takes_the_monitor_under_the_pointer() -> eyre::Result<()> {
-        let placement = place_on_x11(&[LEFT, RIGHT], Point { x: 2000.0, y: 10.0 }, None)?;
-        assert_eq!((placement.monitor, placement.region), (RIGHT, RIGHT));
-        Ok(())
-    }
-
-    #[test]
-    fn an_area_across_monitors_is_cut_to_the_one_holding_most_of_it() -> eyre::Result<()> {
-        // 120 pixels of the area are on the left monitor and 400 on the right one.
-        let area = Rect {
-            x: 1800.0,
-            y: 100.0,
-            width: 520.0,
-            height: 300.0,
-        };
-        let placement = place_on_x11(&[LEFT, RIGHT], Point { x: 0.0, y: 0.0 }, Some(area))?;
-        assert_eq!(placement.monitor, RIGHT);
-        assert_eq!(
-            placement.region,
-            Rect {
-                x: 1920.0,
-                y: 100.0,
-                width: 400.0,
-                height: 300.0
-            }
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn a_window_clipped_to_a_pixel_cannot_be_recorded() {
-        // A window almost entirely left of the screen keeps one column on it.
-        let window = Rect {
-            x: -799.0,
-            y: 100.0,
-            width: 800.0,
-            height: 500.0,
-        };
-        assert!(place_on_x11(&[LEFT, RIGHT], Point { x: 0.0, y: 0.0 }, Some(window)).is_err());
-    }
-
-    #[test]
-    fn an_area_on_no_monitor_cannot_be_recorded() {
-        let area = Rect {
-            x: 5000.0,
-            y: 0.0,
-            width: 100.0,
-            height: 100.0,
-        };
-        assert!(place_on_x11(&[LEFT, RIGHT], Point { x: 0.0, y: 0.0 }, Some(area)).is_err());
-    }
 }

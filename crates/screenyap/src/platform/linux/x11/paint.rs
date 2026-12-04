@@ -7,9 +7,9 @@ use tiny_skia::Pixmap;
 use x11rb::image::{BitsPerPixel, Image, ImageOrder, ScanlinePad};
 use x11rb::protocol::xproto::{self, ChangeGCAux, ConnectionExt as _};
 
+use super::ink;
 use super::setup::OVERHANG;
 use super::state::{Drag, Mode, State};
-use crate::drawing::stroke;
 use crate::geometry::{Point, Rect};
 
 /// The area outline while dragging, as an opaque premultiplied ARGB pixel in the ink's color.
@@ -27,7 +27,7 @@ impl State {
             width: f64::from(self.setup.size.0),
             height: f64::from(self.setup.size.1),
         };
-        let reach = stroke::reach(self.scale);
+        let reach = ink::reach(self.scale);
         let in_progress = match &self.mode {
             Mode::Drawing {
                 drag: Some(Drag::Ink(stroke)),
@@ -55,7 +55,7 @@ impl State {
             };
             for stroke in self.strokes.iter().chain(in_progress) {
                 if stroke.bounds().grown(reach).intersect(&area_rect).is_some() {
-                    stroke.render(&mut pixmap, origin, self.scale);
+                    ink::render(stroke, &mut pixmap, origin, self.scale);
                 }
             }
             // tiny-skia stores premultiplied RGBA; the 32-bit visual takes premultiplied BGRA.

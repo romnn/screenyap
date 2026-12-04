@@ -7,7 +7,7 @@ use color_eyre::eyre::{self, WrapErr as _};
 use tokio::sync::mpsc;
 
 use crate::drawing::FinishedDrawing;
-use crate::keys::{Action, KeyTracker};
+use crate::keys::KeyTracker;
 use crate::platform::{Desktop, DesktopEvents};
 use crate::recording::{ActiveRecording, StoppedRecording};
 use crate::transcribe::Transcriber;
@@ -15,6 +15,7 @@ use crate::transcribe::Transcriber;
 /// What the daemon needs to run.
 #[derive(Debug)]
 pub struct Options {
+    /// Turns keys into actions; the desktop runs it in its input path.
     pub keys: KeyTracker,
     pub transcriber: Transcriber,
     pub output_dir: PathBuf,
@@ -30,18 +31,21 @@ pub struct Options {
 /// Returns an error when the desktop cannot be connected.
 pub async fn run(options: Options) -> eyre::Result<()> {
     let Options {
-        mut keys,
+        keys,
         transcriber,
         output_dir,
     } = options;
     let _instance = lock_instance()?;
-    let (key_sender, mut key_events) = mpsc::unbounded_channel();
+    let (recording_sender, mut toggles) = mpsc::unbounded_channel();
     let (drawing_sender, mut drawings) = mpsc::unbounded_channel();
     let desktop = Arc::new(
-        Desktop::connect(DesktopEvents {
-            keys: key_sender,
-            drawings: drawing_sender,
-        })
+        Desktop::connect(
+            keys,
+            DesktopEvents {
+                recordings: recording_sender,
+                drawings: drawing_sender,
+            },
+        )
         .await?,
     );
     let (deliveries, queue) = mpsc::unbounded_channel();
@@ -51,27 +55,14 @@ pub async fn run(options: Options) -> eyre::Result<()> {
 
     let outcome = loop {
         tokio::select! {
-            key = key_events.recv() => {
-                let Some(key) = key else { break Ok(()) };
-                for action in keys.handle(key) {
-                    match action {
-                        Action::ToggleRecording(kind) => match recording.take() {
-                            None => match ActiveRecording::start(&desktop, kind, &output_dir).await {
-                                Ok(started) => recording = started,
-                                Err(err) => report_start_failure(&desktop, &err).await,
-                            },
-                            Some(active) => stop(active, &desktop, &mut drawings, &deliveries).await,
-                        },
-                        Action::SetTool(tool) => {
-                            if let Some(active) = &mut recording {
-                                match desktop.set_tool(tool).await {
-                                    Ok(Some(drawing)) => active.add_drawing(&drawing),
-                                    Ok(None) => {}
-                                    Err(err) => tracing::warn!(?err, "failed to switch the drawing tool"),
-                                }
-                            }
-                        }
-                    }
+            kind = toggles.recv() => {
+                let Some(kind) = kind else { break Ok(()) };
+                match recording.take() {
+                    None => match ActiveRecording::start(&desktop, kind, &output_dir).await {
+                        Ok(started) => recording = started,
+                        Err(err) => report_start_failure(&desktop, &err).await,
+                    },
+                    Some(active) => stop(active, &desktop, &mut drawings, &deliveries).await,
                 }
             }
             drawing = drawings.recv() => {
@@ -143,12 +134,10 @@ async fn stop(
     drawings: &mut mpsc::UnboundedReceiver<FinishedDrawing>,
     deliveries: &mpsc::UnboundedSender<StoppedRecording>,
 ) {
-    // Putting the tool away is the overlay's barrier: once it returns, every drawing finished
-    // before the stop is either its return value or already queued.
-    match desktop.set_tool(None).await {
-        Ok(Some(drawing)) => active.add_drawing(&drawing),
-        Ok(None) => {}
-        Err(err) => tracing::warn!(?err, "failed to put the drawing tool away"),
+    // Ending the drawing is the desktop's barrier: once it returns, every drawing finished
+    // before the stop is queued, and no new one starts.
+    if let Err(err) = desktop.end_drawing().await {
+        tracing::warn!(?err, "failed to put the drawing tool away");
     }
     while let Ok(drawing) = drawings.try_recv() {
         active.add_drawing(&drawing);

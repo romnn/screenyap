@@ -14,6 +14,7 @@
 
 mod clipboard;
 mod desktop;
+mod ink;
 mod paint;
 mod setup;
 mod state;

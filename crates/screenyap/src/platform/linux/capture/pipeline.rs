@@ -12,9 +12,9 @@ use gstreamer_app as gst_app;
 use tokio::sync::{oneshot, watch};
 
 use super::crop::{CropPlan, PixelSize};
-use super::timing::Timing;
 use crate::geometry::Rect;
 use crate::platform::FRAMES_PER_SECOND;
+use crate::platform::timing::Timing;
 use crate::video::{Frame, VideoMapping};
 
 /// How long the screen source may go without a new frame before it repeats the last one.

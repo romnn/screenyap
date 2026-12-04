@@ -1,0 +1,1083 @@
+//! Recording one display with ScreenCaptureKit into an MP4 through `AVAssetWriter`.
+//!
+//! One serial queue owns the stream's samples, the writer and a frame timer.
+//! Each complete screen image is written at its capture time on a millisecond grid, or a
+//! millisecond after the previous frame when that is later, so frame times rise and no frame
+//! shows something before it happened.
+//! The timer writes the last image again when the screen has been idle for a frame, so the video
+//! covers the whole take.
+//! Each image is copied out of ScreenCaptureKit's surface at once, so stills never hold the
+//! stream's few surfaces.
+//! Every time is on the host clock, which drawings use, and time zero follows the rule in
+//! [`Timing`]; a stream on another clock ends the capture.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use block2::RcBlock;
+use color_eyre::eyre::{self, OptionExt as _};
+use dispatch2::{DispatchQueue, DispatchRetained, DispatchTime};
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{AllocAnyThread, DefinedClass as _, define_class, msg_send};
+use objc2_av_foundation::{
+    AVAssetWriter, AVAssetWriterInput, AVAssetWriterInputPixelBufferAdaptor, AVAssetWriterStatus,
+    AVFileTypeMPEG4, AVMediaTypeAudio, AVMediaTypeVideo, AVVideoCodecKey, AVVideoCodecTypeH264,
+    AVVideoHeightKey, AVVideoWidthKey,
+};
+use objc2_avf_audio::{AVFormatIDKey, AVNumberOfChannelsKey, AVSampleRateKey};
+use objc2_core_audio_types::kAudioFormatMPEG4AAC;
+use objc2_core_foundation::{
+    CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
+};
+use objc2_core_media::{CMClock, CMSampleBuffer, CMTime};
+use objc2_core_video::{
+    CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow,
+    CVPixelBufferGetHeight, CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress,
+    CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelFormatType_32BGRA,
+};
+use objc2_foundation::{
+    NSArray, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSString, NSURL,
+};
+use objc2_screen_capture_kit::{
+    SCContentFilter, SCDisplay, SCFrameStatus, SCShareableContent, SCStream, SCStreamConfiguration,
+    SCStreamDelegate, SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType,
+};
+use parking_lot::Mutex;
+use tokio::sync::{oneshot, watch};
+
+use super::clock;
+use super::displays::{self, Display};
+use crate::clock::MonotonicTime;
+use crate::geometry::{Point, Rect};
+use crate::platform::placement::{Placement, place_on_monitors};
+use crate::platform::timing::Timing;
+use crate::platform::{CaptureRequest, CaptureSummary, FRAMES_PER_SECOND, MAX_LONG_EDGE};
+use crate::video::{Frame, VideoMapping, VideoSize};
+
+/// How long the screen and the microphone may take to deliver their first samples.
+const START_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Nanoseconds per second, the timescale of every time the writer gets.
+const NANOS: i32 = 1_000_000_000;
+
+/// Milliseconds per second, the timescale of the file's video, whose frames lie on a
+/// millisecond grid.
+const MILLISECONDS: i32 = 1_000;
+
+/// How many frames ScreenCaptureKit keeps in flight; the current image and the encoder hold
+/// only a few.
+const QUEUE_DEPTH: isize = 8;
+
+/// The microphone track's sample rate and channels.
+const SAMPLE_RATE: f64 = 48_000.0;
+const CHANNELS: u32 = 1;
+
+/// Whether the capture still runs, or why it ended.
+#[derive(Debug, Clone)]
+enum Progress {
+    Running,
+    Ended(String),
+}
+
+/// A running capture of one display.
+pub struct Capture {
+    stream: Stream,
+    queue: DispatchRetained<DispatchQueue>,
+    recorder: Arc<Recorder>,
+    display: Display,
+    mapping: VideoMapping,
+    frames: watch::Receiver<Option<Arc<Frame>>>,
+    progress: watch::Receiver<Progress>,
+}
+
+impl std::fmt::Debug for Capture {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Capture")
+            .field("display", &self.display)
+            .field("mapping", &self.mapping)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Capture {
+    /// Starts recording the display holding most of `request.region`, cut to that display, or
+    /// for the whole screen the display under `pointer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the area is on no display, macOS refuses the capture, or the screen
+    /// or the microphone delivers nothing in time.
+    pub async fn start(request: CaptureRequest, pointer: Point) -> eyre::Result<Self> {
+        let all = displays::all();
+        let monitors: Vec<Rect> = all.iter().map(|display| display.bounds).collect();
+        let Placement { monitor, region } = place_on_monitors(&monitors, pointer, request.region)?;
+        let display = *all
+            .iter()
+            .find(|display| display.bounds == monitor)
+            .ok_or_eyre("the display to record went away")?;
+        let scale = displays::scale(display.id);
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a display region in pixels is positive and far inside u32"
+        )]
+        let video = VideoSize::fit(
+            (region.width * scale).round() as u32,
+            (region.height * scale).round() as u32,
+            MAX_LONG_EDGE,
+        );
+        let mapping = VideoMapping {
+            source: region,
+            video,
+        };
+
+        let shared = shareable_display(display).await?;
+        let (frames_sender, frames) = watch::channel(None);
+        let (progress_sender, progress) = watch::channel(Progress::Running);
+        let recorder = Arc::new(Recorder {
+            timing: Timing::new(),
+            writing: Mutex::new(Some(Writing::new(&request.video, video)?)),
+            frames: frames_sender,
+            progress: progress_sender,
+            heard: watch::Sender::new(false),
+        });
+        let queue = DispatchQueue::new("screenyap capture", None);
+        let source = CGRect::new(
+            CGPoint::new(region.x - display.bounds.x, region.y - display.bounds.y),
+            CGSize::new(region.width, region.height),
+        );
+        let stream = match open_stream(&shared.0, source, video, &queue, &recorder) {
+            Ok(stream) => stream,
+            Err(err) => {
+                cancel(&queue, &recorder).await;
+                return Err(err);
+            }
+        };
+        if let Err(err) = start_stream(&stream).await {
+            cancel(&queue, &recorder).await;
+            return Err(err);
+        }
+        schedule_tick(&queue, Arc::clone(&recorder));
+
+        // The capture has started once time zero is known and both tracks took a sample.
+        let (mut started, mut heard, mut first_frame) = (
+            recorder.timing.started(),
+            recorder.heard.subscribe(),
+            frames.clone(),
+        );
+        let ready = async {
+            started.wait_for(|started| *started).await?;
+            heard.wait_for(|heard| *heard).await?;
+            first_frame.wait_for(Option::is_some).await?;
+            eyre::Ok(())
+        };
+        let mut ended = progress.clone();
+        let waited = tokio::time::timeout(START_TIMEOUT, async {
+            tokio::select! {
+                started = ready => started,
+                stopped = ended.wait_for(|progress| matches!(progress, Progress::Ended(_))) => {
+                    match stopped.as_deref() {
+                        Ok(Progress::Ended(reason)) => {
+                            Err(eyre::eyre!("the capture stopped: {reason}"))
+                        }
+                        _ => Err(eyre::eyre!("the capture stopped")),
+                    }
+                }
+            }
+        })
+        .await;
+        let failure = match waited {
+            Ok(Ok(())) => {
+                return Ok(Self {
+                    stream,
+                    queue,
+                    recorder,
+                    display,
+                    mapping,
+                    frames,
+                    progress,
+                });
+            }
+            Ok(Err(err)) => err,
+            Err(_) if recorder.timing.video_started() => {
+                eyre::eyre!("the microphone delivered no audio")
+            }
+            Err(_) => eyre::eyre!("the screen capture delivered no frame"),
+        };
+        if let Err(err) = stop_stream(&stream).await {
+            tracing::debug!(?err, "failed to stop the capture that did not start");
+        }
+        cancel(&queue, &recorder).await;
+        Err(failure)
+    }
+
+    /// The display the capture records, which the overlay covers.
+    #[must_use]
+    pub fn display(&self) -> Display {
+        self.display
+    }
+
+    /// How desktop coordinates map onto the video.
+    #[must_use]
+    pub fn mapping(&self) -> VideoMapping {
+        self.mapping
+    }
+
+    /// The latest frame the writer took.
+    #[must_use]
+    pub fn frames(&self) -> watch::Receiver<Option<Arc<Frame>>> {
+        self.frames.clone()
+    }
+
+    /// Where host-clock instant `at` lands in the video; `None` before time zero.
+    #[must_use]
+    pub fn media_time(&self, at: MonotonicTime) -> Option<Duration> {
+        self.recorder.timing.position_at(at, 0)
+    }
+
+    /// Returns once the capture ends on its own, as when macOS stops the stream or the writer
+    /// fails.
+    pub async fn ended(&self) {
+        let mut progress = self.progress.clone();
+        if progress
+            .wait_for(|progress| matches!(progress, Progress::Ended(_)))
+            .await
+            .is_err()
+        {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// Stops the stream and finishes the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the writer fails to finish the file.
+    pub async fn stop(self) -> eyre::Result<CaptureSummary> {
+        let Self {
+            stream,
+            queue,
+            recorder,
+            ..
+        } = self;
+        let stopped = clock::now().as_nanos();
+        if let Err(err) = stop_stream(&stream).await {
+            tracing::warn!(?err, "failed to stop the screen capture");
+        }
+        let (done, finished) = oneshot::channel();
+        queue.exec_async({
+            let recorder = Arc::clone(&recorder);
+            move || recorder.finish(stopped, done)
+        });
+        finished
+            .await
+            .map_err(|_| eyre::eyre!("the capture queue dropped the file"))??;
+        Ok(CaptureSummary {
+            duration: recorder.timing.duration(),
+        })
+    }
+}
+
+/// Discards the file of a capture that did not start, once the queue has handled every sample.
+async fn cancel(queue: &DispatchQueue, recorder: &Arc<Recorder>) {
+    let (done, cancelled) = oneshot::channel();
+    queue.exec_async({
+        let recorder = Arc::clone(recorder);
+        move || {
+            recorder.cancel();
+            if done.send(()).is_err() {
+                tracing::debug!("nobody waited for the capture to be discarded");
+            }
+        }
+    });
+    if cancelled.await.is_err() {
+        tracing::debug!("the capture queue dropped the cancellation");
+    }
+}
+
+/// Runs the recorder's tick on `queue` every frame interval until the file is done.
+fn schedule_tick(queue: &DispatchRetained<DispatchQueue>, recorder: Arc<Recorder>) {
+    let Ok(when) = DispatchTime::try_from(Duration::from_secs(1) / FRAMES_PER_SECOND) else {
+        return;
+    };
+    let again = DispatchRetained::clone(queue);
+    let scheduled = queue.after(when, move || {
+        if recorder.tick() {
+            schedule_tick(&again, recorder);
+        }
+    });
+    if scheduled.is_err() {
+        tracing::warn!("failed to schedule the next video frame");
+    }
+}
+
+/// What the capture queue owns: the timeline, the writer, and where frames and failures go.
+struct Recorder {
+    timing: Timing,
+    /// `None` once the file is finished or discarded.
+    writing: Mutex<Option<Writing>>,
+    frames: watch::Sender<Option<Arc<Frame>>>,
+    progress: watch::Sender<Progress>,
+    /// Becomes true once the audio track took a sample.
+    heard: watch::Sender<bool>,
+}
+
+/// The writer, its inputs and the video's frames, used only on the capture queue.
+///
+/// Every time here is on the host clock, in nanoseconds; the writer gets the same times.
+struct Writing {
+    writer: Retained<AVAssetWriter>,
+    video: Retained<AVAssetWriterInput>,
+    adaptor: Retained<AVAssetWriterInputPixelBufferAdaptor>,
+    audio: Retained<AVAssetWriterInput>,
+    /// Time zero, once the first audio after an image set it.
+    start: Option<u64>,
+    /// The newest image not written yet, with its capture time: before time zero, or while the
+    /// writer is busy.
+    waiting: Option<(Image, u64)>,
+    /// The last image the writer took, which repeats while the screen is idle, and its time.
+    last: Option<(Image, u64)>,
+    /// The file, removed when the capture is discarded.
+    path: PathBuf,
+}
+
+// SAFETY: the writer, its inputs and the images' surfaces are only used on the capture queue,
+// one task at a time, which the recorder's lock also guarantees.
+#[expect(
+    unsafe_code,
+    reason = "AVFoundation and Core Video objects carry no Send marker"
+)]
+unsafe impl Send for Writing {}
+
+/// A screen image: its surface for the encoder, and a copy of its pixels for stills.
+struct Image {
+    buffer: CFRetained<CVPixelBuffer>,
+    pixels: Arc<[u8]>,
+    width: u32,
+    height: u32,
+    stride: usize,
+}
+
+/// One video frame interval, in nanoseconds.
+fn frame_interval() -> u64 {
+    1_000_000_000 / u64::from(FRAMES_PER_SECOND)
+}
+
+/// One millisecond, in nanoseconds: the video's time grid, so frames written apart stay apart
+/// in the file and in still names.
+const MILLISECOND: u64 = 1_000_000;
+
+impl Recorder {
+    /// Takes a complete screen image, and writes it when time zero is known.
+    fn video(&self, stream: &SCStream, sample: &CMSampleBuffer) {
+        if !is_complete(sample) {
+            return;
+        }
+        // SAFETY: ScreenCaptureKit hands a valid sample buffer for the duration of the call.
+        #[expect(
+            unsafe_code,
+            reason = "reading a sample buffer is an FFI call objc2 marks unsafe"
+        )]
+        let buffer = unsafe { sample.image_buffer() };
+        let (Some(image), Some(captured)) =
+            (buffer.and_then(Image::copy), self.host_time(stream, sample))
+        else {
+            return;
+        };
+        let mut guard = self.writing.lock();
+        let Some(writing) = guard.as_mut() else {
+            return;
+        };
+        if writing.start.is_none() {
+            // Before time zero this only records that the screen started.
+            self.timing.admit_video(captured);
+        }
+        // A newer image replaces one the writer has not taken yet.
+        writing.waiting = Some((image, captured));
+        let frame = self.write_waiting(writing);
+        drop(guard);
+        self.publish(frame);
+    }
+
+    /// Writes a microphone sample, and starts the file at the first one after the screen
+    /// started.
+    #[expect(
+        unsafe_code,
+        reason = "starting a session and appending a sample are FFI calls objc2 marks unsafe"
+    )]
+    fn audio(&self, stream: &SCStream, sample: &CMSampleBuffer) {
+        let Some(at) = self.host_time(stream, sample) else {
+            return;
+        };
+        let mut guard = self.writing.lock();
+        let Some(writing) = guard.as_mut() else {
+            return;
+        };
+        let seen = writing.waiting.is_some() || writing.last.is_some();
+        if !seen || !self.timing.admit_audio(at) {
+            return;
+        }
+        if writing.start.is_none() {
+            let Some(time) = cm_time(at) else {
+                return;
+            };
+            // SAFETY: the writer is writing, and the time is valid.
+            unsafe { writing.writer.startSessionAtSourceTime(time) };
+            writing.start = Some(at);
+        }
+        // SAFETY: the input belongs to a writer that is writing, and the sample is valid.
+        let appended = unsafe {
+            writing.audio.isReadyForMoreMediaData() && writing.audio.appendSampleBuffer(sample)
+        };
+        if appended {
+            self.heard.send_replace(true);
+        } else {
+            self.check_writer(writing);
+        }
+        // The image seen before time zero is the video's first frame.
+        let frame = self.write_waiting(writing);
+        drop(guard);
+        self.publish(frame);
+    }
+
+    /// Writes the waiting image, if the writer can take it, at its capture time on the
+    /// millisecond grid, or a millisecond after the last frame when that is later.
+    fn write_waiting(&self, writing: &mut Writing) -> Option<Frame> {
+        let start = writing.start?;
+        let captured = writing.waiting.as_ref().map(|(_, captured)| *captured)?;
+        let at = start + captured.saturating_sub(start).div_ceil(MILLISECOND) * MILLISECOND;
+        let at = match &writing.last {
+            Some((_, last)) => at.max(last + MILLISECOND),
+            None => at,
+        };
+        let (image, _) = writing.waiting.take()?;
+        let Some(frame) = self.append(writing, &image, at) else {
+            // The writer is busy: the image waits for the next tick unless a newer one comes.
+            writing.waiting = Some((image, captured));
+            return None;
+        };
+        writing.last = Some((image, at));
+        Some(frame)
+    }
+
+    /// Writes what is due at the timer: a waiting image, or the last image again when the
+    /// screen has been idle for a frame; `false` once the file is done, which ends the timer.
+    fn tick(&self) -> bool {
+        let mut guard = self.writing.lock();
+        let Some(writing) = guard.as_mut() else {
+            return false;
+        };
+        let mut frame = self.write_waiting(writing);
+        if frame.is_none() && writing.waiting.is_none() {
+            frame = self.repeat(writing, clock::now().as_nanos());
+        }
+        drop(guard);
+        self.publish(frame);
+        true
+    }
+
+    /// Writes the last image again at `now`, on the millisecond grid, once a frame interval has
+    /// passed since the last frame.
+    fn repeat(&self, writing: &mut Writing, now: u64) -> Option<Frame> {
+        let start = writing.start?;
+        let last_at = writing.last.as_ref().map(|(_, at)| *at)?;
+        if now < last_at + frame_interval() {
+            return None;
+        }
+        let at = start + (now - start) / MILLISECOND * MILLISECOND;
+        let (image, _) = writing.last.take()?;
+        let frame = self.append(writing, &image, at);
+        let written_at = if frame.is_some() { at } else { last_at };
+        writing.last = Some((image, written_at));
+        frame
+    }
+
+    /// Appends `image` at `at`; the frame for stills when the writer took it.
+    #[expect(
+        unsafe_code,
+        reason = "appending a pixel buffer is an FFI call objc2 marks unsafe"
+    )]
+    fn append(&self, writing: &Writing, image: &Image, at: u64) -> Option<Frame> {
+        let time = cm_time(at)?;
+        // SAFETY: the time is valid and later than every earlier frame's, and the adaptor's
+        // input belongs to a writer that is writing.
+        let appended = unsafe {
+            writing.video.isReadyForMoreMediaData()
+                && writing
+                    .adaptor
+                    .appendPixelBuffer_withPresentationTime(&image.buffer, time)
+        };
+        if !appended {
+            self.check_writer(writing);
+            return None;
+        }
+        self.timing.admit_video(at);
+        Some(Frame {
+            at: self.timing.position(at)?,
+            width: image.width,
+            height: image.height,
+            stride: image.stride,
+            pixels: Box::new(Arc::clone(&image.pixels)),
+        })
+    }
+
+    /// Hands a written frame to the stills.
+    fn publish(&self, frame: Option<Frame>) {
+        if let Some(frame) = frame {
+            self.frames.send_replace(Some(Arc::new(frame)));
+        }
+    }
+
+    /// A sample's time on the host clock, in nanoseconds; `None` for a sample without a valid
+    /// time, and an ended capture when the stream does not run on the host clock.
+    #[expect(
+        unsafe_code,
+        reason = "reading a sample's time and the stream's clock are FFI calls objc2 marks unsafe"
+    )]
+    fn host_time(&self, stream: &SCStream, sample: &CMSampleBuffer) -> Option<u64> {
+        // SAFETY: reading the stream's clock and the host clock has no preconditions.
+        let on_host = unsafe {
+            stream.synchronizationClock().is_none_or(|clock| {
+                let host = CMClock::host_time_clock();
+                let (clock, host): (&CFType, &CFType) = (&clock, &host);
+                clock == host
+            })
+        };
+        if !on_host {
+            self.fail("the screen capture does not run on the host clock, which drawings use");
+            return None;
+        }
+        // SAFETY: the sample is valid for the call.
+        clock::instant(unsafe { sample.presentation_time_stamp() }).map(MonotonicTime::as_nanos)
+    }
+
+    /// Ends the capture when the writer has failed.
+    #[expect(
+        unsafe_code,
+        reason = "reading the writer's state is an FFI call objc2 marks unsafe"
+    )]
+    fn check_writer(&self, writing: &Writing) {
+        // SAFETY: reading the writer's status and error has no preconditions.
+        if unsafe { writing.writer.status() } == AVAssetWriterStatus::Failed {
+            self.fail(&describe(unsafe { writing.writer.error() }.as_deref()));
+        }
+    }
+
+    /// Ends the capture with `reason`.
+    fn fail(&self, reason: &str) {
+        tracing::warn!(reason, "the screen capture ended");
+        self.progress
+            .send_replace(Progress::Ended(reason.to_owned()));
+    }
+
+    /// Finishes the file at `stopped`, a host-clock instant, and answers `done` once the writer
+    /// has written it.
+    ///
+    /// The last image holds until a frame interval past its time, or until the stop when that
+    /// is later, which is where the file ends.
+    #[expect(
+        unsafe_code,
+        reason = "ending a session and finishing a writer are FFI calls objc2 marks unsafe"
+    )]
+    fn finish(&self, stopped: u64, done: oneshot::Sender<eyre::Result<()>>) {
+        let mut guard = self.writing.lock();
+        if let Some(writing) = guard.as_mut() {
+            let frame = self.write_waiting(writing);
+            self.publish(frame);
+            // A last repeat a frame before the stop makes the file reach it.
+            let frame = self.repeat(writing, stopped.saturating_sub(frame_interval()));
+            self.publish(frame);
+        }
+        let Some(writing) = guard.take() else {
+            if done
+                .send(Err(eyre::eyre!("the file was already finished")))
+                .is_err()
+            {
+                tracing::debug!("nobody waited for the file");
+            }
+            return;
+        };
+        drop(guard);
+        let end = writing
+            .last
+            .as_ref()
+            .map(|(_, at)| at + frame_interval())
+            .and_then(cm_time);
+        if let Some(end) = end {
+            // SAFETY: the session started, and `end` is past every sample's time.
+            unsafe { writing.writer.endSessionAtSourceTime(end) };
+        }
+        let writer = writing.writer;
+        let finished = Retained::clone(&writer);
+        let done = Mutex::new(Some(done));
+        let handler = RcBlock::new(move || {
+            // SAFETY: reading the writer's status and error has no preconditions.
+            let result = if unsafe { finished.status() } == AVAssetWriterStatus::Completed {
+                Ok(())
+            } else {
+                Err(eyre::eyre!(
+                    "failed to finish the video: {}",
+                    describe(unsafe { finished.error() }.as_deref())
+                ))
+            };
+            if let Some(done) = done.lock().take()
+                && done.send(result).is_err()
+            {
+                tracing::debug!("nobody waited for the file");
+            }
+        });
+        // SAFETY: the writer copies the handler; it marks the inputs finished itself.
+        unsafe { writer.finishWritingWithCompletionHandler(&handler) };
+    }
+
+    /// Discards the file, which the writer removes.
+    #[expect(
+        unsafe_code,
+        reason = "cancelling a writer is an FFI call objc2 marks unsafe"
+    )]
+    fn cancel(&self) {
+        let Some(writing) = self.writing.lock().take() else {
+            return;
+        };
+        // SAFETY: cancelling is allowed in any state, and nothing appends afterwards.
+        unsafe { writing.writer.cancelWriting() };
+        // A writer that already failed leaves its partial file behind when cancelled.
+        match std::fs::remove_file(&writing.path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => tracing::warn!(?err, "failed to remove the video of a failed capture"),
+        }
+    }
+}
+
+/// A host-clock time in nanoseconds as a `CMTime`.
+fn cm_time(at: u64) -> Option<CMTime> {
+    // SAFETY: making a CMTime from a value and a timescale has no preconditions.
+    #[expect(
+        unsafe_code,
+        reason = "making a CMTime is an FFI call objc2 marks unsafe"
+    )]
+    let time = unsafe { CMTime::new(i64::try_from(at).ok()?, NANOS) };
+    Some(time)
+}
+
+/// Whether a screen sample carries a complete new frame, rather than an idle, blank or
+/// suspended update.
+#[expect(
+    unsafe_code,
+    reason = "reading sample attachments and the status key are FFI that Rust declares unsafe"
+)]
+fn is_complete(sample: &CMSampleBuffer) -> bool {
+    // SAFETY: the sample is valid for the call, and its attachments are dictionaries.
+    let Some(attachments) = (unsafe { sample.sample_attachments_array(false) }) else {
+        return false;
+    };
+    // SAFETY: ScreenCaptureKit's attachments array holds string-keyed dictionaries.
+    let attachments = unsafe { attachments.cast_unchecked::<CFDictionary<CFString, CFNumber>>() };
+    let Some(info) = attachments.get(0) else {
+        return false;
+    };
+    // SAFETY: ScreenCaptureKit sets this constant when it loads, and `NSString` is toll-free
+    // bridged to `CFString`.
+    let key =
+        unsafe { &*std::ptr::from_ref::<NSString>(SCStreamFrameInfoStatus).cast::<CFString>() };
+    info.get(key)
+        .and_then(|status| status.as_isize())
+        .is_some_and(|status| status == SCFrameStatus::Complete.0)
+}
+
+impl Image {
+    /// Copies the pixels out of `buffer`; `None` when Core Video refuses to lock it.
+    #[expect(
+        unsafe_code,
+        reason = "locking and reading a pixel buffer are FFI calls that Rust declares unsafe"
+    )]
+    fn copy(buffer: CFRetained<CVPixelBuffer>) -> Option<Self> {
+        // SAFETY: `buffer` is a valid pixel buffer, unlocked below with the same flags.
+        if unsafe { CVPixelBufferLockBaseAddress(&buffer, CVPixelBufferLockFlags::ReadOnly) } != 0 {
+            return None;
+        }
+        let (stride, height) = (
+            CVPixelBufferGetBytesPerRow(&buffer),
+            CVPixelBufferGetHeight(&buffer),
+        );
+        let base = CVPixelBufferGetBaseAddress(&buffer)
+            .cast::<u8>()
+            .cast_const();
+        let pixels = (!base.is_null()).then(|| {
+            // SAFETY: the locked buffer holds `stride * height` bytes at `base` until unlocked.
+            Arc::from(unsafe { std::slice::from_raw_parts(base, stride * height) })
+        });
+        // SAFETY: the buffer was locked above with these flags.
+        unsafe { CVPixelBufferUnlockBaseAddress(&buffer, CVPixelBufferLockFlags::ReadOnly) };
+        Some(Self {
+            width: u32::try_from(CVPixelBufferGetWidth(&buffer)).ok()?,
+            height: u32::try_from(height).ok()?,
+            stride,
+            pixels: pixels?,
+            buffer,
+        })
+    }
+}
+
+/// A stream and the object that receives its samples, which the stream does not keep alive.
+struct Stream {
+    stream: Retained<SCStream>,
+    #[expect(
+        dead_code,
+        reason = "kept only so the stream's delegate and outputs stay alive"
+    )]
+    output: Retained<StreamOutput>,
+}
+
+// SAFETY: across threads the stream is only started and stopped, which ScreenCaptureKit allows
+// from any thread, and the output is only kept alive; its methods run on the capture queue.
+#[expect(unsafe_code, reason = "ScreenCaptureKit objects carry no Send marker")]
+unsafe impl Send for Stream {}
+// SAFETY: as above.
+#[expect(unsafe_code, reason = "ScreenCaptureKit objects carry no Sync marker")]
+unsafe impl Sync for Stream {}
+
+/// A display ScreenCaptureKit listed, handed from its completion handler to the capture.
+struct SharedDisplay(Retained<SCDisplay>);
+
+// SAFETY: a listed display is an immutable description, read only for its ID and to build a
+// content filter.
+#[expect(unsafe_code, reason = "ScreenCaptureKit objects carry no Send marker")]
+unsafe impl Send for SharedDisplay {}
+
+impl Writing {
+    /// Creates the file and the writer: H.264 video of `video`'s size and AAC microphone audio.
+    #[expect(
+        unsafe_code,
+        reason = "AVFoundation's constructors and its constant names are FFI that Rust declares \
+                  unsafe"
+    )]
+    fn new(path: &std::path::Path, video: VideoSize) -> eyre::Result<Self> {
+        // SAFETY: AVFoundation sets these constants when it loads and never changes them.
+        let names = unsafe {
+            (
+                AVFileTypeMPEG4,
+                AVMediaTypeVideo,
+                AVMediaTypeAudio,
+                AVVideoCodecKey,
+                AVVideoCodecTypeH264,
+                AVVideoWidthKey,
+                AVVideoHeightKey,
+                AVFormatIDKey,
+                AVSampleRateKey,
+                AVNumberOfChannelsKey,
+            )
+        };
+        let (
+            Some(mpeg4),
+            Some(video_type),
+            Some(audio_type),
+            Some(codec_key),
+            Some(h264),
+            Some(width_key),
+            Some(height_key),
+            Some(format_key),
+            Some(rate_key),
+            Some(channels_key),
+        ) = names
+        else {
+            eyre::bail!("AVFoundation is missing a constant screenyap needs");
+        };
+        let url = NSURL::from_file_path(path).ok_or_eyre("the video's path is not a file URL")?;
+        // SAFETY: the URL names a file, and the type is one AVFoundation defines.
+        let writer = unsafe {
+            AVAssetWriter::initWithURL_fileType_error(AVAssetWriter::alloc(), &url, mpeg4)
+        }
+        .map_err(|err| eyre::eyre!("failed to create the video: {}", describe(Some(&err))))?;
+
+        let width = NSNumber::numberWithUnsignedInt(video.width);
+        let height = NSNumber::numberWithUnsignedInt(video.height);
+        let video_settings = NSDictionary::<NSString, AnyObject>::from_slices(
+            &[codec_key, width_key, height_key],
+            &[h264.as_ref(), width.as_ref(), height.as_ref()],
+        );
+        let format = NSNumber::numberWithUnsignedInt(kAudioFormatMPEG4AAC);
+        let rate = NSNumber::numberWithDouble(SAMPLE_RATE);
+        let channels = NSNumber::numberWithUnsignedInt(CHANNELS);
+        let audio_settings = NSDictionary::<NSString, AnyObject>::from_slices(
+            &[format_key, rate_key, channels_key],
+            &[format.as_ref(), rate.as_ref(), channels.as_ref()],
+        );
+        // SAFETY: the settings use AVFoundation's keys with values of the documented types.
+        let (video_input, audio_input) = unsafe {
+            (
+                AVAssetWriterInput::initWithMediaType_outputSettings(
+                    AVAssetWriterInput::alloc(),
+                    video_type,
+                    Some(&video_settings),
+                ),
+                AVAssetWriterInput::initWithMediaType_outputSettings(
+                    AVAssetWriterInput::alloc(),
+                    audio_type,
+                    Some(&audio_settings),
+                ),
+            )
+        };
+        // SAFETY: the inputs are new, and the writer has not started.
+        unsafe {
+            writer.setMovieTimeScale(MILLISECONDS);
+            video_input.setMediaTimeScale(MILLISECONDS);
+            video_input.setExpectsMediaDataInRealTime(true);
+            audio_input.setExpectsMediaDataInRealTime(true);
+            eyre::ensure!(
+                writer.canAddInput(&video_input) && writer.canAddInput(&audio_input),
+                "the video file refuses a video or an audio track"
+            );
+            writer.addInput(&video_input);
+            writer.addInput(&audio_input);
+        }
+        // SAFETY: the input is attached to a writer that has not started, and no source
+        // attributes are given, so the adaptor takes the stream's buffers as they are.
+        let adaptor = unsafe {
+            AVAssetWriterInputPixelBufferAdaptor::initWithAssetWriterInput_sourcePixelBufferAttributes(
+                AVAssetWriterInputPixelBufferAdaptor::alloc(),
+                &video_input,
+                None,
+            )
+        };
+        // SAFETY: the writer has its inputs and has not started.
+        if !unsafe { writer.startWriting() } {
+            eyre::bail!(
+                "failed to start writing the video: {}",
+                describe(unsafe { writer.error() }.as_deref())
+            );
+        }
+        Ok(Self {
+            writer,
+            video: video_input,
+            adaptor,
+            audio: audio_input,
+            start: None,
+            waiting: None,
+            last: None,
+            path: path.to_owned(),
+        })
+    }
+}
+
+/// The ScreenCaptureKit display for `display`.
+async fn shareable_display(display: Display) -> eyre::Result<SharedDisplay> {
+    request_display(display)
+        .await
+        .map_err(|_| eyre::eyre!("ScreenCaptureKit never listed the displays"))?
+}
+
+/// Asks ScreenCaptureKit for the display `display`; the handler, which may not cross threads,
+/// lives only for the call.
+#[expect(
+    unsafe_code,
+    reason = "listing shareable content is an FFI call objc2 marks unsafe"
+)]
+fn request_display(display: Display) -> oneshot::Receiver<eyre::Result<SharedDisplay>> {
+    let (answer, reply) = oneshot::channel();
+    let answer = Mutex::new(Some(answer));
+    let handler = RcBlock::new(
+        move |content: *mut SCShareableContent, error: *mut NSError| {
+            // SAFETY: the handler gets a valid content object or error, or null, which it retains
+            // to keep past the call.
+            let (content, error) = unsafe { (Retained::retain(content), Retained::retain(error)) };
+            let found = match content {
+                // SAFETY: reading a display's ID has no preconditions.
+                Some(content) => unsafe { content.displays() }
+                    .iter()
+                    .find(|candidate| unsafe { candidate.displayID() } == display.id)
+                    .map(SharedDisplay)
+                    .ok_or_else(|| eyre::eyre!("the display to record is not shareable")),
+                None => Err(eyre::eyre!(
+                    "macOS refused to share the screen: {}; allow screenyap under System Settings > \
+                 Privacy & Security > Screen & System Audio Recording",
+                    describe(error.as_deref())
+                )),
+            };
+            if let Some(answer) = answer.lock().take()
+                && answer.send(found).is_err()
+            {
+                tracing::debug!("nobody waited for the shareable displays");
+            }
+        },
+    );
+    // SAFETY: ScreenCaptureKit copies the handler and calls it once.
+    unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&handler) };
+    reply
+}
+
+/// Creates the stream of `source`, in points of `display`, scaled to `video`, with the screen
+/// and the microphone delivered to `recorder` on `queue`.
+#[expect(
+    unsafe_code,
+    reason = "configuring and creating a stream are FFI calls objc2 marks unsafe"
+)]
+fn open_stream(
+    display: &SCDisplay,
+    source: CGRect,
+    video: VideoSize,
+    queue: &DispatchQueue,
+    recorder: &Arc<Recorder>,
+) -> eyre::Result<Stream> {
+    let output = StreamOutput::new(Arc::clone(recorder));
+    // SAFETY: every setter gets a value of its documented type on a new configuration, and the
+    // stream gets a filter, a configuration and a delegate that outlive it.
+    let stream = unsafe {
+        let filter = SCContentFilter::initWithDisplay_excludingWindows(
+            SCContentFilter::alloc(),
+            display,
+            &NSArray::new(),
+        );
+        let config = SCStreamConfiguration::new();
+        config.setSourceRect(source);
+        config.setWidth(usize::try_from(video.width)?);
+        config.setHeight(usize::try_from(video.height)?);
+        config.setScalesToFit(true);
+        config.setPixelFormat(kCVPixelFormatType_32BGRA);
+        config.setMinimumFrameInterval(CMTime::new(1, i32::try_from(FRAMES_PER_SECOND)?));
+        config.setQueueDepth(QUEUE_DEPTH);
+        config.setShowsCursor(true);
+        config.setCapturesAudio(false);
+        config.setCaptureMicrophone(true);
+        SCStream::initWithFilter_configuration_delegate(
+            SCStream::alloc(),
+            &filter,
+            &config,
+            Some(ProtocolObject::from_ref(&*output)),
+        )
+    };
+    for kind in [SCStreamOutputType::Screen, SCStreamOutputType::Microphone] {
+        // SAFETY: the output outlives the stream, and the queue is serial.
+        unsafe {
+            stream.addStreamOutput_type_sampleHandlerQueue_error(
+                ProtocolObject::from_ref(&*output),
+                kind,
+                Some(queue),
+            )
+        }
+        .map_err(|err| eyre::eyre!("failed to receive the capture: {}", describe(Some(&err))))?;
+    }
+    Ok(Stream { stream, output })
+}
+
+/// Starts `stream` and waits until ScreenCaptureKit confirms it.
+#[expect(
+    unsafe_code,
+    reason = "starting a stream is an FFI call objc2 marks unsafe"
+)]
+async fn start_stream(stream: &Stream) -> eyre::Result<()> {
+    // SAFETY: ScreenCaptureKit copies the handler and calls it once.
+    request(|handler| unsafe {
+        stream
+            .stream
+            .startCaptureWithCompletionHandler(Some(handler));
+    })
+    .await
+    .map_err(|_| eyre::eyre!("ScreenCaptureKit never started the capture"))?
+    .map_err(|reason| {
+        eyre::eyre!(
+            "macOS refused to record the screen: {reason}; allow screenyap under System \
+                 Settings > Privacy & Security > Screen & System Audio Recording and Microphone"
+        )
+    })
+}
+
+/// Stops `stream` and waits until ScreenCaptureKit confirms it.
+#[expect(
+    unsafe_code,
+    reason = "stopping a stream is an FFI call objc2 marks unsafe"
+)]
+async fn stop_stream(stream: &Stream) -> eyre::Result<()> {
+    // SAFETY: ScreenCaptureKit copies the handler and calls it once.
+    request(|handler| unsafe {
+        stream
+            .stream
+            .stopCaptureWithCompletionHandler(Some(handler));
+    })
+    .await
+    .map_err(|_| eyre::eyre!("ScreenCaptureKit never stopped the capture"))?
+    .map_err(|reason| eyre::eyre!("{reason}"))
+}
+
+/// Makes `call` with a completion handler, and returns where the handler reports whether it got
+/// an error; the handler, which may not cross threads, lives only for the call.
+fn request(
+    call: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)>),
+) -> oneshot::Receiver<Result<(), String>> {
+    let (answer, reply) = oneshot::channel();
+    let answer = Mutex::new(Some(answer));
+    let handler = RcBlock::new(move |error: *mut NSError| {
+        // SAFETY: the handler gets a valid error or null.
+        #[expect(unsafe_code, reason = "the handler's error is a raw pointer")]
+        let error = unsafe { error.as_ref() };
+        let result = match error {
+            Some(error) => Err(describe(Some(error))),
+            None => Ok(()),
+        };
+        if let Some(answer) = answer.lock().take()
+            && answer.send(result).is_err()
+        {
+            tracing::debug!("nobody waited for ScreenCaptureKit");
+        }
+    });
+    call(&handler);
+    reply
+}
+
+/// What an error says, or that there was none.
+fn describe(error: Option<&NSError>) -> String {
+    error.map_or_else(
+        || "no reason given".to_owned(),
+        |error| error.localizedDescription().to_string(),
+    )
+}
+
+define_class!(
+    // SAFETY: `NSObject` has no subclassing requirements, and `StreamOutput` does not implement
+    // `Drop`.
+    #[unsafe(super = NSObject)]
+    #[name = "ScreenyapStreamOutput"]
+    #[ivars = Arc<Recorder>]
+    struct StreamOutput;
+
+    // SAFETY: `NSObjectProtocol` has no safety requirements.
+    unsafe impl NSObjectProtocol for StreamOutput {}
+
+    // SAFETY: the method's signature matches the protocol's.
+    unsafe impl SCStreamOutput for StreamOutput {
+        #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
+        fn did_output(&self, stream: &SCStream, sample: &CMSampleBuffer, kind: SCStreamOutputType) {
+            match kind {
+                SCStreamOutputType::Screen => self.ivars().video(stream, sample),
+                SCStreamOutputType::Microphone => self.ivars().audio(stream, sample),
+                _ => {}
+            }
+        }
+    }
+
+    // SAFETY: the method's signature matches the protocol's.
+    unsafe impl SCStreamDelegate for StreamOutput {
+        #[unsafe(method(stream:didStopWithError:))]
+        fn did_stop(&self, _stream: &SCStream, error: &NSError) {
+            self.ivars().fail(&describe(Some(error)));
+        }
+    }
+);
+
+impl StreamOutput {
+    fn new(recorder: Arc<Recorder>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(recorder);
+        // SAFETY: `NSObject`'s `init` is the designated initializer.
+        #[expect(
+            unsafe_code,
+            reason = "calling a superclass initializer is a raw message send"
+        )]
+        unsafe {
+            msg_send![super(this), init]
+        }
+    }
+}

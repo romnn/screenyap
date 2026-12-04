@@ -17,9 +17,10 @@ use x11rb::rust_connection::RustConnection;
 
 use super::Command;
 use super::desktop;
+use super::ink;
 use super::setup::{OVERHANG, Setup, overhung};
 use crate::clock::MonotonicTime;
-use crate::drawing::stroke::{self, Stroke};
+use crate::drawing::stroke::Stroke;
 use crate::drawing::{FinishedDrawing, Shape, Tool};
 use crate::geometry::{Point, Rect};
 
@@ -288,7 +289,7 @@ impl State {
                     self.erase(point, point);
                 } else {
                     self.damage
-                        .push(Rect::spanning(point, point).grown(stroke::reach(self.scale)));
+                        .push(Rect::spanning(point, point).grown(ink::reach(self.scale)));
                 }
             }
             Mode::Drawing {
@@ -318,7 +319,7 @@ impl State {
                 drag: Some(Drag::Ink(stroke)),
                 ..
             } => {
-                let reach = stroke::reach(self.scale);
+                let reach = ink::reach(self.scale);
                 self.damage.extend(
                     stroke
                         .extend(point)
@@ -379,7 +380,7 @@ impl State {
         };
         if stroke.is_accidental(self.scale) {
             self.damage
-                .push(stroke.bounds().grown(stroke::reach(self.scale)));
+                .push(stroke.bounds().grown(ink::reach(self.scale)));
             return None;
         }
         let drawing = stroke.finish(monotonic_now(), self.scale);
@@ -389,7 +390,7 @@ impl State {
 
     /// Removes every drawing the eraser touches on its way from `from` to `to`.
     fn erase(&mut self, from: Point, to: Point) {
-        let (scale, reach) = (self.scale, stroke::reach(self.scale));
+        let (scale, reach) = (self.scale, ink::reach(self.scale));
         let damage = &mut self.damage;
         self.strokes.retain(|stroke| {
             let touched = stroke.touched_by(from, to, scale);

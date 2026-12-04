@@ -1,4 +1,7 @@
 //! The capture's timeline: time zero of the file, and where a running time lands in it.
+//!
+//! A running time is a capture clock's time, in nanoseconds, since the capture's base time:
+//! the pipeline's running time on Linux, and the host clock with a base time of zero on macOS.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -13,7 +16,7 @@ const UNSET: u64 = u64::MAX;
 
 /// The shared clock facts every part of the capture converts times with.
 #[derive(Debug)]
-pub(super) struct Timing {
+pub struct Timing {
     /// Whether the screen has delivered a frame.
     video_started: AtomicBool,
     /// Time zero of the file, as a running time.
@@ -25,7 +28,7 @@ pub(super) struct Timing {
 }
 
 impl Timing {
-    pub(super) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             video_started: AtomicBool::new(false),
             origin: AtomicU64::new(UNSET),
@@ -40,7 +43,7 @@ impl Timing {
     }
 
     /// Whether a video frame with running time `running` belongs in the file.
-    pub(super) fn admit_video(&self, running: u64) -> bool {
+    pub fn admit_video(&self, running: u64) -> bool {
         self.video_started.store(true, Ordering::Release);
         let kept = self.origin().is_some_and(|origin| running >= origin);
         if kept {
@@ -53,7 +56,7 @@ impl Timing {
     /// after the screen started becomes time zero.
     ///
     /// Audio buffers arrive in order on one streaming thread, so every later buffer is kept.
-    pub(super) fn admit_audio(&self, running: u64) -> bool {
+    pub fn admit_audio(&self, running: u64) -> bool {
         if self.origin().is_some() {
             return true;
         }
@@ -67,7 +70,7 @@ impl Timing {
 
     /// The file position of running time `running`; `None` before time zero is known and for
     /// any time before it.
-    pub(super) fn position(&self, running: u64) -> Option<Duration> {
+    pub fn position(&self, running: u64) -> Option<Duration> {
         running
             .checked_sub(self.origin()?)
             .map(Duration::from_nanos)
@@ -76,22 +79,22 @@ impl Timing {
     /// The file position of clock instant `at` in a pipeline started at `base_time`; `None` for
     /// an instant before the pipeline started or before time zero, such as a drawing that
     /// belongs to an earlier recording.
-    pub(super) fn position_at(&self, at: MonotonicTime, base_time: u64) -> Option<Duration> {
+    pub fn position_at(&self, at: MonotonicTime, base_time: u64) -> Option<Duration> {
         self.position(at.as_nanos().checked_sub(base_time)?)
     }
 
     /// Whether the screen has delivered a frame yet.
-    pub(super) fn video_started(&self) -> bool {
+    pub fn video_started(&self) -> bool {
         self.video_started.load(Ordering::Acquire)
     }
 
     /// Becomes true when time zero is known.
-    pub(super) fn started(&self) -> watch::Receiver<bool> {
+    pub fn started(&self) -> watch::Receiver<bool> {
         self.started.subscribe()
     }
 
     /// How long the file is: up to the end of its last video frame.
-    pub(super) fn duration(&self) -> Duration {
+    pub fn duration(&self) -> Duration {
         let frame = Duration::from_secs(1) / FRAMES_PER_SECOND;
         self.position(self.latest.load(Ordering::Acquire))
             .map_or(Duration::ZERO, |last| last + frame)

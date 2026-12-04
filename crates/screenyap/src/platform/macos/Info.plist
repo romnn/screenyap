@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>com.romnn.screenyap</string>
+	<key>CFBundleName</key>
+	<string>screenyap</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>screenyap records what you say along with the screen, so a coding agent can hear what you meant.</string>
+</dict>
+</plist>

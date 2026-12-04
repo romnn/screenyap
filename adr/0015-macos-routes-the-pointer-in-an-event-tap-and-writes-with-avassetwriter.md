@@ -1,6 +1,6 @@
 # 15. macOS routes the pointer in an event tap, names the focused window through Accessibility, and writes with AVAssetWriter
 
-**Status:** accepted · **Date:** 2026-12-04 · **Amends:** the macOS parts of [ADR 3](0003-each-platform-gets-its-own-small-native-overlay.md), [ADR 4](0004-read-global-keys-from-evdev-on-linux-and-an-event-tap-on-macos.md), [ADR 6](0006-capture-with-the-portal-and-gstreamer-on-linux-and-screencapturekit-on-macos.md), [ADR 9](0009-ship-a-single-cli-binary-per-platform.md) and [ADR 12](0012-window-recordings-record-the-focused-window-or-a-dragged-area.md), and [ADR 13](0013-screenyap-setup-grants-keyboard-access-through-a-udev-rule.md) for macOS
+**Status:** accepted, its overlay painting amended by [ADR 16](0016-the-macos-overlay-draws-ink-as-core-animation-shape-layers.md) and its video timing by [ADR 17](0017-the-macos-capture-writes-each-image-at-its-capture-time.md) · **Date:** 2026-12-04 · **Amends:** the macOS parts of [ADR 3](0003-each-platform-gets-its-own-small-native-overlay.md), [ADR 4](0004-read-global-keys-from-evdev-on-linux-and-an-event-tap-on-macos.md), [ADR 6](0006-capture-with-the-portal-and-gstreamer-on-linux-and-screencapturekit-on-macos.md), [ADR 9](0009-ship-a-single-cli-binary-per-platform.md) and [ADR 12](0012-window-recordings-record-the-focused-window-or-a-dragged-area.md), and [ADR 13](0013-screenyap-setup-grants-keyboard-access-through-a-udev-rule.md) for macOS
 
 ## Context
 

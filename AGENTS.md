@@ -29,7 +29,6 @@ Everything runs through [Task](https://taskfile.dev) (`taskfile.yaml`); run a `t
 From Linux, `task lint:fc` checks the macOS target through cargo-zigbuild without the default `local-whisper` feature, whose Metal build needs Apple's SDK; macOS checks its own target in full, and Linux only natively.
 
 On Linux the build links the system's GStreamer, which needs `libgstreamer1.0-dev` and `libgstreamer-plugins-base1.0-dev`.
-When Homebrew's `pkg-config` comes first on `PATH`, it resolves GLib from Homebrew and the binary loads two GLibs next to the system GStreamer, so build with `PKG_CONFIG=/usr/bin/pkg-config`.
 
 ## Tests
 
@@ -44,17 +43,18 @@ The binary's crate is `crates/screenyap`; each module owns one part of the workf
 | Module | Owns |
 | --- | --- |
 | `keys/` | the key model, chord parsing (`chord.rs`), and the tracker that turns key events into actions (`tracker.rs`) |
-| `drawing/` | tools, shapes and the ink style; `stroke.rs` is a stroke's geometry and rendering, shared by the Rust overlays |
+| `drawing/` | tools, shapes and the ink style; `stroke.rs` is a stroke's geometry and what a finished drawing reports, shared by the overlays |
 | `geometry.rs`, `video.rs`, `clock.rs` | desktop coordinates; video frames, sizes and the desktop-to-video mapping; the monotonic clock events and frames share |
 | `recording/` | one take, from start to delivery; `stills.rs` finds and saves each drawing's still |
 | `arec/` | the AREC document |
 | `transcribe/` | the transcript, the endpoint client, the local fallback and audio decoding |
 | `daemon.rs`, `config.rs`, `main.rs` | the event loop, the configuration file, and wiring |
-| `platform/` | everything that differs per platform, behind one API (`platform/mod.rs`) |
+| `platform/` | everything that differs per platform, behind one API (`platform/mod.rs`), and the rules both backends share: the capture's timeline (`timing.rs`) and which monitor a recording covers (`placement.rs`) |
 | `platform/linux/input/` | the keyboard reader (`mod.rs`) and `screenyap setup`'s udev rule (`access.rs`) |
-| `platform/linux/capture/` | the ScreenCast portal (`portal.rs`), the GStreamer pipeline (`pipeline.rs`), the timeline (`timing.rs`) and the crop (`crop.rs`) |
-| `platform/linux/x11/` | the X11 overlay: its API (`mod.rs`), X resources (`setup.rs`), pointer and modes (`state.rs`), painting (`paint.rs`), the clipboard (`clipboard.rs`), and what the X server says about the desktop (`desktop.rs`) |
+| `platform/linux/capture/` | the ScreenCast portal (`portal.rs`), the GStreamer pipeline (`pipeline.rs`) and the crop (`crop.rs`) |
+| `platform/linux/x11/` | the X11 overlay: its API (`mod.rs`), X resources (`setup.rs`), pointer and modes (`state.rs`), painting (`paint.rs`), the ink in its bitmap (`ink.rs`), the clipboard (`clipboard.rs`), and what the X server says about the desktop (`desktop.rs`) |
 | `platform/linux/gnome_shell/` | the optional GNOME Shell extension: the D-Bus client (`mod.rs`), installing it (`install.rs`), and its JavaScript (`extension/`) |
+| `platform/macos/` | AppKit on the main thread (`app.rs`), the event tap (`input.rs`), the overlay panel (`overlay.rs`), ScreenCaptureKit into `AVAssetWriter` (`capture.rs`), the host clock (`clock.rs`), displays (`displays.rs`), the focused window (`window.rs`), and the clipboard and notifications (`system.rs`) |
 
 ## Platform code
 
