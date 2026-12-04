@@ -1,6 +1,7 @@
 //! Screen and microphone capture into an MP4 with GStreamer.
 //!
-//! Under Wayland the screen comes from the ScreenCast portal as a PipeWire stream.
+//! Under Wayland the screen comes from the ScreenCast portal as a PipeWire stream, and in an X11
+//! session from the X server itself.
 //! The pipeline crops to the requested region, scales to the video size, encodes H.264 at a
 //! constant frame rate, and muxes it with the microphone as AAC.
 //! A tee hands the scaled frames to the still-image search before encoding.
@@ -32,7 +33,7 @@ use gstreamer::prelude::*;
 use tokio::sync::watch;
 
 use crate::clock::MonotonicTime;
-use crate::geometry::Rect;
+use crate::geometry::{Point, Rect};
 use crate::platform::{CaptureRequest, CaptureSummary};
 use crate::video::{Frame, VideoMapping};
 use pipeline::Progress;
@@ -56,21 +57,58 @@ pub struct Capture {
     progress: watch::Receiver<Progress>,
     frames: watch::Receiver<Option<Arc<Frame>>>,
     portal: Option<PortalSession>,
+    /// Ends the source when the X screen changes under an X11 capture; stopped with the capture.
+    #[expect(
+        dead_code,
+        reason = "held only so that dropping the capture stops the task that watches the screen"
+    )]
+    screen_watch: Option<pipeline::Watch>,
 }
 
-impl Capture {
-    /// Asks the portal for a monitor, then starts recording it.
+/// Where a capture's screen comes from.
+#[derive(Debug)]
+pub enum Screen<'a> {
+    /// The ScreenCast portal shares a monitor, which the user picks unless the portal remembers.
     ///
     /// `monitors` are the overlay's monitor areas; the one the portal shares is found among
     /// them, so the request's region and the drawings use overlay coordinates throughout.
     /// `None` means the overlay uses the compositor's logical coordinates, as the portal does.
+    Portal { monitors: Option<&'a [Rect]> },
+    /// The X server's screen, in which the overlay's coordinates are the screen's pixels.
+    ///
+    /// The capture ends when `changes` changes, since the area it reads may then show
+    /// something else.
+    X11 {
+        monitors: &'a [Rect],
+        pointer: Point,
+        changes: watch::Receiver<u64>,
+    },
+}
+
+impl Capture {
+    /// Starts recording one monitor of `screen`, and the microphone.
     ///
     /// # Errors
     ///
     /// Returns an error when the user cancels the portal dialog, a GStreamer element is missing,
     /// or the pipeline does not deliver a first frame.
-    pub async fn start(request: CaptureRequest, monitors: Option<&[Rect]>) -> eyre::Result<Self> {
-        pipeline::check_elements()?;
+    pub async fn start(request: CaptureRequest, screen: Screen<'_>) -> eyre::Result<Self> {
+        match screen {
+            Screen::Portal { monitors } => Self::start_portal(request, monitors).await,
+            Screen::X11 {
+                monitors,
+                pointer,
+                changes,
+            } => Self::start_x11(request, monitors, pointer, changes).await,
+        }
+    }
+
+    /// Asks the portal for a monitor, then starts recording it.
+    async fn start_portal(
+        request: CaptureRequest,
+        monitors: Option<&[Rect]>,
+    ) -> eyre::Result<Self> {
+        pipeline::check_elements(pipeline::PORTAL_SOURCE)?;
         let mut stream = portal::open_portal_stream(true).await?;
         let mut placed = place(&stream, monitors, request.region);
         if placed.is_err() && stream.restored {
@@ -88,7 +126,7 @@ impl Capture {
             }
         };
         let source = pipeline::screen_source(stream.session.remote.as_raw_fd(), stream.node);
-        let mut capture = match Self::launch(&source, &request.video, monitor, region).await {
+        let mut capture = match Self::launch(&source, &request.video, monitor, region, None).await {
             Ok(capture) => capture,
             Err(err) => {
                 portal::close_portal(stream.session).await;
@@ -100,7 +138,34 @@ impl Capture {
         Ok(capture)
     }
 
-    async fn launch(source: &str, video: &Path, monitor: Rect, region: Rect) -> eyre::Result<Self> {
+    /// Records a part of one monitor of the X server's screen: the area to record cut to the
+    /// monitor holding most of it, or for the whole screen the monitor under the pointer.
+    async fn start_x11(
+        request: CaptureRequest,
+        monitors: &[Rect],
+        pointer: Point,
+        changes: watch::Receiver<u64>,
+    ) -> eyre::Result<Self> {
+        pipeline::check_elements(pipeline::X11_SOURCE)?;
+        let Placement { region, .. } = place_on_x11(monitors, pointer, request.region)?;
+        // The source reads only the region, so nothing needs cropping afterwards.
+        let source = pipeline::x11_source(region);
+        let guard = pipeline::ScreenGuard {
+            area: region,
+            changes,
+        };
+        Self::launch(&source, &request.video, region, region, Some(guard)).await
+    }
+
+    /// Builds and starts the pipeline from `source`; with `guard`, the source ends when the X
+    /// screen changes, guarded from before the first frame on.
+    async fn launch(
+        source: &str,
+        video: &Path,
+        monitor: Rect,
+        region: Rect,
+        guard: Option<pipeline::ScreenGuard>,
+    ) -> eyre::Result<Self> {
         let description = pipeline::description(source, video);
         tracing::debug!(%description, "starting capture pipeline");
         let pipeline = gst::parse::launch(&description)
@@ -116,6 +181,9 @@ impl Capture {
         pipeline::report_sources_ending(&pipeline)?;
         let frames = pipeline::forward_frames(&pipeline, &timing)?;
         let progress = pipeline::watch_bus(&pipeline)?;
+        let screen_watch = guard
+            .map(|guard| pipeline::end_on_change(&pipeline, guard))
+            .transpose()?;
 
         if let Err(err) = pipeline.set_state(gst::State::Playing) {
             pipeline::shut_down(&pipeline);
@@ -149,6 +217,7 @@ impl Capture {
             progress,
             frames,
             portal: None,
+            screen_watch,
         })
     }
 
@@ -260,4 +329,113 @@ fn place(
         None => monitor,
     };
     Ok(Placement { monitor, region })
+}
+
+/// Places a recording on one of the X screen's `monitors`: the one holding the most of `region`,
+/// or for the whole screen the one under the pointer; a recording covers one monitor.
+fn place_on_x11(
+    monitors: &[Rect],
+    pointer: Point,
+    region: Option<Rect>,
+) -> eyre::Result<Placement> {
+    let overlap = |monitor: &Rect| {
+        region
+            .and_then(|region| region.intersect(monitor))
+            .map_or(0.0, |shared| shared.width * shared.height)
+    };
+    let monitor = match region {
+        Some(_) => monitors
+            .iter()
+            .max_by(|a, b| overlap(a).total_cmp(&overlap(b)))
+            .filter(|monitor| overlap(monitor) > 0.0)
+            .ok_or_else(|| eyre::eyre!("the area to record is on no monitor"))?,
+        None => monitors
+            .iter()
+            .find(|monitor| monitor.contains(pointer))
+            .or_else(|| monitors.first())
+            .ok_or_else(|| eyre::eyre!("the X screen has no monitors"))?,
+    };
+    let region = region
+        .and_then(|region| region.intersect(monitor))
+        .unwrap_or(*monitor);
+    // `ximagesrc` reads a last column or row of 0 as the far edge of the screen.
+    eyre::ensure!(
+        region.width >= 2.0 && region.height >= 2.0,
+        "the area to record is less than two pixels wide or high on its monitor"
+    );
+    Ok(Placement {
+        monitor: *monitor,
+        region,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LEFT: Rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 1920.0,
+        height: 1080.0,
+    };
+    const RIGHT: Rect = Rect {
+        x: 1920.0,
+        y: 0.0,
+        width: 2560.0,
+        height: 1440.0,
+    };
+
+    #[test]
+    fn a_screen_recording_takes_the_monitor_under_the_pointer() -> eyre::Result<()> {
+        let placement = place_on_x11(&[LEFT, RIGHT], Point { x: 2000.0, y: 10.0 }, None)?;
+        assert_eq!((placement.monitor, placement.region), (RIGHT, RIGHT));
+        Ok(())
+    }
+
+    #[test]
+    fn an_area_across_monitors_is_cut_to_the_one_holding_most_of_it() -> eyre::Result<()> {
+        // 120 pixels of the area are on the left monitor and 400 on the right one.
+        let area = Rect {
+            x: 1800.0,
+            y: 100.0,
+            width: 520.0,
+            height: 300.0,
+        };
+        let placement = place_on_x11(&[LEFT, RIGHT], Point { x: 0.0, y: 0.0 }, Some(area))?;
+        assert_eq!(placement.monitor, RIGHT);
+        assert_eq!(
+            placement.region,
+            Rect {
+                x: 1920.0,
+                y: 100.0,
+                width: 400.0,
+                height: 300.0
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_window_clipped_to_a_pixel_cannot_be_recorded() {
+        // A window almost entirely left of the screen keeps one column on it.
+        let window = Rect {
+            x: -799.0,
+            y: 100.0,
+            width: 800.0,
+            height: 500.0,
+        };
+        assert!(place_on_x11(&[LEFT, RIGHT], Point { x: 0.0, y: 0.0 }, Some(window)).is_err());
+    }
+
+    #[test]
+    fn an_area_on_no_monitor_cannot_be_recorded() {
+        let area = Rect {
+            x: 5000.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+        };
+        assert!(place_on_x11(&[LEFT, RIGHT], Point { x: 0.0, y: 0.0 }, Some(area)).is_err());
+    }
 }

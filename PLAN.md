@@ -21,7 +21,7 @@ Everything that does not touch the platform is plain, unit-tested Rust: key bind
 1. **Wayland, developed on GNOME (done):** daemon, evdev input, the X11 overlay through XWayland and the optional GNOME Shell extension, portal capture and encoding, still frames, the AREC folder, clipboard.
 2. **Transcription (done):** endpoint client with chunking, local Whisper fallback.
 3. **Window recordings (done):** the focused window through the extension, a dragged area otherwise.
-4. **X11 sessions:** the overlay already runs there; capture needs `ximagesrc`, since the portal's screen cast needs Wayland.
+4. **X11 sessions (done):** `ximagesrc` capture of the pointer's monitor, the focused window from the window manager, and a compositing manager required ([ADR 14](adr/0014-x11-sessions-record-the-pointers-monitor-and-need-a-compositing-manager.md)).
 5. **macOS:** event tap, `NSPanel`, ScreenCaptureKit; type-checked here, tested by the user on a Mac.
 6. **CI end to end** on X11, GNOME Wayland and macOS ([ADR 10](adr/0010-ci-records-real-drawings-end-to-end-on-every-platform.md)), built up alongside each platform rather than at the end.
 

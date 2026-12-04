@@ -53,7 +53,7 @@ The binary's crate is `crates/screenyap`; each module owns one part of the workf
 | `platform/` | everything that differs per platform, behind one API (`platform/mod.rs`) |
 | `platform/linux/input/` | the keyboard reader (`mod.rs`) and `screenyap setup`'s udev rule (`access.rs`) |
 | `platform/linux/capture/` | the ScreenCast portal (`portal.rs`), the GStreamer pipeline (`pipeline.rs`), the timeline (`timing.rs`) and the crop (`crop.rs`) |
-| `platform/linux/x11/` | the X11 overlay: its API (`mod.rs`), X resources (`setup.rs`), pointer and modes (`state.rs`), painting (`paint.rs`) and the clipboard (`clipboard.rs`) |
+| `platform/linux/x11/` | the X11 overlay: its API (`mod.rs`), X resources (`setup.rs`), pointer and modes (`state.rs`), painting (`paint.rs`), the clipboard (`clipboard.rs`), and what the X server says about the desktop (`desktop.rs`) |
 | `platform/linux/gnome_shell/` | the optional GNOME Shell extension: the D-Bus client (`mod.rs`), installing it (`install.rs`), and its JavaScript (`extension/`) |
 
 ## Platform code

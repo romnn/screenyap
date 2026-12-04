@@ -6,17 +6,17 @@ use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use x11rb::CURRENT_TIME;
 use x11rb::connection::Connection as _;
 use x11rb::protocol::Event;
-use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xproto::{
     ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt as _, StackMode, Window,
 };
 use x11rb::rust_connection::RustConnection;
 
 use super::Command;
+use super::desktop;
 use super::setup::{OVERHANG, Setup, overhung};
 use crate::clock::MonotonicTime;
 use crate::drawing::stroke::{self, Stroke};
@@ -67,6 +67,9 @@ pub(super) struct State {
     pub(super) setup: Setup,
     commands: std_mpsc::Receiver<Command>,
     drawings: mpsc::UnboundedSender<FinishedDrawing>,
+    /// Counts the times the screen stopped being recordable as it was: its monitors changed, or
+    /// the compositing manager went away.
+    screen: watch::Sender<u64>,
     ready_at: Instant,
     pub(super) mode: Mode,
     pub(super) strokes: Vec<Stroke>,
@@ -82,12 +85,14 @@ impl State {
         setup: Setup,
         commands: std_mpsc::Receiver<Command>,
         drawings: mpsc::UnboundedSender<FinishedDrawing>,
+        screen: watch::Sender<u64>,
     ) -> Self {
         Self {
             connection,
             setup,
             commands,
             drawings,
+            screen,
             ready_at: Instant::now() + SETTLE_TIME,
             mode: Mode::Hidden,
             strokes: Vec::new(),
@@ -151,6 +156,14 @@ impl State {
                     .height(u32::from(overhung(configure.height)));
                 self.connection.configure_window(windows.ink, &size)?;
                 self.connection.configure_window(windows.catch, &size)?;
+                self.screen_changed();
+            }
+            Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => self.screen_changed(),
+            Event::XfixesSelectionNotify(notify)
+                if notify.selection == self.setup.atoms.compositing_manager
+                    && notify.owner == x11rb::NONE =>
+            {
+                self.compositor_lost()?;
             }
             // Requests to windows that went away, such as a clipboard requestor, fail harmlessly.
             Event::Error(err) => tracing::debug!(?err, "X request failed"),
@@ -163,6 +176,12 @@ impl State {
         let windows = self.setup.windows;
         match command {
             Command::Begin { scale } => {
+                if !self.blended()? {
+                    // The capture of this take ends on the change, and the take with it.
+                    tracing::warn!("no compositing manager runs; the overlay stays hidden");
+                    self.screen_changed();
+                    return Ok(());
+                }
                 self.settle();
                 self.scale = scale;
                 self.strokes.clear();
@@ -187,7 +206,7 @@ impl State {
                 }
             }
             Command::SelectArea { area } => {
-                if !matches!(self.mode, Mode::Hidden) {
+                if !matches!(self.mode, Mode::Hidden) || !self.blended()? {
                     if area.send(None).is_err() {
                         tracing::debug!("nobody waited for the area");
                     }
@@ -221,25 +240,7 @@ impl State {
                     tracing::debug!("nobody waited for the clipboard");
                 }
             }
-            Command::Monitors { monitors } => {
-                let reply = self
-                    .connection
-                    .randr_get_monitors(self.setup.root, true)?
-                    .reply()?;
-                let areas = reply
-                    .monitors
-                    .iter()
-                    .map(|monitor| Rect {
-                        x: f64::from(monitor.x),
-                        y: f64::from(monitor.y),
-                        width: f64::from(monitor.width),
-                        height: f64::from(monitor.height),
-                    })
-                    .collect();
-                if monitors.send(areas).is_err() {
-                    tracing::debug!("nobody waited for the monitors");
-                }
-            }
+            Command::Query(ask) => ask(&self.connection, &self.setup),
         }
         Ok(())
     }
@@ -411,6 +412,39 @@ impl State {
             catch,
             &ChangeWindowAttributesAux::new().background_pixel(0),
         )?;
+        Ok(())
+    }
+
+    /// Whether the overlay's transparent windows would be blended over the screen if mapped now.
+    fn blended(&self) -> eyre::Result<bool> {
+        Ok(!self.setup.needs_compositing_manager
+            || desktop::composited(&self.connection, &self.setup)?)
+    }
+
+    fn screen_changed(&self) {
+        self.screen.send_modify(|changes| *changes += 1);
+    }
+
+    /// Hides the overlay at once when the compositing manager stops, since its transparent
+    /// windows would turn the screen black: an area selection is cancelled, a drawing in
+    /// progress is finished, and a capture of the screen ends.
+    fn compositor_lost(&mut self) -> eyre::Result<()> {
+        tracing::warn!("the compositing manager stopped; hiding the overlay");
+        match &self.mode {
+            Mode::Selecting { .. } => self.finish_selection(None)?,
+            Mode::Drawing { .. } => {
+                if let Some(drawing) = self.finish_drag()
+                    && self.drawings.send(drawing).is_err()
+                {
+                    tracing::debug!("a drawing finished after the daemon stopped");
+                }
+                self.mode = Mode::Hidden;
+                self.connection.unmap_window(self.setup.windows.catch)?;
+                self.connection.unmap_window(self.setup.windows.ink)?;
+            }
+            Mode::Hidden => {}
+        }
+        self.screen_changed();
         Ok(())
     }
 

@@ -29,7 +29,9 @@ impl Desktop {
         eyre::bail!(NOT_BUILT)
     }
 
-    pub async fn prepare_take(&self) {}
+    pub async fn prepare_take(&self) -> eyre::Result<()> {
+        eyre::bail!(NOT_BUILT)
+    }
 
     pub async fn begin_overlay(&self, _capture: &Capture) -> eyre::Result<()> {
         eyre::bail!(NOT_BUILT)

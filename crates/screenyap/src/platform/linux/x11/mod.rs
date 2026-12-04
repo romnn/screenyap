@@ -13,6 +13,7 @@
 //! which also owns the clipboard selection.
 
 mod clipboard;
+mod desktop;
 mod paint;
 mod setup;
 mod state;
@@ -23,11 +24,13 @@ use std::sync::mpsc as std_mpsc;
 use color_eyre::eyre::{self, WrapErr as _};
 use tokio::sync::{mpsc, oneshot, watch};
 use x11rb::connection::Connection as _;
+use x11rb::errors::ReplyError;
 use x11rb::protocol::xproto::{Atom, ClientMessageEvent, ConnectionExt as _, EventMask, Window};
 use x11rb::rust_connection::RustConnection;
 
 use crate::drawing::{FinishedDrawing, Tool};
-use crate::geometry::Rect;
+use crate::geometry::{Point, Rect};
+use crate::platform::WindowInfo;
 use setup::Setup;
 use state::State;
 
@@ -40,6 +43,8 @@ pub struct Overlay {
     commands: std_mpsc::Sender<Command>,
     /// Why the thread stopped, once it has.
     stopped: watch::Receiver<Option<String>>,
+    /// Counts the times the screen stopped being recordable as it was.
+    screen: watch::Receiver<u64>,
 }
 
 impl std::fmt::Debug for Overlay {
@@ -70,11 +75,12 @@ enum Command {
         text: String,
         owned: oneshot::Sender<bool>,
     },
-    /// Lists the monitors' areas.
-    Monitors {
-        monitors: oneshot::Sender<Vec<Rect>>,
-    },
+    /// Runs a query on the thread that owns the connection.
+    Query(Query),
 }
+
+/// A question about the desktop that the overlay's thread answers, as it owns the connection.
+type Query = Box<dyn FnOnce(&RustConnection, &Setup) + Send>;
 
 impl Overlay {
     /// Connects to the X server named by `DISPLAY` and starts the overlay's thread.
@@ -83,23 +89,31 @@ impl Overlay {
     ///
     /// Returns an error when there is no X server or it has no 32-bit visual for transparent
     /// windows.
-    pub fn connect(drawings: mpsc::UnboundedSender<FinishedDrawing>) -> eyre::Result<Self> {
+    /// `needs_compositing_manager` is true for an X11 session, whose X server blends the
+    /// overlay's transparent windows only through one, and false under XWayland, where the
+    /// Wayland compositor blends them.
+    pub fn connect(
+        drawings: mpsc::UnboundedSender<FinishedDrawing>,
+        needs_compositing_manager: bool,
+    ) -> eyre::Result<Self> {
         let (connection, screen) = x11rb::connect(None).wrap_err(
             "screenyap draws through X11, which Wayland desktops provide as XWayland, and could not \
              connect to it; is DISPLAY set?",
         )?;
         let connection = Arc::new(connection);
-        let setup = Setup::create(&connection, screen)?;
+        let setup = Setup::create(&connection, screen, needs_compositing_manager)?;
         let (commands, receiver) = std_mpsc::channel();
         let (stopped_sender, stopped) = watch::channel(None);
+        let (screen_sender, screen) = watch::channel(0);
         let overlay = Self {
             connection: Arc::clone(&connection),
             control: setup.windows.control,
             wake: setup.atoms.wake,
             commands,
             stopped,
+            screen,
         };
-        let state = State::new(connection, setup, receiver, drawings);
+        let state = State::new(connection, setup, receiver, drawings, screen_sender);
         std::thread::Builder::new()
             .name("overlay".to_owned())
             .spawn(move || {
@@ -164,13 +178,56 @@ impl Overlay {
         Ok(())
     }
 
+    /// Changes each time the screen stops being recordable as it was: its monitors changed, or
+    /// the compositing manager went away and the overlay hid.
+    pub fn screen_changes(&self) -> watch::Receiver<u64> {
+        let mut changes = self.screen.clone();
+        changes.mark_unchanged();
+        changes
+    }
+
     /// The monitors' areas in overlay coordinates.
     pub async fn monitors(&self) -> eyre::Result<Vec<Rect>> {
-        let (monitors, reply) = oneshot::channel();
-        self.send(Command::Monitors { monitors })?;
-        reply
+        self.query(desktop::monitors)
             .await
-            .wrap_err("the drawing overlay could not list the monitors")
+            .wrap_err("failed to list the monitors")
+    }
+
+    /// Where the pointer is, in overlay coordinates.
+    pub async fn pointer(&self) -> eyre::Result<Point> {
+        self.query(desktop::pointer)
+            .await
+            .wrap_err("failed to find the pointer")
+    }
+
+    /// Whether a compositing manager runs, which the overlay needs on an X11 session.
+    pub async fn composited(&self) -> eyre::Result<bool> {
+        self.query(desktop::composited)
+            .await
+            .wrap_err("failed to look for a compositing manager")
+    }
+
+    /// The window the window manager says has focus, or `None` when it names none.
+    ///
+    /// Only an X11 session's window manager knows; under XWayland it knows X11 windows only.
+    pub async fn focused_window(&self) -> eyre::Result<Option<WindowInfo>> {
+        self.query(desktop::focused_window)
+            .await
+            .wrap_err("failed to find the focused window")
+    }
+
+    /// Runs `ask` on the overlay's thread and returns its answer.
+    async fn query<T: Send + 'static>(
+        &self,
+        ask: fn(&RustConnection, &Setup) -> Result<T, ReplyError>,
+    ) -> eyre::Result<T> {
+        let (answer, reply) = oneshot::channel();
+        self.send(Command::Query(Box::new(move |connection, setup| {
+            if answer.send(ask(connection, setup)).is_err() {
+                tracing::debug!("nobody waited for the answer");
+            }
+        })))?;
+        Ok(reply.await.wrap_err("the drawing overlay stopped")??)
     }
 
     fn send(&self, command: Command) -> eyre::Result<()> {

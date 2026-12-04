@@ -50,7 +50,7 @@ impl ActiveRecording {
         kind: RecordingKind,
         output_dir: &Path,
     ) -> eyre::Result<Option<Self>> {
-        desktop.prepare_take().await;
+        desktop.prepare_take().await?;
         let (region, source) = match kind {
             RecordingKind::Screen => (None, Source::Screen),
             RecordingKind::Window => match desktop.window_to_record().await? {

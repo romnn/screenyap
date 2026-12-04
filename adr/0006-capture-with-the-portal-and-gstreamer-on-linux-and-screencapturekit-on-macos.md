@@ -1,6 +1,6 @@
 # 6. Capture with the ScreenCast portal and GStreamer on Linux and ScreenCaptureKit on macOS
 
-**Status:** accepted · **Date:** 2026-12-04
+**Status:** accepted; amended by [ADR 14](0014-x11-sessions-record-the-pointers-monitor-and-need-a-compositing-manager.md), which picks the X11 monitor · **Date:** 2026-12-04
 
 ## Context
 

@@ -2,7 +2,9 @@
 
 use color_eyre::eyre::{self, OptionExt as _};
 use x11rb::connection::Connection as _;
+use x11rb::protocol::randr::{ConnectionExt as _, NotifyMask};
 use x11rb::protocol::shape::{self, ConnectionExt as _};
+use x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEventMask};
 use x11rb::protocol::xproto::{
     self, Atom, ChangeWindowAttributesAux, ClipOrdering, ColormapAlloc, ConnectionExt as _,
     CreateGCAux, CreateWindowAux, EventMask, Gcontext, Window, WindowClass,
@@ -28,6 +30,9 @@ pub(super) struct Setup {
     pub(super) gc: Gcontext,
     pub(super) atoms: Atoms,
     pub(super) size: (u16, u16),
+    /// Whether only a compositing manager makes the overlay's windows transparent, as in an X11
+    /// session, rather than the Wayland compositor.
+    pub(super) needs_compositing_manager: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -40,6 +45,11 @@ pub(super) struct Windows {
 
 pub(super) struct Atoms {
     pub(super) wake: Atom,
+    /// `_NET_WM_CM_Sn` for this screen, which a compositing manager owns.
+    pub(super) compositing_manager: Atom,
+    pub(super) net_active_window: Atom,
+    pub(super) net_frame_extents: Atom,
+    pub(super) net_wm_name: Atom,
     pub(super) clipboard: Atom,
     pub(super) targets: Atom,
     pub(super) utf8_string: Atom,
@@ -49,7 +59,12 @@ pub(super) struct Atoms {
 }
 
 impl Setup {
-    pub(super) fn create(connection: &RustConnection, screen: usize) -> eyre::Result<Self> {
+    pub(super) fn create(
+        connection: &RustConnection,
+        screen: usize,
+        needs_compositing_manager: bool,
+    ) -> eyre::Result<Self> {
+        let screen_number = screen;
         let screen = connection
             .setup()
             .roots
@@ -125,15 +140,11 @@ impl Setup {
             x11rb::COPY_FROM_PARENT,
             &CreateWindowAux::new(),
         )?;
-        // Screen size changes, such as a monitor plugged in, arrive on the root window.
-        connection.change_window_attributes(
-            root,
-            &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
-        )?;
         let gc = connection.generate_id()?;
         connection.create_gc(gc, catch, &CreateGCAux::new().graphics_exposures(0))?;
 
-        let atoms = Atoms::intern(connection)?;
+        let atoms = Atoms::intern(connection, screen_number)?;
+        watch_screen(connection, root, control, &atoms, needs_compositing_manager)?;
         connection.flush()?;
         Ok(Self {
             root,
@@ -145,17 +156,22 @@ impl Setup {
             gc,
             atoms,
             size,
+            needs_compositing_manager,
         })
     }
 }
 
 impl Atoms {
-    fn intern(connection: &RustConnection) -> eyre::Result<Self> {
+    fn intern(connection: &RustConnection, screen: usize) -> eyre::Result<Self> {
         let intern = |name: &[u8]| -> eyre::Result<Atom> {
             Ok(connection.intern_atom(false, name)?.reply()?.atom)
         };
         Ok(Self {
             wake: intern(b"_SCREENYAP_WAKE")?,
+            compositing_manager: intern(format!("_NET_WM_CM_S{screen}").as_bytes())?,
+            net_active_window: intern(b"_NET_ACTIVE_WINDOW")?,
+            net_frame_extents: intern(b"_NET_FRAME_EXTENTS")?,
+            net_wm_name: intern(b"_NET_WM_NAME")?,
             clipboard: intern(b"CLIPBOARD")?,
             targets: intern(b"TARGETS")?,
             utf8_string: intern(b"UTF8_STRING")?,
@@ -186,6 +202,35 @@ fn crosshair_cursor(connection: &RustConnection) -> eyre::Result<xproto::Cursor>
     )?;
     connection.close_font(font)?;
     Ok(cursor)
+}
+
+/// Subscribes to what can make the screen unrecordable as it was: a resize of the root window,
+/// a change of the monitor layout, and, where the overlay needs one, the compositing manager
+/// starting or stopping.
+fn watch_screen(
+    connection: &RustConnection,
+    root: Window,
+    control: Window,
+    atoms: &Atoms,
+    needs_compositing_manager: bool,
+) -> eyre::Result<()> {
+    connection.change_window_attributes(
+        root,
+        &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
+    )?;
+    connection.randr_select_input(root, NotifyMask::SCREEN_CHANGE | NotifyMask::CRTC_CHANGE)?;
+    if !needs_compositing_manager {
+        return Ok(());
+    }
+    connection.xfixes_query_version(5, 0)?.reply()?;
+    connection.xfixes_select_selection_input(
+        control,
+        atoms.compositing_manager,
+        SelectionEventMask::SET_SELECTION_OWNER
+            | SelectionEventMask::SELECTION_WINDOW_DESTROY
+            | SelectionEventMask::SELECTION_CLIENT_CLOSE,
+    )?;
+    Ok(())
 }
 
 /// A screen side's length with the overhang on both ends.

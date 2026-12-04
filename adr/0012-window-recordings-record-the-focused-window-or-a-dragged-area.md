@@ -1,6 +1,6 @@
 # 12. Window recordings record the focused window where the desktop names it, and a dragged area otherwise
 
-**Status:** accepted · **Date:** 2026-12-04 · **Supersedes:** [ADR 5](0005-record-windows-by-cropping-the-monitor-capture.md) · **Amends:** item 7 of [ADR 1](0001-record-talk-and-draw-feedback-into-one-folder-for-agents.md), [ADR 2](0002-draw-only-while-a-key-chord-is-held.md)
+**Status:** accepted; amended by [ADR 14](0014-x11-sessions-record-the-pointers-monitor-and-need-a-compositing-manager.md), under which X11 sessions name the focused window · **Date:** 2026-12-04 · **Supersedes:** [ADR 5](0005-record-windows-by-cropping-the-monitor-capture.md) · **Amends:** item 7 of [ADR 1](0001-record-talk-and-draw-feedback-into-one-folder-for-agents.md), [ADR 2](0002-draw-only-while-a-key-chord-is-held.md)
 
 ## Context
 
