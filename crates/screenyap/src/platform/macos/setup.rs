@@ -13,6 +13,8 @@ use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCapture
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
 
+use crate::platform::KeyboardAccess;
+
 /// The Info.plist macOS reads from the binary: it names screenyap, and says why it records the
 /// microphone, without which macOS ends the process when it asks for the microphone.
 #[expect(
@@ -25,11 +27,13 @@ static INFO_PLIST: [u8; include_bytes!("Info.plist").len()] = *include_bytes!("I
 
 /// Asks for Accessibility, Screen Recording and the microphone, and says what is still missing.
 ///
+/// `keyboard_access` chooses between Linux's two ways; macOS has only Accessibility.
+///
 /// # Errors
 ///
 /// Returns an error when a permission is still missing, so a script sees that setup is not
 /// done.
-pub async fn setup() -> eyre::Result<()> {
+pub async fn setup(_keyboard_access: KeyboardAccess) -> eyre::Result<()> {
     printdoc! {"
         screenyap needs three permissions, which macOS grants to the app that starts it:
 

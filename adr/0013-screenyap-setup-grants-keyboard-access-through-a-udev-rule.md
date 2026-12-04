@@ -1,6 +1,6 @@
 # 13. `screenyap setup` grants keyboard access through a udev rule, without a logout
 
-**Status:** accepted · **Date:** 2026-12-04 · **Amends:** [ADR 4](0004-read-global-keys-from-evdev-on-linux-and-an-event-tap-on-macos.md)
+**Status:** accepted, amended by [ADR 18](0018-screenyap-setup-can-join-the-input-group-instead.md), which lets setup join the `input` group instead · **Date:** 2026-12-04 · **Amends:** [ADR 4](0004-read-global-keys-from-evdev-on-linux-and-an-event-tap-on-macos.md)
 
 ## Context
 

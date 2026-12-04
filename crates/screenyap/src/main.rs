@@ -23,6 +23,7 @@ use color_eyre::eyre::{self, OptionExt as _};
 
 use config::Config;
 use keys::KeyTracker;
+use platform::KeyboardAccess;
 use transcribe::Transcriber;
 
 /// Record talk-and-draw design feedback for coding agents.
@@ -41,8 +42,13 @@ struct Options {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Lets screenyap read global keys, once per computer: on Linux it installs a udev rule
-    /// with sudo, which needs no logout.
-    Setup,
+    /// with sudo, which needs no logout, or adds you to the input group.
+    Setup {
+        /// How to grant keyboard access on Linux; overrides `keyboard_access` under `[linux]`
+        /// in the configuration file.
+        #[arg(long, value_enum)]
+        keyboard_access: Option<KeyboardAccess>,
+    },
 }
 
 fn main() -> eyre::Result<()> {
@@ -56,15 +62,16 @@ fn main() -> eyre::Result<()> {
         .init();
 
     let options = Options::parse();
-    let runtime = tokio::runtime::Runtime::new()?;
-    if let Some(Command::Setup) = options.command {
-        return platform::block_on(&runtime, platform::setup());
-    }
     let config_path = options
         .config
         .or_else(config::default_path)
         .ok_or_eyre("no configuration directory; pass --config")?;
     let config = Config::load(&config_path)?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    if let Some(Command::Setup { keyboard_access }) = options.command {
+        let access = keyboard_access.unwrap_or(config.linux.keyboard_access);
+        return platform::block_on(&runtime, platform::setup(access));
+    }
     let api_key = config
         .transcription
         .api_key_env

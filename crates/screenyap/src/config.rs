@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::keys::{Bindings, BindingsSpec, ChordError};
+use crate::platform::KeyboardAccess;
 
 /// The configuration as written in `config.toml`.
 #[derive(Debug, Default, serde::Deserialize)]
@@ -14,6 +15,15 @@ pub struct Config {
     pub output_dir: Option<PathBuf>,
     pub keys: KeysConfig,
     pub transcription: TranscriptionConfig,
+    pub linux: LinuxConfig,
+}
+
+/// What only Linux reads.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LinuxConfig {
+    /// How `screenyap setup` grants keyboard access, unless its `--keyboard-access` says.
+    pub keyboard_access: KeyboardAccess,
 }
 
 /// The key chords, as strings such as `"Super+Alt+R"`.
@@ -170,6 +180,18 @@ mod tests {
         assert_eq!(config.keys.rectangle, "Ctrl+Shift");
         assert_eq!(config.transcription.endpoint, "http://gpu-box:8000/v1");
         assert_eq!(config.transcription.model, "whisper-1");
+    }
+
+    #[test]
+    fn keyboard_access_defaults_to_the_udev_rule() {
+        let config: Config = toml::from_str("").unwrap();
+        assert_eq!(config.linux.keyboard_access, KeyboardAccess::UdevRule);
+        let config: Config = toml::from_str(indoc::indoc! {r#"
+            [linux]
+            keyboard_access = "input-group"
+        "#})
+        .unwrap();
+        assert_eq!(config.linux.keyboard_access, KeyboardAccess::InputGroup);
     }
 
     #[test]

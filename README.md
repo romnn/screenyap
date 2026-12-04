@@ -71,6 +71,7 @@ It runs on:
     ```
 
     On Linux it asks for your password once to add `/etc/udev/rules.d/70-screenyap.rules`, with no logout.
+    For a session over SSH, `screenyap setup --keyboard-access input-group` adds you to the `input` group instead, from your next login.
     On macOS it asks for Accessibility, Screen Recording and the microphone.
 
 2. Start it, and leave it running:
@@ -153,6 +154,12 @@ model = "whisper-1"
 # The built-in engine, used only when nothing answers at the endpoint.
 # It downloads its model once, about 180 MB, to ~/.cache/screenyap/models.
 local_model = "whisper-small"
+
+[linux]
+# How `screenyap setup` lets screenyap read the keyboard; --keyboard-access overrides it.
+# "udev-rule" works at once, at this computer only.
+# "input-group" works in every session, SSH included, from your next login.
+keyboard_access = "udev-rule"
 ```
 
 Restart `screenyap` after changing it.

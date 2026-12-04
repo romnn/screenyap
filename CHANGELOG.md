@@ -3,4 +3,5 @@
 ## Unreleased
 
 - **`screenyap setup` lets screenyap read the keyboard on Linux with one password prompt, without logging out.**
+- **`screenyap setup` can add you to the `input` group instead of installing a udev rule.** Set `keyboard_access = "input-group"` under `[linux]`, or pass `--keyboard-access input-group`.
 - **screenyap records X11 sessions: the monitor under the pointer, and the focused window on the window chord.** X11 needs a compositing manager running.

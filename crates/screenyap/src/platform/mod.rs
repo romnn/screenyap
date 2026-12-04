@@ -36,6 +36,20 @@ pub const FRAMES_PER_SECOND: u32 = 60;
 /// The longest edge of the recorded video in pixels; larger captures are scaled down.
 pub const MAX_LONG_EDGE: u32 = 2560;
 
+/// How [`setup`] lets screenyap read the keyboards on Linux.
+///
+/// macOS has one way, the Accessibility permission, and ignores this.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum KeyboardAccess {
+    /// A udev rule that gives keyboards to whoever is logged in at the computer, at once.
+    #[default]
+    UdevRule,
+    /// Membership in the `input` group, which covers every input device and every session,
+    /// SSH included, from the next login.
+    InputGroup,
+}
+
 /// Where the desktop sends what the user does.
 ///
 /// The desktop runs the key tracker in its own input path, so the tool in use changes in the
