@@ -10,8 +10,9 @@ env:
     MISE_AUTO_INSTALL: "0"
     MISE_HTTP_RETRIES: "12"
 
+# The tests and builds run with a read-only token; only the publishing job writes.
 permissions:
-    contents: write
+    contents: read
 
 jobs:
     tests:
@@ -25,6 +26,8 @@ jobs:
         runs-on: ubuntu-24.04
         needs: [binaries]
         timeout-minutes: 15
+        permissions:
+            contents: write
         steps:
             - uses: actions/checkout@v7
             - uses: jdx/mise-action@v5
@@ -39,6 +42,12 @@ jobs:
                   pattern: screenyap-*
                   path: dist
                   merge-multiple: true
+            # The runner has no git identity; the cask's commit names the same author as the tap's
+            # other casks.
+            - name: Name the tap commit's author
+              run: |
+                  git config --global user.name romnn
+                  git config --global user.email contact@romnn.com
             - name: Release
               run: task release
               env:

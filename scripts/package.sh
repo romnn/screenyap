@@ -15,13 +15,13 @@ aarch64 | arm64) arch=arm64 ;;
 	;;
 esac
 
+# whisper.cpp otherwise compiles for the build machine's CPU, and the binary would crash on a
+# user's CPU that lacks one of its instructions; off, it targets a fixed baseline (AVX2 on x86-64).
+export GGML_NATIVE=OFF
 cargo build --release --locked --package screenyap
 
 # The files sit at the archive's root, where the cask's `binary "screenyap"` finds them.
-staging=$(mktemp -d)
-trap 'rm -rf "$staging"' EXIT
-cp target/release/screenyap LICENSE README.md "$staging"
 mkdir -p dist
 archive="dist/screenyap_${version}_${os}_${arch}.tar.gz"
-tar -czf "$archive" -C "$staging" screenyap LICENSE README.md
+tar -czf "$archive" -C target/release screenyap -C "$PWD" LICENSE README.md
 echo "$archive"

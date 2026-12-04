@@ -165,14 +165,3 @@ tasks:
       - cargo clean {{.CLI_ARGS}}
       # The archives `task package` writes.
       - rm -rf dist
-      - task: clean:build
-
-  clean:build:
-    desc: "remove zigbuild/cc probe garbage object files"
-    cmds:
-      # prettier-ignore
-      - >-
-        find .
-        -type f
-        \( -name '.intentionally-empty-file.o' -o -name '*_compiler_family.o' \)
-        -delete

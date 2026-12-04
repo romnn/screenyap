@@ -3,5 +3,3 @@
 /.task/
 .cooldown.lock
 /dist/
-.intentionally-empty-file.o
-*_compiler_family.o

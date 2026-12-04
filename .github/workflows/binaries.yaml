@@ -38,8 +38,10 @@ jobs:
                   cache-on-failure: true
             - name: Build and package
               run: task package
+            # A pull request's binaries stay downloadable for a week, to try a change on each platform.
             - uses: actions/upload-artifact@v7
               with:
                   name: screenyap-${{ matrix.os }}
                   path: dist/*.tar.gz
                   if-no-files-found: error
+                  retention-days: 7
