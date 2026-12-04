@@ -16,6 +16,10 @@ use crate::video::VideoMapping;
 
 const NOT_BUILT: &str = "screenyap does not support macOS yet";
 
+pub async fn setup() -> eyre::Result<()> {
+    eyre::bail!(NOT_BUILT)
+}
+
 /// The desktop session screenyap runs in.
 #[derive(Debug)]
 pub struct Desktop;

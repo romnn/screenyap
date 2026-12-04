@@ -1,8 +1,9 @@
 //! Everything that differs per platform, behind one API.
 //!
 //! Each platform module provides a [`Desktop`], which owns the overlay, the global keys, the
-//! clipboard and notifications, and a [`Capture`] of one recording.
-//! Both have the same methods on every platform.
+//! clipboard and notifications, a [`Capture`] of one recording, and [`setup`], which grants
+//! screenyap what it needs to read global keys.
+//! They have the same signatures on every platform.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -24,7 +25,7 @@ cfg_select! {
     }
 }
 
-pub use imp::{Capture, Desktop};
+pub use imp::{Capture, Desktop, setup};
 
 /// The frame rate of every recording.
 pub const FRAMES_PER_SECOND: u32 = 60;

@@ -32,6 +32,7 @@ Everything that does not touch the platform is plain, unit-tested Rust: key bind
 - **Capture and folder (done, headless):** the portal stream through GStreamer gives an H.264 MP4 with the ink burned in. Each drawing's still and `frame_at_ms` match the decoded video, and no ink shows one frame before `started_ms`, even after an idle screen. The audio track starts at zero, and the document passes the AREC validator in strict mode. Stopping right after a drawing still records its frame, and Airtype transcribes the audio.
 - **Capture cost (open):** the portal stream at 5120×2880 scaled to 2560×1440 and encoded by `x264enc` at 60 frames per second, on the real desktop.
 
-## Open questions
+## Settled questions
 
-- Is Ctrl the right pen key, given that Ctrl+click then draws instead of reaching the app?
+- **Ctrl stays the pen key.** Ctrl+click draws during a recording instead of reaching the app, which [ADR 2](adr/0002-draw-only-while-a-key-chord-is-held.md) accepts; a user who needs it rebinds the pen.
+- **Keyboard access needs no logout.** `screenyap setup` grants it through a udev rule ([ADR 13](adr/0013-screenyap-setup-grants-keyboard-access-through-a-udev-rule.md)).

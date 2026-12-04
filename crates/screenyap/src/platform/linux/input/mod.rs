@@ -2,7 +2,9 @@
 //!
 //! Reading is passive: devices are not grabbed, so every key still reaches the focused app.
 //! This works the same under every Wayland compositor and X11, and needs read access to
-//! `/dev/input`, which membership in the `input` group gives.
+//! `/dev/input`, which `screenyap setup` grants (see [`access`]).
+
+mod access;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -17,6 +19,8 @@ use tokio::sync::mpsc;
 
 use crate::keys::{DeviceId, Key, KeyEvent, Modifier, Side};
 
+pub use access::setup;
+
 /// How often `/dev/input` is scanned for keyboards plugged in later.
 const RESCAN_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -24,15 +28,15 @@ const RESCAN_INTERVAL: Duration = Duration::from_secs(2);
 ///
 /// # Errors
 ///
-/// Returns an error when no keyboard can be opened, usually because the user is not in the
-/// `input` group.
+/// Returns an error when no keyboard can be opened, usually because `screenyap setup` has not
+/// run yet.
 pub fn spawn(events: mpsc::UnboundedSender<KeyEvent>) -> eyre::Result<()> {
     let opened = Arc::new(Mutex::new(HashSet::new()));
     let found = open_new_keyboards(&opened, &events);
     if found == 0 {
         eyre::bail!(
-            "screenyap could not open any keyboard under /dev/input; it reads global keys from \
-             there and needs the input group: run `sudo usermod -aG input $USER` and log in again"
+            "screenyap could not open any keyboard under /dev/input, where it reads global keys; \
+             run `screenyap setup` once to let this login read keyboards, without logging out"
         );
     }
     tokio::spawn(async move {
@@ -50,7 +54,7 @@ fn open_new_keyboards(
     opened: &Arc<Mutex<HashSet<PathBuf>>>,
     events: &mpsc::UnboundedSender<KeyEvent>,
 ) -> usize {
-    for (path, device) in evdev::raw_stream::enumerate() {
+    for (path, device) in readable_devices() {
         if opened.lock().contains(&path) || !is_keyboard(&device) {
             continue;
         }
@@ -135,6 +139,27 @@ async fn read_keyboard(
 /// Sends a key event and says whether the daemon still listens.
 fn send(events: &mpsc::UnboundedSender<KeyEvent>, event: KeyEvent) -> bool {
     events.send(event).is_ok()
+}
+
+/// Whether a keyboard opens, as the daemon opens it.
+fn keyboard_readable() -> bool {
+    readable_devices().any(|(_, device)| is_keyboard(&device))
+}
+
+/// Every input device this process may read, opened read-only: screenyap only listens, even
+/// where it may also write, which would let it type.
+fn readable_devices() -> impl Iterator<Item = (PathBuf, RawDevice)> {
+    std::fs::read_dir("/dev/input")
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| device_id(path).is_some())
+        .filter_map(|path| {
+            let file = std::fs::File::open(&path).ok()?;
+            let device = RawDevice::from_fd(file.into()).ok()?;
+            Some((path, device))
+        })
 }
 
 fn is_keyboard(device: &RawDevice) -> bool {

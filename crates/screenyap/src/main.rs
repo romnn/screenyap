@@ -18,7 +18,7 @@ mod video;
 
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use color_eyre::eyre::{self, OptionExt as _};
 
 use config::Config;
@@ -32,6 +32,17 @@ struct Options {
     /// The configuration file; defaults to config.toml in screenyap's configuration directory.
     #[arg(long, env = "SCREENYAP_CONFIG")]
     config: Option<PathBuf>,
+
+    /// Without a command, screenyap runs as the daemon.
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Lets screenyap read global keys, once per computer: on Linux it installs a udev rule
+    /// with sudo, which needs no logout.
+    Setup,
 }
 
 fn main() -> eyre::Result<()> {
@@ -45,6 +56,10 @@ fn main() -> eyre::Result<()> {
         .init();
 
     let options = Options::parse();
+    let runtime = tokio::runtime::Runtime::new()?;
+    if let Some(Command::Setup) = options.command {
+        return runtime.block_on(platform::setup());
+    }
     let config_path = options
         .config
         .or_else(config::default_path)
@@ -56,7 +71,6 @@ fn main() -> eyre::Result<()> {
         .as_deref()
         .and_then(|name| std::env::var(name).ok());
 
-    let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(daemon::run(daemon::Options {
         keys: KeyTracker::new(config.bindings()?),
         transcriber: Transcriber::new(&config.transcription, api_key)?,

@@ -1,6 +1,6 @@
 # 4. Global keys are read from evdev on Linux and from an event tap on macOS
 
-**Status:** accepted · **Date:** 2026-12-04
+**Status:** accepted; amended by [ADR 13](0013-screenyap-setup-grants-keyboard-access-through-a-udev-rule.md), which grants keyboard access without the `input` group · **Date:** 2026-12-04
 
 ## Context
 

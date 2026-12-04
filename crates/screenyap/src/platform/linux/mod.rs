@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use color_eyre::eyre;
 
 pub use capture::Capture;
+pub use input::setup;
 
 use crate::drawing::{FinishedDrawing, Tool};
 use crate::platform::{CaptureRequest, DesktopEvents, WindowInfo};
