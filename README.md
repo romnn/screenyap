@@ -1,0 +1,174 @@
+<h1 align="center">screenyap</h1>
+
+<p align="center">Talk and draw on your screen for a coding agent</p>
+
+<p align="center">
+    <a href="#install">Install</a> · <a href="#example">Example</a> · <a href="#keys">Keys</a> ·
+    <a href="#configuration">Configuration</a>
+</p>
+
+<p align="center">
+    <br />
+    <picture>
+        <source
+            media="(prefers-color-scheme: light)"
+            srcset="https://raw.githubusercontent.com/romnn/screenyap/main/docs/screenshots/hero-light.png"
+        />
+        <img
+            width="90%"
+            alt="A billing page with a red rectangle drawn around two buttons that do not line up, and a red line under a note"
+            src="https://raw.githubusercontent.com/romnn/screenyap/main/docs/screenshots/hero.png"
+        />
+    </picture>
+    <br />
+    A still <code>screenyap</code> saved for the agent: the buttons to align, and the note to reword.
+    <br /><br />
+</p>
+
+Press a key, say what is wrong, and draw on the screen to point at it.
+`screenyap` writes the video, a transcript and a still of every drawing into one folder, and puts the folder's path on your clipboard to paste to Claude Code, Codex or any agent that reads files.
+
+**Good for:**
+
+- **UI problems** that are quicker to point at than to describe: spacing, alignment, overflow.
+- **Design feedback** on a running app: what to move, resize, reword or remove.
+- **Bugs you can show:** do it while you explain what you expected instead.
+
+**Not for:**
+
+- **Screencasts for people:** there is no editing, hosting or sharing.
+- **Windows**, which it does not support.
+
+## Install
+
+There is no release yet, so build it from source, which takes a few minutes:
+
+```bash
+cargo install --locked --git https://github.com/romnn/screenyap screenyap
+```
+
+It needs Rust 1.95 or newer, CMake and Clang, and on Linux GStreamer.
+On Debian and Ubuntu:
+
+```bash
+sudo apt install build-essential cmake clang pkg-config \
+    libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-pipewire \
+    gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly gstreamer1.0-libav
+```
+
+It runs on:
+
+- **Linux with GNOME on Wayland**, where it is developed.
+- **Linux X11 sessions** that run a compositing manager, which the drawings need.
+- **macOS 15 or newer**, which is written but has not run on a Mac yet.
+
+## Example
+
+1. Let `screenyap` see the recording keys, once per computer:
+
+    ```bash
+    screenyap setup
+    ```
+
+    On Linux it asks for your password once to add `/etc/udev/rules.d/70-screenyap.rules`, with no logout.
+    On macOS it asks for Accessibility, Screen Recording and the microphone.
+
+2. Start it, and leave it running:
+
+    ```bash
+    screenyap
+    ```
+
+3. Press <kbd>Super</kbd>+<kbd>Alt</kbd>+<kbd>R</kbd> and talk.
+   Hold <kbd>Ctrl</kbd> and drag to draw where you mean.
+   Press <kbd>Super</kbd>+<kbd>Alt</kbd>+<kbd>R</kbd> again to stop.
+   On GNOME, the first recording asks which monitor to share.
+
+4. The folder's path is on your clipboard:
+
+    ```text
+    ~/Videos/screenyap/2026-12-04_17-40-34/
+    ├── recording.arec           the transcript, and one moment per drawing
+    ├── recording.mp4            the video with your voice, drawings included
+    └── frames/
+        ├── 000000001876.png     the still for the rectangle
+        └── 000000003793.png     the still for the pen stroke
+    ```
+
+5. Paste it to your agent:
+
+    ```text
+    Read ~/Videos/screenyap/2026-12-04_17-40-34/recording.arec and fix what I pointed at.
+    ```
+
+`recording.arec` is a Markdown file that tells the agent how to read the folder.
+Each drawing is a moment with its time, its place on the screen, its still, and what you said while you drew it.
+
+## Keys
+
+<div align="center">
+
+| Keys | What they do |
+| --- | --- |
+| <kbd>Super</kbd>+<kbd>Alt</kbd>+<kbd>R</kbd> | Start or stop recording a screen |
+| <kbd>Super</kbd>+<kbd>Alt</kbd>+<kbd>W</kbd> | Start or stop recording a window or an area |
+| Hold <kbd>Ctrl</kbd> and drag | Draw with a pen |
+| Hold <kbd>Ctrl</kbd>+<kbd>Shift</kbd> and drag | Draw a rectangle |
+| Hold <kbd>Ctrl</kbd>+<kbd>Alt</kbd> and drag | Erase |
+| Hold <kbd>Ctrl</kbd> and right-click | Clear every drawing |
+
+</div>
+
+<kbd>Super</kbd> is the <kbd>Command</kbd> key on macOS.
+The window key records the focused window where the desktop names it, and otherwise lets you drag out an area; a right-click cancels.
+Drawing works only while a recording runs, and the drawings are gone when it stops.
+
+## Configuration
+
+Every setting is optional.
+`screenyap` reads `~/.config/screenyap/config.toml` on Linux and `~/Library/Application Support/screenyap/config.toml` on macOS, or the file `--config` names:
+
+```toml
+# Where recording folders go.
+# The default is ~/Videos/screenyap on Linux and ~/Movies/screenyap on macOS.
+output_dir = "~/Videos/screenyap"
+
+# A recording key is modifiers and one other key; a drawing key is modifiers only.
+# Name a side to tell them apart, such as RightCtrl.
+[keys]
+record_screen = "Super+Alt+R"
+record_window = "Super+Alt+W"
+pen = "Ctrl"
+rectangle = "Ctrl+Shift"
+eraser = "Ctrl+Alt"
+
+[transcription]
+# An OpenAI-compatible API that transcribes speech, such as a local Whisper server.
+endpoint = "http://127.0.0.1:28282/v1"
+model = "whisper-1"
+
+# The name of an environment variable holding the endpoint's API key, if it needs one.
+# api_key_env = "OPENAI_API_KEY"
+
+# The built-in engine, used only when nothing answers at the endpoint.
+# It downloads its model once, about 180 MB, to ~/.cache/screenyap/models.
+local_model = "whisper-small"
+```
+
+Restart `screenyap` after changing it.
+
+<details>
+<summary><strong>The GNOME Shell extension</strong>, which takes over drawing on GNOME from your next login</summary>
+<br />
+
+On GNOME under Wayland, `screenyap` installs and enables its GNOME Shell extension, which GNOME starts at your next login.
+Until then, `screenyap` draws through XWayland.
+
+With the extension, <kbd>Super</kbd>+<kbd>Alt</kbd>+<kbd>W</kbd> records the focused window; without it, you drag out the area to record.
+To keep it off, disable it in GNOME's Extensions app.
+
+</details>
+
+## License
+
+MIT
