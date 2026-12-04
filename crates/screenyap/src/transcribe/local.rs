@@ -1,0 +1,75 @@
+//! The built-in speech recognizer, used only when the endpoint cannot be reached.
+//!
+//! It runs whisper.cpp through Clipy's `clipy-local-stt`, which downloads the model once with a
+//! pinned checksum.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use clipy_local_stt::{CancelToken, LocalModelId, SttError};
+
+use super::audio::Speech;
+use super::{Segment, Transcript, TranscriptOutcome};
+
+/// Transcribes `speech` on this machine with the configured model.
+pub async fn transcribe(speech: Speech, model: &str) -> TranscriptOutcome {
+    let Some(model) = LocalModelId::parse(model) else {
+        return TranscriptOutcome::Failed {
+            reason: format!("the endpoint cannot be reached and {model:?} is not a built-in model"),
+        };
+    };
+    let transcribed =
+        tokio::task::spawn_blocking(move || transcribe_blocking(&speech, model)).await;
+    match transcribed {
+        Ok(Ok(transcript)) => TranscriptOutcome::Transcribed(transcript),
+        Ok(Err(err)) => TranscriptOutcome::Failed {
+            reason: format!("the endpoint cannot be reached and the built-in engine failed: {err}"),
+        },
+        Err(err) => TranscriptOutcome::Failed {
+            reason: format!("the built-in engine stopped unexpectedly: {err}"),
+        },
+    }
+}
+
+fn transcribe_blocking(speech: &Speech, model: LocalModelId) -> Result<Transcript, SttError> {
+    let models = model_dir();
+    let cancel = CancelToken::new();
+    let mut progress = |_| {};
+    let transcribe = |progress: &mut dyn FnMut(f64)| {
+        clipy_local_stt::transcribe_local(
+            &speech.samples,
+            model,
+            models.as_deref(),
+            progress,
+            &cancel,
+        )
+    };
+    let transcript = match transcribe(&mut progress) {
+        Err(SttError::ModelNotInstalled { .. }) => {
+            tracing::info!(
+                model = model.as_str(),
+                "downloading the built-in speech model once"
+            );
+            clipy_local_stt::download_model(model, models.as_deref(), &mut progress, &cancel)?;
+            transcribe(&mut progress)?
+        }
+        transcribed => transcribed?,
+    };
+    Ok(Transcript {
+        engine: format!("built-in whisper.cpp ({})", model.as_str()),
+        segments: transcript
+            .segments
+            .into_iter()
+            .map(|segment| Segment {
+                start: speech.offset + Duration::from_millis(segment.start_ms),
+                end: speech.offset + Duration::from_millis(segment.end_ms),
+                text: segment.text,
+            })
+            .collect(),
+    })
+}
+
+/// Where downloaded models are kept: screenyap's cache, or Clipy's default without one.
+fn model_dir() -> Option<PathBuf> {
+    dirs::cache_dir().map(|dir| dir.join("screenyap").join("models"))
+}

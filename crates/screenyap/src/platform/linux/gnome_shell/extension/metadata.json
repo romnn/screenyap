@@ -1,0 +1,8 @@
+{
+  "uuid": "screenyap@romnn.github.io",
+  "name": "screenyap",
+  "description": "The drawing overlay for screenyap recordings. It does nothing unless screenyap is recording.",
+  "shell-version": ["46", "47", "48", "49", "50"],
+  "url": "https://github.com/romnn/screenyap",
+  "version": 1
+}

@@ -1,0 +1,270 @@
+//! One recording, from its start to its finished folder.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use color_eyre::eyre::{self, WrapErr as _};
+use tokio::task::JoinHandle;
+
+use crate::arec::{self, DrawMoment, Recording, Source, Still, VideoInfo};
+use crate::drawing::{FinishedDrawing, Shape};
+use crate::geometry::{Point, Rect};
+use crate::keys::RecordingKind;
+use crate::platform::{Capture, CaptureRequest, CaptureSummary, Desktop, FRAMES_PER_SECOND};
+use crate::transcribe::Transcriber;
+use crate::video::VideoSize;
+use stills::FRAMES_DIR;
+
+mod stills;
+
+/// A recording in progress.
+#[derive(Debug)]
+pub struct ActiveRecording {
+    folder: PathBuf,
+    created: jiff::Timestamp,
+    source: Source,
+    capture: Capture,
+    drawings: Vec<PendingDrawing>,
+}
+
+/// A drawing whose still image may still be searched for.
+#[derive(Debug)]
+struct PendingDrawing {
+    shape: Shape,
+    started: Duration,
+    finished: Duration,
+    bounds: Rect,
+    still: JoinHandle<Option<Still>>,
+}
+
+impl ActiveRecording {
+    /// Creates the recording's folder, starts the capture and shows the overlay; `None` when the
+    /// user cancels choosing the window to record.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the folder cannot be created or the capture or overlay does not
+    /// start.
+    pub async fn start(
+        desktop: &Desktop,
+        kind: RecordingKind,
+        output_dir: &Path,
+    ) -> eyre::Result<Option<Self>> {
+        desktop.prepare_take().await;
+        let (region, source) = match kind {
+            RecordingKind::Screen => (None, Source::Screen),
+            RecordingKind::Window => match desktop.window_to_record().await? {
+                Some(window) => (
+                    Some(window.frame),
+                    Source::Part {
+                        window_title: window.title,
+                    },
+                ),
+                None => return Ok(None),
+            },
+        };
+        let local = jiff::ZonedDateTime::now();
+        let folder = create_folder(output_dir, &local.strftime("%Y-%m-%d_%H-%M-%S").to_string())?;
+        let capture = match desktop
+            .start_capture(CaptureRequest {
+                video: folder.join(arec::VIDEO_FILE),
+                region,
+            })
+            .await
+        {
+            Ok(capture) => capture,
+            Err(err) => {
+                remove_empty_folder(&folder);
+                return Err(err);
+            }
+        };
+        if let Err(err) = desktop.begin_overlay(&capture).await {
+            capture
+                .stop()
+                .await
+                .inspect_err(|err| tracing::warn!(?err, "failed to stop the capture"))?;
+            return Err(err.wrap_err("failed to show the drawing overlay"));
+        }
+        tracing::info!(folder = %folder.display(), ?kind, "recording started");
+        Ok(Some(Self {
+            folder,
+            created: local.timestamp(),
+            source,
+            capture,
+            drawings: Vec::new(),
+        }))
+    }
+
+    /// Places a finished drawing on the video and starts looking for its still image.
+    pub fn add_drawing(&mut self, drawing: &FinishedDrawing) {
+        let mapping = self.capture.mapping();
+        let Some(bounds) = mapping.normalize_rect(&drawing.bounds) else {
+            tracing::debug!("ignored a drawing outside the recorded area");
+            return;
+        };
+        let (Some(started), Some(finished)) = (
+            self.capture.media_time(drawing.started_at),
+            self.capture.media_time(drawing.finished_at),
+        ) else {
+            tracing::debug!("ignored a drawing made before this recording's time zero");
+            return;
+        };
+        let samples: Vec<Point> = drawing
+            .samples
+            .iter()
+            .map(|&sample| mapping.to_video(sample))
+            .collect();
+        let still = tokio::spawn(stills::find_still(
+            self.capture.frames(),
+            samples,
+            finished,
+            self.folder.join(FRAMES_DIR),
+        ));
+        tracing::info!(
+            shape = drawing.shape.as_str(),
+            ?finished,
+            "drawing finished"
+        );
+        self.drawings.push(PendingDrawing {
+            shape: drawing.shape,
+            started,
+            finished,
+            bounds,
+            still,
+        });
+    }
+
+    /// Resolves when the capture ends on its own, such as when the user stops the sharing from
+    /// the desktop.
+    pub async fn ended(&self) {
+        self.capture.ended().await;
+    }
+
+    /// Ends the recording: lets the still searches finish while the capture still runs,
+    /// finalizes the video and removes the overlay.
+    ///
+    /// The caller adds every drawing finished before the stop first.
+    pub async fn stop(self, desktop: &Desktop) -> StoppedRecording {
+        let Self {
+            folder,
+            created,
+            source,
+            capture,
+            drawings,
+        } = self;
+        // Each search gives up STILL_TIMEOUT after its drawing, so this wait is bounded, and the
+        // last drawing's frame is recorded before the capture stops.
+        let mut moments = Vec::with_capacity(drawings.len());
+        for drawing in drawings {
+            let still = drawing.still.await.unwrap_or_else(|err| {
+                tracing::warn!(?err, "the still image search failed");
+                None
+            });
+            moments.push(DrawMoment {
+                shape: drawing.shape,
+                started: drawing.started,
+                finished: drawing.finished,
+                still,
+                bounds: drawing.bounds,
+            });
+        }
+        let video = capture.mapping().video;
+        let summary = capture.stop().await;
+        if let Err(err) = desktop.end_overlay().await {
+            tracing::warn!(?err, "failed to remove the drawing overlay");
+        }
+        StoppedRecording {
+            folder,
+            created,
+            source,
+            video,
+            summary,
+            moments,
+        }
+    }
+}
+
+/// A recording whose capture has ended, waiting to be transcribed and written.
+#[derive(Debug)]
+pub struct StoppedRecording {
+    folder: PathBuf,
+    created: jiff::Timestamp,
+    source: Source,
+    video: VideoSize,
+    summary: eyre::Result<CaptureSummary>,
+    moments: Vec<DrawMoment>,
+}
+
+impl StoppedRecording {
+    /// Transcribes the audio and writes the AREC document, and returns the folder.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the video was not finalized or the document cannot be written.
+    pub async fn deliver(self, transcriber: &Transcriber) -> eyre::Result<PathBuf> {
+        let Self {
+            folder,
+            created,
+            source,
+            video,
+            summary,
+            moments,
+        } = self;
+        let summary =
+            summary.wrap_err_with(|| format!("the video in {} is not usable", folder.display()))?;
+        let transcript = transcriber.transcribe(&folder.join(arec::VIDEO_FILE)).await;
+        let document = Recording {
+            created,
+            duration: summary.duration,
+            video: VideoInfo {
+                width: video.width,
+                height: video.height,
+                frames_per_second: FRAMES_PER_SECOND,
+            },
+            source,
+            transcript,
+            moments,
+        }
+        .render();
+        let path = folder.join(arec::DOCUMENT_FILE);
+        std::fs::write(&path, document)
+            .wrap_err_with(|| format!("failed to write {}", path.display()))?;
+        Ok(folder)
+    }
+}
+
+/// Creates a new folder named `name` in `output_dir`, with a numbered suffix when one exists,
+/// and the frames folder inside it.
+fn create_folder(output_dir: &Path, name: &str) -> eyre::Result<PathBuf> {
+    std::fs::create_dir_all(output_dir)
+        .wrap_err_with(|| format!("failed to create {}", output_dir.display()))?;
+    for attempt in 1_u32.. {
+        let folder = if attempt == 1 {
+            output_dir.join(name)
+        } else {
+            output_dir.join(format!("{name}-{attempt}"))
+        };
+        match std::fs::create_dir(&folder) {
+            Ok(()) => {
+                let frames = folder.join(FRAMES_DIR);
+                std::fs::create_dir(&frames)
+                    .wrap_err_with(|| format!("failed to create {}", frames.display()))?;
+                return Ok(folder);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(err).wrap_err_with(|| format!("failed to create {}", folder.display()));
+            }
+        }
+    }
+    eyre::bail!("no free folder name for {name} in {}", output_dir.display())
+}
+
+/// Removes a folder that a failed start left empty.
+fn remove_empty_folder(folder: &Path) {
+    for dir in [folder.join(FRAMES_DIR), folder.to_owned()] {
+        if let Err(err) = std::fs::remove_dir(&dir) {
+            tracing::debug!(?err, dir = %dir.display(), "failed to remove an empty folder");
+        }
+    }
+}

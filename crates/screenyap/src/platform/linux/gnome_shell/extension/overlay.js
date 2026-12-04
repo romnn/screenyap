@@ -1,0 +1,146 @@
+// The drawing layer above everything on the stage, and what the pointer does on it.
+
+import Clutter from 'gi://Clutter';
+import GLib from 'gi://GLib';
+import Meta from 'gi://Meta';
+
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+
+import {Stroke} from './stroke.js';
+
+const PRIMARY_BUTTON = 1;
+const SECONDARY_BUTTON = 3;
+
+export class Overlay {
+    constructor(style, onFinished) {
+        this._style = style;
+        this._onFinished = onFinished;
+        this._strokes = [];
+        this._tool = null;
+        this._active = null;
+        this._erasingFrom = null;
+        this._grab = null;
+
+        this._layer = new Clutter.Actor({reactive: false});
+        this._fitStage();
+        Main.layoutManager.uiGroup.add_child(this._layer);
+        this._monitorsChangedId = Main.layoutManager.connect('monitors-changed', () => this._fitStage());
+        this._layer.connect('button-press-event', (_actor, event) => this._onPress(event));
+        this._layer.connect('motion-event', (_actor, event) => this._onMotion(event));
+        this._layer.connect('button-release-event', (_actor, event) => this._onRelease(event));
+    }
+
+    setTool(tool) {
+        this._tool = tool;
+        if (tool) {
+            // Stay above chrome added since the recording began, such as a notification.
+            Main.layoutManager.uiGroup.set_child_above_sibling(this._layer, null);
+            this._setReactive(true);
+        } else if (!this._active && !this._erasingFrom) {
+            // A drag in progress keeps the pointer until its button is released.
+            this._setReactive(false);
+        }
+    }
+
+    destroy() {
+        this._setReactive(false);
+        Main.layoutManager.disconnect(this._monitorsChangedId);
+        this._layer.destroy();
+    }
+
+    _fitStage() {
+        this._layer.set_position(0, 0);
+        this._layer.set_size(global.stage.width, global.stage.height);
+    }
+
+    _setReactive(reactive) {
+        if (this._layer.reactive === reactive)
+            return;
+        this._layer.reactive = reactive;
+        // GNOME 49 and later set cursors per actor; earlier versions set one for the display.
+        if (this._layer.set_cursor_type)
+            this._layer.set_cursor_type(reactive ? Clutter.CursorType.CROSSHAIR : Clutter.CursorType.INHERIT);
+        else
+            global.display.set_cursor(reactive ? Meta.Cursor.CROSSHAIR : Meta.Cursor.DEFAULT);
+        // A grab makes the very next press the overlay's, even when the mouse has not moved since
+        // the chord was pressed and Mutter still routes the pointer to the app below.
+        // The app keeps its keyboard focus, so an open menu or a focused field survives drawing.
+        if (reactive) {
+            this._grab = global.stage.grab(this._layer);
+        } else {
+            this._grab?.dismiss();
+            this._grab = null;
+        }
+    }
+
+    _onPress(event) {
+        const button = event.get_button();
+        if (button === SECONDARY_BUTTON) {
+            this._clear();
+            return Clutter.EVENT_STOP;
+        }
+        if (button !== PRIMARY_BUTTON || !this._tool)
+            return Clutter.EVENT_STOP;
+        const point = event.get_coords();
+        if (this._tool === 'eraser') {
+            this._erasingFrom = point;
+            this._erase(point, point);
+        } else {
+            this._active = new Stroke(this._tool, point, this._style);
+            this._layer.add_child(this._active.actor);
+        }
+        return Clutter.EVENT_STOP;
+    }
+
+    _onMotion(event) {
+        const point = event.get_coords();
+        if (this._active) {
+            this._active.extend(point);
+        } else if (this._erasingFrom) {
+            this._erase(this._erasingFrom, point);
+            this._erasingFrom = point;
+        }
+        return Clutter.EVENT_STOP;
+    }
+
+    _onRelease(event) {
+        if (event.get_button() !== PRIMARY_BUTTON)
+            return Clutter.EVENT_STOP;
+        const stroke = this._active;
+        this._active = null;
+        this._erasingFrom = null;
+        if (stroke) {
+            stroke.extend(event.get_coords());
+            if (stroke.isEmpty()) {
+                stroke.actor.destroy();
+            } else {
+                this._strokes.push(stroke);
+                this._onFinished({
+                    shape: stroke.shape,
+                    started_us: stroke.startedUs,
+                    finished_us: GLib.get_monotonic_time(),
+                    bounds: stroke.bounds(),
+                    samples: stroke.samples(),
+                });
+            }
+        }
+        if (!this._tool)
+            this._setReactive(false);
+        return Clutter.EVENT_STOP;
+    }
+
+    _erase(from, to) {
+        this._strokes = this._strokes.filter(stroke => {
+            if (!stroke.touchedBy(from, to))
+                return true;
+            stroke.actor.destroy();
+            return false;
+        });
+    }
+
+    _clear() {
+        for (const stroke of this._strokes)
+            stroke.actor.destroy();
+        this._strokes = [];
+    }
+}

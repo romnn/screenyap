@@ -1,0 +1,210 @@
+//! The daemon: turns keys into recordings and drawings into moments.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use color_eyre::eyre::{self, WrapErr as _};
+use tokio::sync::mpsc;
+
+use crate::drawing::FinishedDrawing;
+use crate::keys::{Action, KeyTracker};
+use crate::platform::{Desktop, DesktopEvents};
+use crate::recording::{ActiveRecording, StoppedRecording};
+use crate::transcribe::Transcriber;
+
+/// What the daemon needs to run.
+#[derive(Debug)]
+pub struct Options {
+    pub keys: KeyTracker,
+    pub transcriber: Transcriber,
+    pub output_dir: PathBuf,
+}
+
+/// Runs until interrupted, finishing any recording in progress before it returns.
+///
+/// Recordings are delivered one after another in the order they stopped, so the clipboard ends
+/// up with the latest one, while keys keep being handled and a new recording can start.
+///
+/// # Errors
+///
+/// Returns an error when the desktop cannot be connected.
+pub async fn run(options: Options) -> eyre::Result<()> {
+    let Options {
+        mut keys,
+        transcriber,
+        output_dir,
+    } = options;
+    let _instance = lock_instance()?;
+    let (key_sender, mut key_events) = mpsc::unbounded_channel();
+    let (drawing_sender, mut drawings) = mpsc::unbounded_channel();
+    let desktop = Arc::new(
+        Desktop::connect(DesktopEvents {
+            keys: key_sender,
+            drawings: drawing_sender,
+        })
+        .await?,
+    );
+    let (deliveries, queue) = mpsc::unbounded_channel();
+    let delivery = tokio::spawn(deliver_in_order(queue, Arc::clone(&desktop), transcriber));
+    let mut recording: Option<ActiveRecording> = None;
+    tracing::info!("screenyap is ready");
+
+    let outcome = loop {
+        tokio::select! {
+            key = key_events.recv() => {
+                let Some(key) = key else { break Ok(()) };
+                for action in keys.handle(key) {
+                    match action {
+                        Action::ToggleRecording(kind) => match recording.take() {
+                            None => match ActiveRecording::start(&desktop, kind, &output_dir).await {
+                                Ok(started) => recording = started,
+                                Err(err) => report_start_failure(&desktop, &err).await,
+                            },
+                            Some(active) => stop(active, &desktop, &mut drawings, &deliveries).await,
+                        },
+                        Action::SetTool(tool) => {
+                            if let Some(active) = &mut recording {
+                                match desktop.set_tool(tool).await {
+                                    Ok(Some(drawing)) => active.add_drawing(&drawing),
+                                    Ok(None) => {}
+                                    Err(err) => tracing::warn!(?err, "failed to switch the drawing tool"),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            drawing = drawings.recv() => {
+                if let (Some(drawing), Some(active)) = (drawing, &mut recording) {
+                    active.add_drawing(&drawing);
+                }
+            }
+            () = capture_ended(recording.as_ref()) => {
+                if let Some(active) = recording.take() {
+                    tracing::warn!("the capture ended on its own; finishing the recording");
+                    stop(active, &desktop, &mut drawings, &deliveries).await;
+                }
+            }
+            reason = desktop.overlay_stopped() => {
+                notify(&desktop, "screenyap stopped", &format!("The drawing overlay stopped: {reason}")).await;
+                break Err(eyre::eyre!("the drawing overlay stopped: {reason}"));
+            }
+            interrupt = tokio::signal::ctrl_c() => {
+                break interrupt.map_err(eyre::Report::from);
+            }
+        }
+    };
+
+    tracing::info!("stopping");
+    if let Some(active) = recording.take() {
+        stop(active, &desktop, &mut drawings, &deliveries).await;
+    }
+    drop(deliveries);
+    delivery.await?;
+    outcome
+}
+
+/// Takes the lock that keeps a second daemon from answering the same keys.
+///
+/// The lock lasts as long as the returned file is open.
+fn lock_instance() -> eyre::Result<std::fs::File> {
+    let dir = dirs::runtime_dir()
+        .or_else(dirs::cache_dir)
+        .ok_or_else(|| eyre::eyre!("no runtime or cache directory for the instance lock"))?;
+    std::fs::create_dir_all(&dir)
+        .wrap_err_with(|| format!("failed to create {}", dir.display()))?;
+    let path = dir.join("screenyap.lock");
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .wrap_err_with(|| format!("failed to open {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => eyre::bail!("screenyap is already running"),
+        Err(std::fs::TryLockError::Error(err)) => {
+            Err(err).wrap_err_with(|| format!("failed to lock {}", path.display()))
+        }
+    }
+}
+
+async fn capture_ended(recording: Option<&ActiveRecording>) {
+    match recording {
+        Some(active) => active.ended().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Stops a recording with every drawing finished before the stop, and queues it for delivery.
+async fn stop(
+    mut active: ActiveRecording,
+    desktop: &Desktop,
+    drawings: &mut mpsc::UnboundedReceiver<FinishedDrawing>,
+    deliveries: &mpsc::UnboundedSender<StoppedRecording>,
+) {
+    // Putting the tool away is the overlay's barrier: once it returns, every drawing finished
+    // before the stop is either its return value or already queued.
+    match desktop.set_tool(None).await {
+        Ok(Some(drawing)) => active.add_drawing(&drawing),
+        Ok(None) => {}
+        Err(err) => tracing::warn!(?err, "failed to put the drawing tool away"),
+    }
+    while let Ok(drawing) = drawings.try_recv() {
+        active.add_drawing(&drawing);
+    }
+    let stopped = active.stop(desktop).await;
+    if deliveries.send(stopped).is_err() {
+        tracing::error!("the delivery of recordings stopped; this recording is not transcribed");
+    }
+}
+
+/// Transcribes and hands over each stopped recording, in the order they stopped.
+async fn deliver_in_order(
+    mut queue: mpsc::UnboundedReceiver<StoppedRecording>,
+    desktop: Arc<Desktop>,
+    transcriber: Transcriber,
+) {
+    while let Some(stopped) = queue.recv().await {
+        notify(
+            &desktop,
+            "Finishing the recording",
+            "Transcribing, then the folder goes on the clipboard.",
+        )
+        .await;
+        match stopped.deliver(&transcriber).await {
+            Ok(folder) => hand_over(&desktop, &folder).await,
+            Err(err) => {
+                tracing::error!(?err, "failed to finish the recording");
+                notify(&desktop, "Recording failed", &format!("{err:#}")).await;
+            }
+        }
+    }
+}
+
+/// Prints the folder, puts it on the clipboard and says where it is.
+async fn hand_over(desktop: &Desktop, folder: &Path) {
+    let path = folder.display().to_string();
+    // The folder's path on stdout lets scripts and tests pick it up.
+    println!("{path}");
+    let body = match desktop.copy_to_clipboard(&path).await {
+        Ok(()) => format!("{path} is on the clipboard."),
+        Err(err) => {
+            tracing::warn!(?err, "failed to copy the folder to the clipboard");
+            format!("Saved to {path}; copying it to the clipboard failed.")
+        }
+    };
+    notify(desktop, "Recording ready", &body).await;
+    tracing::info!(folder = %path, "recording ready");
+}
+
+async fn report_start_failure(desktop: &Desktop, err: &eyre::Report) {
+    tracing::error!(?err, "failed to start recording");
+    notify(desktop, "Could not start recording", &format!("{err:#}")).await;
+}
+
+async fn notify(desktop: &Desktop, summary: &str, body: &str) {
+    if let Err(err) = desktop.notify(summary, body).await {
+        tracing::debug!(?err, "failed to notify");
+    }
+}

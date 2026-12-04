@@ -1,0 +1,75 @@
+# screenyap
+
+screenyap records the screen, the microphone and on-screen drawings into one folder a coding agent can read.
+[PLAN.md](PLAN.md) gives the overview and the milestones.
+
+## Architecture decisions
+
+Lasting design decisions are recorded in [`adr/`](adr/).
+Read the ADRs that govern an area before changing it.
+A change that alters a recorded decision adds a new ADR that supersedes the old one, rather than editing the old decision.
+
+Scope is deliberately small: [ADR 1](adr/0001-record-talk-and-draw-feedback-into-one-folder-for-agents.md) lists what screenyap does and what it leaves out.
+A feature outside that list needs a new ADR first.
+
+## Task runner
+
+Everything runs through [Task](https://taskfile.dev) (`taskfile.yaml`); run a `task …` command exactly as written.
+
+| Task | Purpose |
+| --- | --- |
+| `task check` | type-check the host target |
+| `task test` | unit tests (nextest, `default` profile) |
+| `task test:integration` | end-to-end tests that record a real desktop session |
+| `task lint:fc` | the lint gate: clippy on Linux and macOS targets |
+| `task format` | `cargo fmt --all` |
+| `task typos` | spellcheck |
+
+`task lint:fc` and `task test` are the gates; "done" means green there.
+
+On Linux the build links the system's GStreamer, which needs `libgstreamer1.0-dev` and `libgstreamer-plugins-base1.0-dev`.
+When Homebrew's `pkg-config` comes first on `PATH`, it resolves GLib from Homebrew and the binary loads two GLibs next to the system GStreamer, so build with `PKG_CONFIG=/usr/bin/pkg-config`.
+
+## Tests
+
+Unit tests are fast and hermetic and run in the `default` nextest profile.
+End-to-end tests drive a real session with injected input and live in test binaries named `e2e*`, which only the `integration` and `ci` profiles run ([ADR 10](adr/0010-ci-records-real-drawings-end-to-end-on-every-platform.md)).
+An end-to-end test that cannot capture, inject input or draw fails; it never skips.
+
+## Code map
+
+The binary's crate is `crates/screenyap`; each module owns one part of the workflow.
+
+| Module | Owns |
+| --- | --- |
+| `keys/` | the key model, chord parsing (`chord.rs`), and the tracker that turns key events into actions (`tracker.rs`) |
+| `drawing/` | tools, shapes and the ink style; `stroke.rs` is a stroke's geometry and rendering, shared by the Rust overlays |
+| `geometry.rs`, `video.rs`, `clock.rs` | desktop coordinates; video frames, sizes and the desktop-to-video mapping; the monotonic clock events and frames share |
+| `recording/` | one take, from start to delivery; `stills.rs` finds and saves each drawing's still |
+| `arec/` | the AREC document |
+| `transcribe/` | the transcript, the endpoint client, the local fallback and audio decoding |
+| `daemon.rs`, `config.rs`, `main.rs` | the event loop, the configuration file, and wiring |
+| `platform/` | everything that differs per platform, behind one API (`platform/mod.rs`) |
+| `platform/linux/capture/` | the ScreenCast portal (`portal.rs`), the GStreamer pipeline (`pipeline.rs`), the timeline (`timing.rs`) and the crop (`crop.rs`) |
+| `platform/linux/x11/` | the X11 overlay: its API (`mod.rs`), X resources (`setup.rs`), pointer and modes (`state.rs`), painting (`paint.rs`) and the clipboard (`clipboard.rs`) |
+| `platform/linux/gnome_shell/` | the optional GNOME Shell extension: the D-Bus client (`mod.rs`), installing it (`install.rs`), and its JavaScript (`extension/`) |
+
+## Platform code
+
+Platform-specific code lives in per-platform modules selected once with `cfg_select!`, behind the same API on every platform.
+Shared code contains no `#[cfg]` gates.
+
+## Changelog
+
+A pull request with a user-facing change (a feature, a fix users can notice, a behavior or breaking change) adds one bullet under `## Unreleased` in `CHANGELOG.md`: a bold one-line statement of what users notice, optionally followed by one short sentence naming the config key, command or flag.
+Lead a breaking change with `**Breaking:**`.
+CI, tooling, tests, refactors and dependency bumps get no entry.
+
+## Releases
+
+screenyap stays at `0.x`, so a release is a minor one exactly when `## Unreleased` holds a `**Breaking:**` entry, and a patch otherwise.
+A patch keeps these surfaces stable:
+
+- the command line and the default key bindings;
+- `config.toml`: its keys and what each one means;
+- the recording folder: its file names and the fields screenyap adds to AREC moments.

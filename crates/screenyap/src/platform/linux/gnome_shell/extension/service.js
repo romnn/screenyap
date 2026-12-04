@@ -1,0 +1,102 @@
+// The D-Bus interface screenyap drives the overlay through.
+
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import St from 'gi://St';
+
+import {Overlay} from './overlay.js';
+
+// Bumped whenever the D-Bus interface changes, so screenyap never drives an older extension.
+const PROTOCOL_VERSION = 1;
+
+const BUS_NAME = 'io.github.romnn.Screenyap.Overlay';
+const OBJECT_PATH = '/io/github/romnn/Screenyap/Overlay';
+const INTERFACE = `
+<node>
+  <interface name="io.github.romnn.Screenyap.Overlay1">
+    <property name="ProtocolVersion" type="u" access="read"/>
+    <method name="Begin">
+      <arg name="style" type="s" direction="in"/>
+    </method>
+    <method name="End"/>
+    <method name="SetTool">
+      <arg name="tool" type="s" direction="in"/>
+    </method>
+    <method name="FocusedWindow">
+      <arg name="window" type="s" direction="out"/>
+    </method>
+    <method name="CopyToClipboard">
+      <arg name="text" type="s" direction="in"/>
+    </method>
+    <signal name="DrawingFinished">
+      <arg name="drawing" type="s"/>
+    </signal>
+  </interface>
+</node>`;
+
+export class Service {
+    constructor() {
+        this._overlay = null;
+        this._ownerWatch = 0;
+        this._dbus = Gio.DBusExportedObject.wrapJSObject(INTERFACE, this);
+        this._dbus.export(Gio.DBus.session, OBJECT_PATH);
+        this._nameId = Gio.bus_own_name_on_connection(Gio.DBus.session, BUS_NAME, Gio.BusNameOwnerFlags.NONE, null, null);
+    }
+
+    get ProtocolVersion() {
+        return PROTOCOL_VERSION;
+    }
+
+    BeginAsync([styleJson], invocation) {
+        try {
+            const style = JSON.parse(styleJson);
+            this._end();
+            this._overlay = new Overlay(style, drawing => {
+                this._dbus.emit_signal('DrawingFinished', new GLib.Variant('(s)', [JSON.stringify(drawing)]));
+            });
+            // If screenyap goes away mid-recording, end the overlay so it can never keep the
+            // mouse from the apps.
+            this._ownerWatch = Gio.bus_watch_name_on_connection(
+                Gio.DBus.session, invocation.get_sender(), Gio.BusNameWatcherFlags.NONE,
+                null, () => this._end());
+            invocation.return_value(null);
+        } catch (error) {
+            invocation.return_dbus_error('io.github.romnn.Screenyap.Error', String(error));
+        }
+    }
+
+    End() {
+        this._end();
+    }
+
+    SetTool(tool) {
+        this._overlay?.setTool(tool || null);
+    }
+
+    FocusedWindow() {
+        const window = global.display.focus_window;
+        if (!window)
+            return '';
+        const {x, y, width, height} = window.get_frame_rect();
+        return JSON.stringify({frame: {x, y, width, height}, title: window.get_title() ?? null});
+    }
+
+    CopyToClipboard(text) {
+        St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, text);
+    }
+
+    destroy() {
+        this._end();
+        Gio.bus_unown_name(this._nameId);
+        this._dbus.unexport();
+    }
+
+    _end() {
+        if (this._ownerWatch) {
+            Gio.bus_unwatch_name(this._ownerWatch);
+            this._ownerWatch = 0;
+        }
+        this._overlay?.destroy();
+        this._overlay = null;
+    }
+}

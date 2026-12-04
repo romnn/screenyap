@@ -1,0 +1,263 @@
+//! Screen and microphone capture into an MP4 with GStreamer.
+//!
+//! Under Wayland the screen comes from the ScreenCast portal as a PipeWire stream.
+//! The pipeline crops to the requested region, scales to the video size, encodes H.264 at a
+//! constant frame rate, and muxes it with the microphone as AAC.
+//! A tee hands the scaled frames to the still-image search before encoding.
+//!
+//! The pipeline runs on the system monotonic clock, which overlay events use too, so an event's
+//! running time is its clock time minus the pipeline's base time.
+//! Time zero of the file is the first microphone buffer once the screen has delivered a frame:
+//! audio is kept from that buffer on and video from the first frame at or after it.
+//! The audio track therefore starts exactly at zero, and every time in the folder is a position
+//! in the MP4, the transcript's included.
+//!
+//! One task reads the pipeline's bus for the whole capture.
+//! A source that stops on its own, such as the screen when the user ends the sharing from the
+//! desktop's indicator, ends the capture with a finalized video.
+
+mod crop;
+mod pipeline;
+mod portal;
+mod timing;
+
+use std::os::fd::AsRawFd as _;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use color_eyre::eyre::{self, WrapErr as _};
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use tokio::sync::watch;
+
+use crate::clock::MonotonicTime;
+use crate::geometry::Rect;
+use crate::platform::{CaptureRequest, CaptureSummary};
+use crate::video::{Frame, VideoMapping};
+use pipeline::Progress;
+use portal::PortalSession;
+use timing::Timing;
+
+/// How long the pipeline may take to deliver its first frame.
+const START_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long finalizing the MP4 may take after the end of the stream is sent.
+const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A running capture; [`Capture::stop`] finalizes the video.
+#[derive(Debug)]
+pub struct Capture {
+    pipeline: gst::Pipeline,
+    mapping: VideoMapping,
+    /// Overlay pixels per logical pixel on the recorded monitor.
+    overlay_scale: f64,
+    timing: Arc<Timing>,
+    progress: watch::Receiver<Progress>,
+    frames: watch::Receiver<Option<Arc<Frame>>>,
+    portal: Option<PortalSession>,
+}
+
+impl Capture {
+    /// Asks the portal for a monitor, then starts recording it.
+    ///
+    /// `monitors` are the overlay's monitor areas; the one the portal shares is found among
+    /// them, so the request's region and the drawings use overlay coordinates throughout.
+    /// `None` means the overlay uses the compositor's logical coordinates, as the portal does.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the user cancels the portal dialog, a GStreamer element is missing,
+    /// or the pipeline does not deliver a first frame.
+    pub async fn start(request: CaptureRequest, monitors: Option<&[Rect]>) -> eyre::Result<Self> {
+        pipeline::check_elements()?;
+        let mut stream = portal::open_portal_stream(true).await?;
+        let mut placed = place(&stream, monitors, request.region);
+        if placed.is_err() && stream.restored {
+            // The area is on another monitor than the one shared last time, so the portal asks
+            // which monitor to share.
+            portal::close_portal(stream.session).await;
+            stream = portal::open_portal_stream(false).await?;
+            placed = place(&stream, monitors, request.region);
+        }
+        let Placement { monitor, region } = match placed {
+            Ok(placement) => placement,
+            Err(err) => {
+                portal::close_portal(stream.session).await;
+                return Err(err);
+            }
+        };
+        let source = pipeline::screen_source(stream.session.remote.as_raw_fd(), stream.node);
+        let mut capture = match Self::launch(&source, &request.video, monitor, region).await {
+            Ok(capture) => capture,
+            Err(err) => {
+                portal::close_portal(stream.session).await;
+                return Err(err);
+            }
+        };
+        capture.overlay_scale = monitor.width / stream.monitor.width;
+        capture.portal = Some(stream.session);
+        Ok(capture)
+    }
+
+    async fn launch(source: &str, video: &Path, monitor: Rect, region: Rect) -> eyre::Result<Self> {
+        let description = pipeline::description(source, video);
+        tracing::debug!(%description, "starting capture pipeline");
+        let pipeline = gst::parse::launch(&description)
+            .wrap_err("failed to build the capture pipeline")?
+            .downcast::<gst::Pipeline>()
+            .map_err(|_| eyre::eyre!("the capture pipeline is not a pipeline"))?;
+        // The system clock is CLOCK_MONOTONIC, the clock overlay events are stamped with.
+        pipeline.use_clock(Some(&gst::SystemClock::obtain()));
+
+        let timing = Arc::new(Timing::new());
+        let mapping = pipeline::size_from_negotiated_caps(&pipeline, monitor, region)?;
+        pipeline::start_tracks_together(&pipeline, &timing)?;
+        pipeline::report_sources_ending(&pipeline)?;
+        let frames = pipeline::forward_frames(&pipeline, &timing)?;
+        let progress = pipeline::watch_bus(&pipeline)?;
+
+        if let Err(err) = pipeline.set_state(gst::State::Playing) {
+            pipeline::shut_down(&pipeline);
+            return Err(err).wrap_err("failed to start the capture pipeline");
+        }
+
+        let started = tokio::time::timeout(
+            START_TIMEOUT,
+            pipeline::wait_for_start(mapping, &timing, progress.clone()),
+        )
+        .await;
+        let mapping = match started {
+            Ok(Ok(mapping)) => mapping,
+            Ok(Err(err)) => {
+                pipeline::shut_down(&pipeline);
+                return Err(err);
+            }
+            Err(_) => {
+                pipeline::shut_down(&pipeline);
+                if timing.video_started() {
+                    eyre::bail!("the microphone delivered no audio");
+                }
+                eyre::bail!("the screen capture delivered no frame");
+            }
+        };
+        Ok(Self {
+            pipeline,
+            mapping,
+            overlay_scale: 1.0,
+            timing,
+            progress,
+            frames,
+            portal: None,
+        })
+    }
+
+    /// How desktop coordinates map onto the video.
+    #[must_use]
+    pub fn mapping(&self) -> VideoMapping {
+        self.mapping
+    }
+
+    /// Overlay pixels per logical pixel on the recorded monitor, which sizes the ink.
+    #[must_use]
+    pub fn overlay_scale(&self) -> f64 {
+        self.overlay_scale
+    }
+
+    /// The scaled frames, newest first, for finding still images.
+    #[must_use]
+    pub fn frames(&self) -> watch::Receiver<Option<Arc<Frame>>> {
+        self.frames.clone()
+    }
+
+    /// The position in the video of a monotonic clock instant, or `None` for an instant before
+    /// time zero.
+    #[must_use]
+    pub fn media_time(&self, at: MonotonicTime) -> Option<Duration> {
+        // A live pipeline sets its base time when it reaches PLAYING, which may happen after
+        // `set_state` returns, so it is read here rather than cached at start.
+        let base_time = self.pipeline.base_time()?.nseconds();
+        self.timing.position_at(at, base_time)
+    }
+
+    /// Resolves when the capture ends on its own, because a source stopped or failed.
+    pub async fn ended(&self) {
+        let mut progress = self.progress.clone();
+        if progress
+            .wait_for(|progress| !matches!(progress, Progress::Running))
+            .await
+            .is_err()
+        {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// Ends the stream, waits for the MP4 to be finalized, and closes the portal session.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the pipeline failed or does not finalize the file in time.
+    pub async fn stop(self) -> eyre::Result<CaptureSummary> {
+        let Self {
+            pipeline,
+            timing,
+            mut progress,
+            portal,
+            ..
+        } = self;
+        if !pipeline.send_event(gst::event::Eos::new()) {
+            tracing::debug!("the pipeline was already ending");
+        }
+        let finished = tokio::time::timeout(
+            STOP_TIMEOUT,
+            progress
+                .wait_for(|progress| matches!(progress, Progress::Finished | Progress::Failed(_))),
+        )
+        .await
+        .map(|progress| progress.map(|progress| progress.clone()));
+        pipeline::shut_down(&pipeline);
+        if let Some(portal) = portal {
+            portal::close_portal(portal).await;
+        }
+        match finished {
+            Ok(Ok(Progress::Finished)) => {}
+            Ok(Ok(Progress::Failed(err))) => eyre::bail!("the capture failed: {err}"),
+            Ok(_) => eyre::bail!("the capture pipeline went away before finalizing the video"),
+            Err(_) => eyre::bail!("the video was not finalized within {STOP_TIMEOUT:?}"),
+        }
+        Ok(CaptureSummary {
+            duration: timing.duration(),
+        })
+    }
+}
+
+/// Where a recording lies: the shared monitor and the part of it to record, both in overlay
+/// coordinates.
+struct Placement {
+    monitor: Rect,
+    region: Rect,
+}
+
+/// Places the requested `region` on the shared monitor; a recording covers one monitor.
+fn place(
+    stream: &portal::PortalStream,
+    monitors: Option<&[Rect]>,
+    region: Option<Rect>,
+) -> eyre::Result<Placement> {
+    let monitor = match monitors {
+        Some(monitors) => crop::matching_monitor(stream.monitor, monitors).ok_or_else(|| {
+            eyre::eyre!(
+                "the shared monitor at {:?} is not among the X screen's monitors {monitors:?}",
+                stream.monitor
+            )
+        })?,
+        None => stream.monitor,
+    };
+    let region = match region {
+        Some(region) => region.intersect(&monitor).ok_or_else(|| {
+            eyre::eyre!("the area to record is not on the monitor chosen to share")
+        })?,
+        None => monitor,
+    };
+    Ok(Placement { monitor, region })
+}
