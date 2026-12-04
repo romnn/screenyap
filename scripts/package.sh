@@ -17,11 +17,12 @@ esac
 
 # whisper.cpp otherwise compiles for the build machine's CPU, and the binary would crash on a
 # user's CPU that lacks one of its instructions; off, it targets a fixed baseline (AVX2 on x86-64).
+# The `dist` profile keeps these builds apart, since Cargo does not track this variable.
 export GGML_NATIVE=OFF
-cargo build --release --locked --package screenyap
+cargo build --profile dist --locked --package screenyap
 
 # The files sit at the archive's root, where the cask's `binary "screenyap"` finds them.
 mkdir -p dist
 archive="dist/screenyap_${version}_${os}_${arch}.tar.gz"
-tar -czf "$archive" -C target/release screenyap -C "$PWD" LICENSE README.md
+tar -czf "$archive" -C target/dist screenyap -C "$PWD" LICENSE README.md
 echo "$archive"

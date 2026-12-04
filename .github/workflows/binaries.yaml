@@ -38,10 +38,11 @@ jobs:
                   cache-on-failure: true
             - name: Build and package
               run: task package
-            # A pull request's binaries stay downloadable for a week, to try a change on each platform.
+            # A pull request's binaries stay downloadable for a week, to try a change on each platform;
+            # a tag's stay as long as the repository allows, so its release job can be rerun.
             - uses: actions/upload-artifact@v7
               with:
                   name: screenyap-${{ matrix.os }}
                   path: dist/*.tar.gz
                   if-no-files-found: error
-                  retention-days: 7
+                  retention-days: ${{ github.ref_type == 'tag' && 90 || 7 }}

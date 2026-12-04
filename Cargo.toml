@@ -58,3 +58,9 @@ pedantic = true
 
 [workspace.metadata.cargo-fc.subcommands.udeps]
 maximal_features = true
+
+# The release binaries `task package` builds. Cargo does not rebuild whisper.cpp when its CPU
+# baseline changes, so these builds keep their own directory, target/dist, which only ever holds
+# that baseline.
+[profile.dist]
+inherits = "release"

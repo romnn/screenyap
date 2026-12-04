@@ -31,14 +31,31 @@ for platform in darwin_amd64 darwin_arm64 linux_amd64 linux_arm64; do
 	echo "${sha[$platform]}  ${name}" >>dist/checksums.txt
 done
 
-# The release: created once, and completed by a rerun, which replaces its archives.
-if gh release view "$tag" >/dev/null 2>&1; then
-	gh release upload "$tag" --clobber "${archives[@]}" dist/checksums.txt
-	gh release edit "$tag" --draft=false
-else
+# The release is created once.
+# A rerun replaces the archives only while the release is a draft that a failed run left behind.
+# Once published, its archives are what users download, so they stay, and the cask takes its
+# hashes from the release's own checksums.
+draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null || echo missing)
+case "$draft" in
+missing)
 	gh release create "$tag" --verify-tag --title "$tag" --generate-notes \
 		"${archives[@]}" dist/checksums.txt
-fi
+	;;
+true)
+	gh release upload "$tag" --clobber "${archives[@]}" dist/checksums.txt
+	gh release edit "$tag" --draft=false
+	;;
+false)
+	published=$(gh release download "$tag" --pattern checksums.txt --output -)
+	for platform in "${!sha[@]}"; do
+		sha[$platform]=$(awk -v name="screenyap_${version}_${platform}.tar.gz" '$2 == name { print $1 }' <<<"$published")
+		[ -n "${sha[$platform]}" ] || {
+			echo "the published release has no checksum for ${platform}" >&2
+			exit 1
+		}
+	done
+	;;
+esac
 
 tap=$(mktemp -d)
 trap 'rm -rf "$tap"' EXIT
