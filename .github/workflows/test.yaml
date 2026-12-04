@@ -1,0 +1,50 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/SchemaStore/schemastore/refs/heads/master/src/schemas/json/github-workflow.json
+name: test
+on:
+    push:
+        branches: [main]
+    workflow_call: {}
+    pull_request:
+        types: [opened, synchronize, reopened]
+
+concurrency:
+    group: test-${{ github.event.pull_request.number || github.run_id }}
+    cancel-in-progress: true
+
+env:
+    MISE_GITHUB_TOKEN: ${{ github.token }}
+    MISE_AUTO_INSTALL: "0"
+    MISE_HTTP_RETRIES: "12"
+
+jobs:
+    test:
+        name: test (${{ matrix.os }})
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 60
+        strategy:
+            fail-fast: false
+            matrix:
+                # screenyap supports Linux and macOS only.
+                os: [ubuntu-24.04, macos-latest]
+        steps:
+            - uses: actions/checkout@v7
+            - uses: jdx/mise-action@v5
+              with:
+                  auto_update: true
+                  install: false
+                  cache: true
+                  env: false
+            - run: >-
+                  mise install task aqua:nextest-rs/nextest/cargo-nextest
+                  github:romnn/cargo-feature-combinations
+            - name: Install GStreamer
+              if: runner.os == 'Linux'
+              run: task install:linux-deps
+            - uses: dtolnay/rust-toolchain@stable
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  cache-on-failure: true
+            - name: Feature-combination tests
+              run: task test:fc
+            - name: Doc-tests
+              run: task test:doc

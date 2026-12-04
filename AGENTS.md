@@ -24,8 +24,11 @@ Everything runs through [Task](https://taskfile.dev) (`taskfile.yaml`); run a `t
 | `task lint:fc` | the lint gate: clippy on Linux and macOS targets |
 | `task format` | `cargo fmt --all` |
 | `task typos` | spellcheck |
+| `task package` | build the release binary for this machine and pack it into `dist/` |
+| `task release` | publish `dist/` as the tag's GitHub release and update the Homebrew cask (CI only) |
 
 `task lint:fc` and `task test` are the gates; "done" means green there.
+CI runs them in `.github/workflows/`: `test` on Linux and macOS, `lint` on Linux, and `build`, which builds the release binaries on every platform ([ADR 19](adr/0019-releases-are-built-on-each-platform-and-published-by-a-script.md)).
 From Linux, `task lint:fc` checks the macOS target through cargo-zigbuild without the default `local-whisper` feature, whose Metal build needs Apple's SDK; macOS checks its own target in full, and Linux only natively.
 
 On Linux the build links the system's GStreamer, which needs `libgstreamer1.0-dev` and `libgstreamer-plugins-base1.0-dev`.
