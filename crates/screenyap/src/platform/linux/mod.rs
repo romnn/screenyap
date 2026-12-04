@@ -162,6 +162,7 @@ async fn route_keys(
 
 /// Hands `tool` to whoever draws and sends the drawing this finished; false once the daemon is
 /// gone.
+#[tracing::instrument(skip_all, fields(?tool))]
 async fn switch_tool(
     overlays: &Overlays,
     tool: Option<Tool>,

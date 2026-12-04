@@ -107,11 +107,15 @@ impl State {
     pub(super) fn run(mut self) -> eyre::Result<std::convert::Infallible> {
         loop {
             let event = self.connection.wait_for_event()?;
+            let batch = tracing::info_span!("x11_batch", events = tracing::field::Empty).entered();
             self.handle(event)?;
             // Motion arrives faster than it is worth painting, so the queue is drained first.
+            let mut events = 1_u32;
             while let Some(event) = self.connection.poll_for_event()? {
                 self.handle(event)?;
+                events += 1;
             }
+            batch.record("events", events);
             self.repaint()?;
             self.connection.flush()?;
         }
@@ -173,6 +177,7 @@ impl State {
         Ok(())
     }
 
+    #[tracing::instrument(skip_all, name = "x11_command")]
     fn command(&mut self, command: Command) -> eyre::Result<()> {
         let windows = self.setup.windows;
         match command {

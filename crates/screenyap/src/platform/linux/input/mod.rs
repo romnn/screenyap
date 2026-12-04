@@ -128,10 +128,13 @@ async fn read_keyboard(
             }
             _ => None,
         };
-        if let Some(key_event) = key_event
-            && !send(&events, key_event)
-        {
-            return;
+        if let Some(key_event) = key_event {
+            // How long the event waited between the kernel and screenyap.
+            let age = event.timestamp().elapsed().unwrap_or_default();
+            let _key = tracing::info_span!("key", ?key_event, age_us = age.as_micros()).entered();
+            if !send(&events, key_event) {
+                return;
+            }
         }
     }
 }

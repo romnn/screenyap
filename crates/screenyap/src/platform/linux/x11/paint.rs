@@ -20,7 +20,11 @@ const OUTLINE_WIDTH: u16 = 3;
 
 impl State {
     /// Repaints the damaged areas of the ink window from the drawings.
+    #[tracing::instrument(skip_all, fields(rects = self.damage.len(), pixels))]
     pub(super) fn repaint(&mut self) -> eyre::Result<()> {
+        if self.damage.is_empty() {
+            return Ok(());
+        }
         let screen = Rect {
             x: 0.0,
             y: 0.0,
@@ -35,6 +39,8 @@ impl State {
             } => Some(stroke),
             _ => None,
         };
+        let span = tracing::Span::current();
+        let mut pixels = 0_u64;
         for damaged in std::mem::take(&mut self.damage) {
             let Some(area) = damaged.intersect(&screen).map(pixel_bounds) else {
                 continue;
@@ -43,6 +49,7 @@ impl State {
             else {
                 continue;
             };
+            pixels += u64::from(area.width) * u64::from(area.height);
             let origin = Point {
                 x: f64::from(area.x),
                 y: f64::from(area.y),
@@ -81,6 +88,7 @@ impl State {
                 area.y.saturating_add(OVERHANG),
             )?;
         }
+        span.record("pixels", pixels);
         Ok(())
     }
 
