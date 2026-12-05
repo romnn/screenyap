@@ -34,6 +34,8 @@ pub struct LinuxConfig {
 pub struct KeysConfig {
     pub record_screen: String,
     pub record_window: String,
+    /// Hides everything screenyap draws during a recording, and shows it again.
+    pub hide: String,
     pub pen: String,
     pub rectangle: String,
     pub eraser: String,
@@ -44,6 +46,7 @@ impl Default for KeysConfig {
         Self {
             record_screen: "Super+Alt+R".to_owned(),
             record_window: "Super+Alt+W".to_owned(),
+            hide: "Super+Alt+Shift+H".to_owned(),
             pen: "Ctrl".to_owned(),
             rectangle: "Ctrl+Shift".to_owned(),
             eraser: "Ctrl+Alt".to_owned(),
@@ -142,6 +145,7 @@ impl Config {
         Bindings::parse(&BindingsSpec {
             record_screen: &self.keys.record_screen,
             record_window: &self.keys.record_window,
+            hide: &self.keys.hide,
             pen: &self.keys.pen,
             rectangle: &self.keys.rectangle,
             eraser: &self.keys.eraser,

@@ -21,6 +21,8 @@ pub enum Action {
     ToggleRecording(RecordingKind),
     /// Hand the pointer to the overlay with this tool, or back to the apps with `None`.
     SetTool(Option<Tool>),
+    /// Hide everything screenyap draws during a recording, or show it again.
+    ToggleHidden,
 }
 
 /// The configured chords, validated.
@@ -28,6 +30,7 @@ pub enum Action {
 pub struct Bindings {
     pub record_screen: Chord,
     pub record_window: Chord,
+    pub hide: Chord,
     pub pen: Chord,
     pub rectangle: Chord,
     pub eraser: Chord,
@@ -38,6 +41,7 @@ pub struct Bindings {
 pub struct BindingsSpec<'a> {
     pub record_screen: &'a str,
     pub record_window: &'a str,
+    pub hide: &'a str,
     pub pen: &'a str,
     pub rectangle: &'a str,
     pub eraser: &'a str,
@@ -48,8 +52,8 @@ impl Bindings {
     ///
     /// # Errors
     ///
-    /// Returns a [`ChordError`] when a chord does not parse, a recording chord lacks a key, or a
-    /// tool chord is not made of modifiers only.
+    /// Returns a [`ChordError`] when a chord does not parse, a recording or hiding chord lacks a
+    /// key, or a tool chord is not made of modifiers only.
     pub fn parse(spec: &BindingsSpec<'_>) -> Result<Self, ChordError> {
         Ok(Self {
             record_screen: spec
@@ -60,6 +64,7 @@ impl Bindings {
                 .record_window
                 .parse::<Chord>()?
                 .require_key("record_window")?,
+            hide: spec.hide.parse::<Chord>()?.require_key("hide")?,
             pen: spec.pen.parse::<Chord>()?.require_modifiers_only("pen")?,
             rectangle: spec
                 .rectangle
@@ -109,6 +114,10 @@ impl KeyTracker {
                         if chord.key == Some(key) && chord.modifiers_match(&modifiers) {
                             actions.push(Action::ToggleRecording(kind));
                         }
+                    }
+                    let hide = &self.bindings.hide;
+                    if hide.key == Some(key) && hide.modifiers_match(&modifiers) {
+                        actions.push(Action::ToggleHidden);
                     }
                 }
             }
@@ -170,6 +179,7 @@ mod tests {
         Bindings::parse(&BindingsSpec {
             record_screen: "Super+Alt+R",
             record_window: "Super+Alt+W",
+            hide: "Super+Alt+Shift+H",
             pen: "Ctrl",
             rectangle: "Ctrl+Shift",
             eraser: "Ctrl+Alt",
@@ -209,6 +219,7 @@ mod tests {
         let mut spec = BindingsSpec {
             record_screen: "Super+Alt+R",
             record_window: "Super+Alt+W",
+            hide: "Super+Alt+Shift+H",
             pen: "Ctrl+P",
             rectangle: "Ctrl+Shift",
             eraser: "Ctrl+Alt",
@@ -280,6 +291,7 @@ mod tests {
         let bindings = Bindings::parse(&BindingsSpec {
             record_screen: "Super+Alt+R",
             record_window: "Super+Alt+W",
+            hide: "Super+Alt+Shift+H",
             pen: "RightCtrl",
             rectangle: "RightCtrl+Shift",
             eraser: "RightCtrl+Alt",
@@ -306,6 +318,22 @@ mod tests {
         // An extra modifier makes it a different chord.
         keys.handle(press(LEFT_SHIFT));
         assert_eq!(keys.handle(press(Key::Letter('W'))), []);
+    }
+
+    #[test]
+    fn the_hide_chord_toggles_on_each_press() {
+        let mut keys = KeyTracker::new(defaults());
+        for key in [
+            modifier(Modifier::Super, Side::Left),
+            modifier(Modifier::Alt, Side::Left),
+            LEFT_SHIFT,
+        ] {
+            keys.handle(press(key));
+        }
+        assert_eq!(keys.handle(press(Key::Letter('H'))), [Action::ToggleHidden]);
+        assert_eq!(keys.handle(press(Key::Letter('H'))), []);
+        keys.handle(release(Key::Letter('H')));
+        assert_eq!(keys.handle(press(Key::Letter('H'))), [Action::ToggleHidden]);
     }
 
     #[test]

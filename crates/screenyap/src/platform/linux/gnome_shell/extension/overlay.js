@@ -51,6 +51,14 @@ export class Overlay {
         return this._pill.shown;
     }
 
+    // Hides the drawings and the pill without forgetting them, with the tool put away, or
+    // shows them again.
+    setHidden(hidden) {
+        if (hidden)
+            this.setTool(null);
+        this._layer.visible = !hidden;
+    }
+
     // Removes the recording pill once the recording stops, and leaves the drawings.
     hidePill() {
         this._pill.destroy();

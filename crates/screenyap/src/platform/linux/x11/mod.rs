@@ -68,6 +68,8 @@ enum Command {
     Tick,
     /// Removes the recording pill and leaves the drawings.
     HidePill,
+    /// Hides the ink window, drawings and pill included, without forgetting them, or shows it.
+    SetHidden(bool),
     /// Hides the ink window and forgets every drawing.
     End,
     /// Activates `tool`, or returns the pointer to the apps with `None`.
@@ -161,6 +163,11 @@ impl Overlay {
     /// Removes the recording pill once the recording stops, and leaves the drawings.
     pub fn hide_pill(&self) -> eyre::Result<()> {
         self.send(Command::HidePill)
+    }
+
+    /// Hides the drawings and the pill without forgetting them, or shows them again.
+    pub fn set_hidden(&self, hidden: bool) -> eyre::Result<()> {
+        self.send(Command::SetHidden(hidden))
     }
 
     /// Removes the overlay and every drawing on it.

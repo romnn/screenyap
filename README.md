@@ -129,6 +129,7 @@ Each drawing is a moment with its time, its place on the screen, its still, and 
 | --- | --- |
 | <kbd>Super</kbd>+<kbd>Alt</kbd>+<kbd>R</kbd> | Start or stop recording a screen |
 | <kbd>Super</kbd>+<kbd>Alt</kbd>+<kbd>W</kbd> | Start or stop recording a window or an area |
+| <kbd>Super</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>H</kbd> | Hide the drawings and the recording pill, or show them again |
 | Hold <kbd>Ctrl</kbd> and drag | Draw with a pen |
 | Hold <kbd>Ctrl</kbd>+<kbd>Shift</kbd> and drag | Draw a rectangle |
 | Hold <kbd>Ctrl</kbd>+<kbd>Alt</kbd> and drag | Erase |
@@ -153,11 +154,12 @@ output_dir = "~/Videos/screenyap"
 # A short chime when a recording starts and stops, played while the microphone is off.
 sounds = true
 
-# A recording key is modifiers and one other key; a drawing key is modifiers only.
+# A recording or hiding key is modifiers and one other key; a drawing key is modifiers only.
 # Name a side to tell them apart, such as RightCtrl.
 [keys]
 record_screen = "Super+Alt+R"
 record_window = "Super+Alt+W"
+hide = "Super+Alt+Shift+H"
 pen = "Ctrl"
 rectangle = "Ctrl+Shift"
 eraser = "Ctrl+Alt"

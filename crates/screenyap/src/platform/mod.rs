@@ -57,13 +57,22 @@ pub enum KeyboardAccess {
 /// Neither channel is bounded, so a busy daemon never stalls the input path or the overlay.
 #[derive(Debug)]
 pub struct DesktopEvents {
-    /// A recording chord went down: start a recording of this kind, or stop the running one.
-    pub recordings: mpsc::UnboundedSender<RecordingKind>,
+    /// A recording or hiding chord went down, in the order the keys were pressed.
+    pub toggles: mpsc::UnboundedSender<Toggle>,
     /// Every drawing the overlay finishes, in order.
     ///
     /// [`Desktop::end_drawing`] is a barrier: when it returns, every drawing finished before it
     /// has been sent here.
     pub drawings: mpsc::UnboundedSender<FinishedDrawing>,
+}
+
+/// What a chord asks the daemon to toggle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Toggle {
+    /// Start a recording of this kind, or stop the running one.
+    Recording(RecordingKind),
+    /// Hide everything screenyap draws during the recording, or show it again.
+    Hidden,
 }
 
 /// The window, or the area standing in for it, that a window recording records.

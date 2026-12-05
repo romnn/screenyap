@@ -51,7 +51,7 @@ impl Desktop {
     ) -> impl Future<Output = eyre::Result<Self>> {
         let routing = Arc::new(Mutex::new(Routing::default()));
         let connected =
-            input::spawn(tracker, Arc::clone(&routing), events.recordings).map(|()| Self {
+            input::spawn(tracker, Arc::clone(&routing), events.toggles).map(|()| Self {
                 routing,
                 drawings: events.drawings,
             });
@@ -98,6 +98,28 @@ impl Desktop {
     /// Returns an error when AppKit's loop has stopped.
     pub async fn end_overlay(&self) -> eyre::Result<()> {
         app::on_main(|_| overlay::end()).await
+    }
+
+    /// Hides everything the overlay draws during a take, with a stroke in progress finished and
+    /// tool chords ignored, or shows it again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when AppKit's loop has stopped.
+    pub async fn set_overlay_hidden(&self, hidden: bool) -> eyre::Result<()> {
+        let routing = Arc::clone(&self.routing);
+        app::on_main(move |_| {
+            if hidden {
+                routing.lock().disarm();
+            }
+            // The panel's display, which a shown overlay arms again.
+            if let Some(display) = overlay::set_hidden(hidden)
+                && !hidden
+            {
+                routing.lock().arm(display);
+            }
+        })
+        .await
     }
 
     /// Disarms drawing for this take and finishes a stroke in progress.

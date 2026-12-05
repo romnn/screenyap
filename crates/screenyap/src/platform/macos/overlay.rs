@@ -163,6 +163,22 @@ pub fn end() {
     }
 }
 
+/// Hides a take's panel, drawings included, without forgetting them, or shows it again;
+/// returns the display it covers, or `None` without a take's overlay.
+pub fn set_hidden(hidden: bool) -> Option<Rect> {
+    OVERLAY.with_borrow(|overlay| {
+        let overlay = overlay
+            .as_ref()
+            .filter(|overlay| matches!(overlay.mode, Mode::Drawing { .. }))?;
+        if hidden {
+            overlay.panel.orderOut(None);
+        } else {
+            overlay.panel.orderFrontRegardless();
+        }
+        Some(overlay.display.bounds)
+    })
+}
+
 /// Handles a pointer event the tap routed here.
 pub fn handle(pointer: Pointer) {
     let done = OVERLAY.with_borrow_mut(|overlay| {

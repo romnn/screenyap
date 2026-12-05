@@ -24,7 +24,7 @@ pub use sound::play;
 
 use crate::drawing::{FinishedDrawing, Tool};
 use crate::keys::{Action, KeyEvent, KeyTracker};
-use crate::platform::{CaptureRequest, DesktopEvents, WindowInfo};
+use crate::platform::{CaptureRequest, DesktopEvents, Toggle, WindowInfo};
 use x11::Overlay;
 
 /// Runs `future` on `runtime` to its end.
@@ -94,6 +94,14 @@ impl Overlays {
         }
     }
 
+    /// Hides the ink and the recording pill without forgetting them, or shows them again.
+    async fn set_hidden(&self, hidden: bool) -> eyre::Result<()> {
+        match self.drawing_extension() {
+            Some(extension) => extension.set_hidden(hidden).await,
+            None => self.x11.set_hidden(hidden),
+        }
+    }
+
     /// Removes the recording pill once the recording stops, and leaves the drawings.
     async fn hide_pill(&self) -> eyre::Result<()> {
         match self.drawing_extension() {
@@ -116,6 +124,12 @@ enum Drawing {
     /// The take is stopping: tool chords no longer reach the overlay, the tool in use is put
     /// away, and `done` is answered once the drawing that finished, if any, has been sent.
     Disarm { done: oneshot::Sender<()> },
+    /// The overlay hides everything it draws, with the tool in use put away and tool chords
+    /// ignored, or shows it again; `done` is answered once it has.
+    Hide {
+        hidden: bool,
+        done: oneshot::Sender<()>,
+    },
 }
 
 /// Turns key events into recording toggles for the daemon and, while a take is armed, tool
@@ -130,6 +144,8 @@ async fn route_keys(
     events: DesktopEvents,
 ) {
     let mut armed = false;
+    // Whether the take hides everything the overlay draws, which also keeps tool chords from it.
+    let mut hidden = false;
     // The tool whose chord is held, armed or not, so arming applies a chord held through the
     // start.
     let mut held = None;
@@ -155,10 +171,13 @@ async fn route_keys(
                 let mut delivered = true;
                 for action in tracker.handle(key) {
                     delivered &= match action {
-                        Action::ToggleRecording(kind) => events.recordings.send(kind).is_ok(),
+                        Action::ToggleRecording(kind) => {
+                            events.toggles.send(Toggle::Recording(kind)).is_ok()
+                        }
+                        Action::ToggleHidden => events.toggles.send(Toggle::Hidden).is_ok(),
                         Action::SetTool(tool) => {
                             held = tool;
-                            !armed || switch_tool(&overlays, tool, &events.drawings).await
+                            !armed || hidden || switch_tool(&overlays, tool, &events.drawings).await
                         }
                     };
                 }
@@ -167,6 +186,7 @@ async fn route_keys(
             request = requests.recv() => match request {
                 Some(Drawing::Arm { done, pill: shows_pill }) => {
                     armed = true;
+                    hidden = false;
                     pill = shows_pill;
                     let x11_pill = pill && overlays.drawing_extension().is_none();
                     pill_clock = x11_pill.then(|| {
@@ -196,6 +216,28 @@ async fn route_keys(
                     }
                     if done.send(()).is_err() {
                         tracing::debug!("nobody waited for the drawing to end");
+                    }
+                    delivered
+                }
+                Some(Drawing::Hide { hidden: hide, done }) => {
+                    hidden = hide;
+                    // The pointer goes back to the apps before the ink hides, and a held chord
+                    // takes it again once the ink shows.
+                    let delivered = match (armed && hide, armed && !hide, held) {
+                        (true, _, _) => switch_tool(&overlays, None, &events.drawings).await,
+                        _ => true,
+                    };
+                    if let Err(err) = overlays.set_hidden(hide).await {
+                        tracing::warn!(?err, hide, "failed to hide or show the overlay");
+                    }
+                    let delivered = match (armed && !hide, held) {
+                        (true, Some(tool)) => {
+                            delivered && switch_tool(&overlays, Some(tool), &events.drawings).await
+                        }
+                        _ => delivered,
+                    };
+                    if done.send(()).is_err() {
+                        tracing::debug!("nobody waited for the overlay to hide or show");
                     }
                     delivered
                 }
@@ -332,6 +374,22 @@ impl Desktop {
             Some(extension) => extension.end_overlay().await,
             None => self.overlays.x11.end(),
         }
+    }
+
+    /// Hides everything the overlay draws during a take, with the tool in use put away and tool
+    /// chords ignored, or shows it again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the task that routes keys has stopped.
+    pub async fn set_overlay_hidden(&self, hidden: bool) -> eyre::Result<()> {
+        let (done, applied) = oneshot::channel();
+        self.drawing
+            .send(Drawing::Hide { hidden, done })
+            .map_err(|_| eyre::eyre!("the task that routes keys stopped"))?;
+        applied
+            .await
+            .map_err(|_| eyre::eyre!("the task that routes keys stopped"))
     }
 
     /// Puts the drawing tool away for good in this take and sends the drawing this finished.
