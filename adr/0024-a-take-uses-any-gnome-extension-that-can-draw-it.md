@@ -17,4 +17,4 @@ On Wayland that overlay cannot draw over native Wayland windows such as most bro
 ## Consequences
 
 An update that changes no existing method no longer costs drawing over Wayland windows until the next login.
-A protocol bump that changes an existing method raises the oldest version that can draw.
+A change to an existing method's arguments or meaning does not bump the protocol: it goes into a new D-Bus interface name, so a daemon of any version never calls a method whose shape it does not know.

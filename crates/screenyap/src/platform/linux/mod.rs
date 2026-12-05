@@ -391,15 +391,16 @@ impl Desktop {
             ?why,
             "this take draws through XWayland, which cannot draw over Wayland windows; {fix}"
         );
-        if self.told_no_extension.swap(true, Ordering::AcqRel) {
+        if self.told_no_extension.load(Ordering::Acquire) {
             return;
         }
         let body = format!(
             "Drawing works only over X11 windows, not over Wayland ones such as most browsers. \
              {fix}"
         );
-        if let Err(err) = self.notify(summary, &body, None).await {
-            tracing::debug!(?err, "failed to say that the extension does not draw");
+        match self.notify(summary, &body, None).await {
+            Ok(()) => self.told_no_extension.store(true, Ordering::Release),
+            Err(err) => tracing::debug!(?err, "failed to say that the extension does not draw"),
         }
     }
 
