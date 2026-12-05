@@ -15,6 +15,7 @@ const EXTENSION_FILES: &[(&str, &str)] = &[
     ("service.js", include_str!("extension/service.js")),
     ("overlay.js", include_str!("extension/overlay.js")),
     ("stroke.js", include_str!("extension/stroke.js")),
+    ("pill.js", include_str!("extension/pill.js")),
 ];
 
 fn extension_dir() -> eyre::Result<PathBuf> {

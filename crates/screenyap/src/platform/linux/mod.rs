@@ -93,14 +93,22 @@ impl Overlays {
             None => self.x11.set_tool(tool).await,
         }
     }
+
+    /// Removes the recording pill once the recording stops, and leaves the drawings.
+    async fn hide_pill(&self) -> eyre::Result<()> {
+        match self.drawing_extension() {
+            Some(extension) => extension.hide_pill().await,
+            None => self.x11.hide_pill(),
+        }
+    }
 }
 
 /// What the daemon asks of the task that routes keys.
 #[derive(Debug)]
 enum Drawing {
     /// The overlay shows for a take: tool chords hand it the pointer, starting with one held now,
-    /// and `done` is answered once that one has; with `pill`, the X11 overlay's recording pill
-    /// counts the time until the take disarms.
+    /// and `done` is answered once that one has; with `pill`, the overlay shows the recording
+    /// pill until the take disarms.
     Arm {
         done: oneshot::Sender<()>,
         pill: bool,
@@ -125,7 +133,9 @@ async fn route_keys(
     // The tool whose chord is held, armed or not, so arming applies a chord held through the
     // start.
     let mut held = None;
-    // Turns the recording pill's time over while a take that shows it is armed.
+    // Whether the armed take shows the recording pill.
+    let mut pill = false;
+    // Turns the X11 overlay's pill over while it shows; the extension times its own.
     let mut pill_clock: Option<tokio::time::Interval> = None;
     loop {
         let delivered = tokio::select! {
@@ -155,9 +165,11 @@ async fn route_keys(
                 delivered
             }
             request = requests.recv() => match request {
-                Some(Drawing::Arm { done, pill }) => {
+                Some(Drawing::Arm { done, pill: shows_pill }) => {
                     armed = true;
-                    pill_clock = pill.then(|| {
+                    pill = shows_pill;
+                    let x11_pill = pill && overlays.drawing_extension().is_none();
+                    pill_clock = x11_pill.then(|| {
                         // A few ticks a second, so the time turns over close to each whole second.
                         let mut clock = tokio::time::interval(PILL_TICK);
                         clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -174,8 +186,9 @@ async fn route_keys(
                 }
                 Some(Drawing::Disarm { done }) => {
                     armed = false;
-                    if pill_clock.take().is_some()
-                        && let Err(err) = overlays.x11.hide_pill()
+                    pill_clock = None;
+                    if std::mem::take(&mut pill)
+                        && let Err(err) = overlays.hide_pill().await
                     {
                         tracing::debug!(?err, "failed to hide the recording pill");
                     }
@@ -293,13 +306,10 @@ impl Desktop {
     }
 
     /// Shows the overlay for a recording, and says whether it shows the recording pill, which
-    /// the capture then records: the X11 overlay does, the GNOME Shell extension does not yet.
+    /// the capture then records.
     pub async fn begin_overlay(&self, capture: &Capture) -> eyre::Result<bool> {
         let pill = match self.overlays.drawing_extension() {
-            Some(extension) => {
-                extension.begin_overlay().await?;
-                false
-            }
+            Some(extension) => extension.begin_overlay(capture.mapping().source).await?,
             None => self
                 .overlays
                 .x11
