@@ -20,6 +20,19 @@ use crate::platform::WindowInfo;
 /// `extension/service.js`.
 const PROTOCOL_VERSION: u32 = 3;
 
+/// The oldest interface version that can draw a take: 3 only added `SetHidden`, so until the
+/// next login loads the update an extension at 2 draws, and only the hide key fails.
+const OLDEST_DRAWING_VERSION: u32 = 2;
+
+/// Why the extension cannot draw a take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unavailable {
+    /// GNOME Shell does not run it now: it was installed after the login, or it is disabled.
+    NotRunning,
+    /// GNOME Shell runs a copy too old to draw until the next login loads the update.
+    Outdated,
+}
+
 #[zbus::proxy(
     interface = "io.github.romnn.Screenyap.Overlay1",
     default_service = "io.github.romnn.Screenyap.Overlay",
@@ -108,20 +121,33 @@ impl Extension {
         Ok(Self { overlay })
     }
 
-    /// Whether GNOME Shell runs the extension now, in the protocol version this build speaks.
-    pub async fn is_running(&self) -> bool {
+    /// Whether GNOME Shell runs the extension now in a protocol version that can draw a take.
+    ///
+    /// # Errors
+    ///
+    /// Returns why it cannot when it does not run or runs a copy too old to draw.
+    pub async fn can_draw(&self) -> Result<(), Unavailable> {
         match self.overlay.protocol_version().await {
-            Ok(PROTOCOL_VERSION) => true,
+            Ok(version) if version >= OLDEST_DRAWING_VERSION => {
+                if version < PROTOCOL_VERSION {
+                    tracing::info!(
+                        version,
+                        "the running GNOME Shell extension draws, but hides nothing until the \
+                         next login"
+                    );
+                }
+                Ok(())
+            }
             Ok(version) => {
-                tracing::info!(
+                tracing::debug!(
                     version,
-                    "the running GNOME Shell extension is outdated until the next login"
+                    "the running GNOME Shell extension is too old to draw"
                 );
-                false
+                Err(Unavailable::Outdated)
             }
             Err(err) => {
                 tracing::debug!(?err, "the GNOME Shell extension is not running");
-                false
+                Err(Unavailable::NotRunning)
             }
         }
     }
@@ -153,7 +179,17 @@ impl Extension {
     /// Hides the drawings and the pill without forgetting them, with the tool put away, or
     /// shows them again.
     pub async fn set_hidden(&self, hidden: bool) -> eyre::Result<()> {
-        Ok(self.overlay.set_hidden(hidden).await?)
+        match self.overlay.set_hidden(hidden).await {
+            Err(zbus::Error::MethodError(name, ..))
+                if name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod" =>
+            {
+                eyre::bail!(
+                    "the GNOME Shell extension running now is too old to hide the drawings; log \
+                     out and back in to load its update"
+                )
+            }
+            hidden => Ok(hidden?),
+        }
     }
 
     pub async fn end_overlay(&self) -> eyre::Result<()> {
