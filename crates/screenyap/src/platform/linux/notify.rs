@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use color_eyre::eyre::{self, OptionExt as _};
 use futures_util::StreamExt as _;
-use parking_lot::Mutex;
+use tokio::sync::Mutex;
 
 /// The action a notification service invokes when the notification itself is clicked.
 const CLICKED: &str = "default";
@@ -31,18 +31,20 @@ trait FileManager {
 /// A notification, as the server that showed it numbers it: a restarted server reuses numbers.
 type NotificationId = (String, u32);
 
-/// What a clickable notification opens, and the activation token its click brought, if any.
-#[derive(Debug, Default)]
+/// A clickable notification: the folder it opens, and the activation token its click brought.
+#[derive(Debug)]
 struct Clickable {
-    folders: HashMap<NotificationId, PathBuf>,
-    tokens: HashMap<NotificationId, String>,
+    folder: PathBuf,
+    token: String,
 }
 
 /// Shows notifications, and opens the folder of one that names a folder when it is clicked.
 #[derive(Debug)]
 pub struct Notifier {
     notifications: zbus::Proxy<'static>,
-    clickable: Arc<Mutex<Clickable>>,
+    /// Held by [`Notifier::send`] until a notification is registered, so the listener handles
+    /// no click on it before.
+    clickable: Arc<Mutex<HashMap<NotificationId, Clickable>>>,
 }
 
 impl Notifier {
@@ -52,7 +54,7 @@ impl Notifier {
     ///
     /// Returns an error when the notification service's signals cannot be subscribed to.
     pub async fn start(connection: &zbus::Connection) -> eyre::Result<Self> {
-        let clickable = Arc::new(Mutex::new(Clickable::default()));
+        let clickable = Arc::new(Mutex::new(HashMap::new()));
         // One stream keeps the service's signals in order: GNOME sends the activation token,
         // then the click, then closes the notification.
         let rule = zbus::MatchRule::builder()
@@ -66,7 +68,8 @@ impl Notifier {
             let clickable = Arc::clone(&clickable);
             async move {
                 while let Some(Ok(signal)) = signals.next().await {
-                    if let Some((folder, token)) = handle(&signal, &clickable) {
+                    let opens = handle(&signal, &mut *clickable.lock().await);
+                    if let Some((folder, token)) = opens {
                         // Opening runs apart, so a slow file manager holds up no later click.
                         tokio::spawn(open(file_manager.clone(), folder, token));
                     }
@@ -92,6 +95,7 @@ impl Notifier {
             None => Vec::new(),
         };
         let hints: HashMap<&str, zbus::Variant<'_>> = HashMap::new();
+        let mut clickable = self.clickable.lock().await;
         let reply = self
             .notifications
             .call_method(
@@ -117,10 +121,13 @@ impl Notifier {
                 .to_string();
             // A relative folder would not survive the trip through a file URI.
             let folder = std::path::absolute(folder)?;
-            self.clickable
-                .lock()
-                .folders
-                .insert((server, number), folder);
+            clickable.insert(
+                (server, number),
+                Clickable {
+                    folder,
+                    token: String::new(),
+                },
+            );
         }
         Ok(())
     }
@@ -128,29 +135,30 @@ impl Notifier {
 
 /// Applies one of the notification service's signals, and returns the folder to open and the
 /// click's activation token when it is a click on a clickable notification.
-fn handle(signal: &zbus::Message, clickable: &Mutex<Clickable>) -> Option<(PathBuf, String)> {
+fn handle(
+    signal: &zbus::Message,
+    clickable: &mut HashMap<NotificationId, Clickable>,
+) -> Option<(PathBuf, String)> {
     let header = signal.header();
     let server = header.sender()?.to_string();
     let body = signal.body();
-    let mut clickable = clickable.lock();
     match header.member()?.as_str() {
         "ActivationToken" => {
             let (number, token): (u32, String) = body.deserialize().ok()?;
-            clickable.tokens.insert((server, number), token);
+            // Only screenyap's own notifications keep a token.
+            if let Some(entry) = clickable.get_mut(&(server, number)) {
+                entry.token = token;
+            }
             None
         }
         "ActionInvoked" => {
             let (number, action): (u32, String) = body.deserialize().ok()?;
-            let id = (server, number);
-            let token = clickable.tokens.remove(&id).unwrap_or_default();
-            let folder = clickable.folders.get(&id)?.clone();
-            (action == CLICKED).then_some((folder, token))
+            let entry = clickable.get(&(server, number))?;
+            (action == CLICKED).then(|| (entry.folder.clone(), entry.token.clone()))
         }
         "NotificationClosed" => {
             let (number, _reason): (u32, u32) = body.deserialize().ok()?;
-            let id = (server, number);
-            clickable.folders.remove(&id);
-            clickable.tokens.remove(&id);
+            clickable.remove(&(server, number));
             None
         }
         _ => None,
@@ -158,7 +166,9 @@ fn handle(signal: &zbus::Message, clickable: &Mutex<Clickable>) -> Option<(PathB
 }
 
 /// Opens `folder` in the file manager, handing it the click's activation `token` so it comes
-/// to the front, or with the desktop's opener when there is no file manager service.
+/// to the front, or with the desktop's opener when the file manager service fails.
+///
+/// A file manager that takes too long gets no fallback, since it may still show the folder.
 async fn open(file_manager: FileManagerProxy<'static>, folder: PathBuf, token: String) {
     let Ok(uri) = url::Url::from_directory_path(&folder) else {
         tracing::warn!(folder = %folder.display(), "the recording's folder has no file URI");
@@ -172,7 +182,10 @@ async fn open(file_manager: FileManagerProxy<'static>, folder: PathBuf, token: S
     match shown {
         Ok(Ok(())) => return,
         Ok(Err(err)) => tracing::debug!(?err, "the file manager did not show the folder"),
-        Err(_) => tracing::debug!("the file manager took too long to show the folder"),
+        Err(_) => {
+            tracing::warn!("the file manager took too long to show the recording's folder");
+            return;
+        }
     }
     let opened = tokio::process::Command::new("xdg-open")
         .arg(&folder)
@@ -206,57 +219,46 @@ mod tests {
             .unwrap()
     }
 
+    fn registered(server: &str, number: u32, folder: &str) -> HashMap<NotificationId, Clickable> {
+        HashMap::from([(
+            (server.to_owned(), number),
+            Clickable {
+                folder: PathBuf::from(folder),
+                token: String::new(),
+            },
+        )])
+    }
+
     /// GNOME sends the activation token, the click and the close in that order, and the click
     /// still opens the folder.
     #[test]
     fn a_click_opens_its_notifications_folder_with_its_token() {
-        let clickable = Mutex::new(Clickable::default());
-        let folder = PathBuf::from("/home/me/Videos/screenyap/take");
-        clickable
-            .lock()
-            .folders
-            .insert((":1.7".to_owned(), 3), folder.clone());
+        let mut clickable = registered(":1.7", 3, "/home/me/Videos/screenyap/take");
+        let token = signal(":1.7", "ActivationToken", &(3_u32, "token"));
+        assert_eq!(handle(&token, &mut clickable), None);
+        let click = signal(":1.7", "ActionInvoked", &(3_u32, CLICKED));
+        assert_eq!(
+            handle(&click, &mut clickable),
+            Some((
+                PathBuf::from("/home/me/Videos/screenyap/take"),
+                "token".to_owned()
+            ))
+        );
+        let close = signal(":1.7", "NotificationClosed", &(3_u32, 2_u32));
+        assert_eq!(handle(&close, &mut clickable), None);
+        assert!(clickable.is_empty());
+    }
 
-        assert_eq!(
-            handle(
-                &signal(":1.7", "ActivationToken", &(3_u32, "token")),
-                &clickable
-            ),
-            None
-        );
-        assert_eq!(
-            handle(
-                &signal(":1.7", "ActionInvoked", &(3_u32, CLICKED)),
-                &clickable
-            ),
-            Some((folder, "token".to_owned()))
-        );
-        assert_eq!(
-            handle(
-                &signal(":1.7", "NotificationClosed", &(3_u32, 2_u32)),
-                &clickable
-            ),
-            None
-        );
-
-        // Once closed, or from another server that reuses the number, a click opens nothing.
-        clickable
-            .lock()
-            .folders
-            .insert((":1.7".to_owned(), 4), PathBuf::from("/elsewhere"));
-        assert_eq!(
-            handle(
-                &signal(":1.7", "ActionInvoked", &(3_u32, CLICKED)),
-                &clickable
-            ),
-            None
-        );
-        assert_eq!(
-            handle(
-                &signal(":1.9", "ActionInvoked", &(4_u32, CLICKED)),
-                &clickable
-            ),
-            None
-        );
+    /// Signals about notifications screenyap did not show leave nothing behind and open
+    /// nothing, even from a server that reuses a number.
+    #[test]
+    fn signals_for_other_notifications_are_ignored() {
+        let mut clickable = registered(":1.7", 4, "/elsewhere");
+        let token = signal(":1.7", "ActivationToken", &(9_u32, "token"));
+        assert_eq!(handle(&token, &mut clickable), None);
+        let click = signal(":1.9", "ActionInvoked", &(4_u32, CLICKED));
+        assert_eq!(handle(&click, &mut clickable), None);
+        assert_eq!(clickable.len(), 1);
+        assert!(clickable.values().all(|entry| entry.token.is_empty()));
     }
 }
