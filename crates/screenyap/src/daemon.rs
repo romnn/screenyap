@@ -51,8 +51,6 @@ pub async fn run(options: Options) -> eyre::Result<()> {
     let (deliveries, queue) = mpsc::unbounded_channel();
     let delivery = tokio::spawn(deliver_in_order(queue, Arc::clone(&desktop), transcriber));
     let mut recording: Option<ActiveRecording> = None;
-    // A service manager stops the daemon with SIGTERM, which finishes the recording as Ctrl-C does.
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tracing::info!("screenyap is ready");
 
     let outcome = loop {
@@ -85,7 +83,6 @@ pub async fn run(options: Options) -> eyre::Result<()> {
             interrupt = tokio::signal::ctrl_c() => {
                 break interrupt.map_err(eyre::Report::from);
             }
-            _ = terminate.recv() => break Ok(()),
         }
     };
 
