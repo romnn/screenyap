@@ -35,7 +35,8 @@ const SETTLE_TIME: Duration = Duration::from_secs(1);
 /// The screen dims to this premultiplied ARGB color while an area is dragged out.
 const DIM: u32 = 0x5000_0000;
 
-/// An area dragged smaller than this many pixels on a side counts as a click, which cancels.
+/// An area dragged smaller than this many pixels on a side counts as a click, which the
+/// selection ignores.
 const MIN_AREA_SIDE: f64 = 8.0;
 
 const PRIMARY_BUTTON: u8 = 1;
@@ -392,10 +393,28 @@ impl State {
                 from: Some(from), ..
             } => {
                 let area = Rect::spanning(*from, point);
-                let meant = area.width >= MIN_AREA_SIDE && area.height >= MIN_AREA_SIDE;
-                self.finish_selection(meant.then_some(area))?;
+                if area.width >= MIN_AREA_SIDE && area.height >= MIN_AREA_SIDE {
+                    self.finish_selection(Some(area))?;
+                } else {
+                    // A click is not an area: the selection waits for a drag, and only a
+                    // right-click cancels it.
+                    self.restart_selection()?;
+                }
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// Forgets the start of a selection's drag, with its outline, so the next press starts
+    /// another.
+    fn restart_selection(&mut self) -> eyre::Result<()> {
+        let Mode::Selecting { to, .. } = &self.mode else {
+            return Ok(());
+        };
+        self.clear_outline(*to)?;
+        if let Mode::Selecting { from, .. } = &mut self.mode {
+            *from = None;
         }
         Ok(())
     }
