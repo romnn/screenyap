@@ -152,6 +152,10 @@ impl ActiveRecording {
             // The compositor shows the ink again and the capture takes a frame of it first.
             tokio::time::sleep(SHOW_SETTLE).await;
             self.capture.resume();
+            // Drawing goes on only now, so no stroke starts inside the cut.
+            if let Err(err) = desktop.resume_drawing().await {
+                tracing::warn!(?err, "failed to let drawing go on");
+            }
         }
     }
 

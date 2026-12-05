@@ -163,19 +163,29 @@ pub fn end() {
     }
 }
 
-/// Hides a take's panel, drawings included, without forgetting them, or shows it again;
-/// returns the display it covers, or `None` without a take's overlay.
-pub fn set_hidden(hidden: bool) -> Option<Rect> {
+/// Hides a take's panel, drawings included, without forgetting them, or shows it again.
+pub fn set_hidden(hidden: bool) {
     OVERLAY.with_borrow(|overlay| {
-        let overlay = overlay
+        if let Some(overlay) = overlay
             .as_ref()
-            .filter(|overlay| matches!(overlay.mode, Mode::Drawing { .. }))?;
-        if hidden {
-            overlay.panel.orderOut(None);
-        } else {
-            overlay.panel.orderFrontRegardless();
+            .filter(|overlay| matches!(overlay.mode, Mode::Drawing { .. }))
+        {
+            if hidden {
+                overlay.panel.orderOut(None);
+            } else {
+                overlay.panel.orderFrontRegardless();
+            }
         }
-        Some(overlay.display.bounds)
+    });
+}
+
+/// The display a take's panel covers, or `None` without a take's overlay.
+pub fn shown_display() -> Option<Rect> {
+    OVERLAY.with_borrow(|overlay| {
+        overlay
+            .as_ref()
+            .filter(|overlay| matches!(overlay.mode, Mode::Drawing { .. }))
+            .map(|overlay| overlay.display.bounds)
     })
 }
 
