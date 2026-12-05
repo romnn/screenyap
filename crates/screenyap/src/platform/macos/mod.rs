@@ -117,6 +117,7 @@ impl Desktop {
             }
             // Showing leaves drawing disarmed until `resume_drawing`.
             overlay::set_hidden(hidden);
+            pill::set_hidden(hidden);
         })
         .await
     }

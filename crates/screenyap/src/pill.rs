@@ -77,6 +77,10 @@ impl Pill {
 
     /// Stops the clock while the recording is cut, or starts it again where it stopped, so the
     /// pill shows the video's time.
+    #[allow(
+        dead_code,
+        reason = "only the Linux capture cuts yet; macOS keeps recording while hidden (#26)"
+    )]
     pub(crate) fn set_paused(&mut self, paused: bool) {
         match (paused, self.paused) {
             (true, None) => self.paused = Some(Instant::now()),

@@ -92,6 +92,20 @@ pub fn reveal() {
     }
 }
 
+/// Hides the pill without forgetting it, or shows it again; its clock keeps running, since
+/// macOS keeps recording while hidden.
+pub fn set_hidden(hidden: bool) {
+    SHOWN.with_borrow(|shown| {
+        if let Some(shown) = shown {
+            if hidden {
+                shown.panel.orderOut(None);
+            } else {
+                shown.panel.orderFrontRegardless();
+            }
+        }
+    });
+}
+
 /// Removes the pill, once the recording stops or does not start.
 pub fn hide() {
     if let Some(shown) = SHOWN.take() {
