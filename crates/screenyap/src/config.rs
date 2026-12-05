@@ -28,7 +28,7 @@ pub struct LinuxConfig {
     pub keyboard_access: KeyboardAccess,
 }
 
-/// The key chords, as strings such as `"Super+Alt+R"`.
+/// The shortcuts and key chords, as strings such as `"Ctrl+Super+W"` or `"Alt Alt"`.
 #[derive(Debug, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct KeysConfig {
@@ -44,9 +44,9 @@ pub struct KeysConfig {
 impl Default for KeysConfig {
     fn default() -> Self {
         Self {
-            record_screen: "Super+Alt+R".to_owned(),
-            record_window: "Super+Alt+W".to_owned(),
-            hide: "Super+Alt+Shift+H".to_owned(),
+            record_screen: "Alt Alt".to_owned(),
+            record_window: "Ctrl+Super+W".to_owned(),
+            hide: "Ctrl+Super+H".to_owned(),
             pen: "Ctrl".to_owned(),
             rectangle: "Ctrl+Shift".to_owned(),
             eraser: "Ctrl+Alt".to_owned(),
@@ -215,6 +215,6 @@ mod tests {
     #[test]
     fn a_missing_file_gives_the_defaults() {
         let config = Config::load(Path::new("/nonexistent/screenyap/config.toml")).unwrap();
-        assert_eq!(config.keys.record_screen, "Super+Alt+R");
+        assert_eq!(config.keys.record_screen, "Alt Alt");
     }
 }

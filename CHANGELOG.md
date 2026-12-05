@@ -2,10 +2,11 @@
 
 ## Unreleased
 
+- **Breaking: a double tap of Alt (Option on macOS) starts and stops a screen recording, Ctrl+Super+W a window recording, and Ctrl+Super+H hides the drawings.** A shortcut can be one modifier tapped twice, such as `record_screen = "Alt Alt"`; the log names each shortcut screenyap recognizes.
 - **Drawing on GNOME keeps working over Wayland windows after an update, before the next login, and says when it cannot.** A notification names the cause when a take has to draw through XWayland.
 - **Choosing an area for a window recording says how, and a plain click no longer cancels it.** Drag out the area; right-click cancels.
 - **Clicking the "Recording ready" notification on Linux opens the recording's folder.**
-- **A key hides the drawings and the recording pill during a recording and pauses it, and shows them again.** On Linux the hidden stretch is cut out of the video and the audio; macOS keeps recording for now. `keys.hide`, <kbd>Super</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>H</kbd> by default.
+- **A key hides the drawings and the recording pill during a recording and pauses it, and shows them again.** On Linux the hidden stretch is cut out of the video and the audio; macOS keeps recording for now. `keys.hide`.
 - **A small pill at the bottom of the recorded area shows that a recording runs and for how long.** On Linux it is in the video, and `recording.arec` tells the agent so.
 - **Drawing on Linux keeps up with the pointer while recording.** The encoder runs four threads instead of waking about two dozen every frame, which starved the compositor on machines with many cores.
 - **screenyap installs with Homebrew on macOS and Linux.** `brew install --cask romnn/tap/screenyap`

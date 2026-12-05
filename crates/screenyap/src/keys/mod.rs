@@ -2,12 +2,13 @@
 //!
 //! Keys are observed, not swallowed, so the focused app sees them too.
 //! A drawing tool is active exactly while its modifier chord is held and no other key is down,
-//! and a recording chord acts on the press of its key.
+//! and a recording or hiding shortcut acts on the press of its key, or on the second of two
+//! quick taps of its modifiers.
 
 mod chord;
 mod tracker;
 
-pub use chord::{Chord, ChordError};
+pub use chord::{Chord, ChordError, Shortcut};
 pub use tracker::{Action, Bindings, BindingsSpec, KeyTracker, RecordingKind, Toggle};
 
 /// A modifier key, regardless of its side.

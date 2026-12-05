@@ -12,6 +12,7 @@
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::Arc;
+use std::time::Instant;
 
 use color_eyre::eyre::{self, OptionExt as _};
 use dispatch2::DispatchQueue;
@@ -299,13 +300,23 @@ impl Tap {
                         }
                     };
                     self.key(event);
+                } else {
+                    // Caps Lock, or a modifier screenyap does not track, comes between taps.
+                    self.tracker.interrupt();
                 }
                 true
             }
-            CGEventType::LeftMouseDown => self.left_down(at()),
+            CGEventType::LeftMouseDown => {
+                // A click with Option, such as adding a cursor, is no tap of Option.
+                self.tracker.interrupt();
+                self.left_down(at())
+            }
             CGEventType::LeftMouseDragged => self.left_dragged(at()),
             CGEventType::LeftMouseUp => self.left_up(at()),
-            CGEventType::RightMouseDown => self.right_down(at()),
+            CGEventType::RightMouseDown => {
+                self.tracker.interrupt();
+                self.right_down(at())
+            }
             CGEventType::RightMouseDragged => !self.routing.lock().right_taken,
             CGEventType::RightMouseUp => !std::mem::take(&mut self.routing.lock().right_taken),
             _ => true,
@@ -314,7 +325,7 @@ impl Tap {
 
     /// Feeds a key to the tracker and carries out what it decides.
     fn key(&mut self, event: KeyEvent) {
-        for action in self.tracker.handle(event) {
+        for action in self.tracker.handle(event, Instant::now()) {
             match action {
                 Action::Toggle(toggle) => {
                     if self.toggles.send(toggle).is_err() {

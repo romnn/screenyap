@@ -9,7 +9,7 @@ mod access;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use color_eyre::eyre;
 use evdev::raw_stream::{EventStream, RawDevice};
@@ -21,6 +21,13 @@ use crate::keys::{DeviceId, Key, KeyEvent, Modifier, Side};
 
 pub use access::setup;
 
+/// A key event and when the kernel saw it, which a double tap is timed by.
+#[derive(Debug)]
+pub struct TimedKeyEvent {
+    pub event: KeyEvent,
+    pub at: Instant,
+}
+
 /// How often `/dev/input` is scanned for keyboards plugged in later.
 const RESCAN_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -30,7 +37,7 @@ const RESCAN_INTERVAL: Duration = Duration::from_secs(2);
 ///
 /// Returns an error when no keyboard can be opened, usually because `screenyap setup` has not
 /// run yet.
-pub fn spawn(events: mpsc::UnboundedSender<KeyEvent>) -> eyre::Result<()> {
+pub fn spawn(events: mpsc::UnboundedSender<TimedKeyEvent>) -> eyre::Result<()> {
     let opened = Arc::new(Mutex::new(HashSet::new()));
     let found = open_new_keyboards(&opened, &events);
     if found == 0 {
@@ -52,7 +59,7 @@ pub fn spawn(events: mpsc::UnboundedSender<KeyEvent>) -> eyre::Result<()> {
 /// Opens every keyboard not opened yet and returns how many keyboards are open now.
 fn open_new_keyboards(
     opened: &Arc<Mutex<HashSet<PathBuf>>>,
-    events: &mpsc::UnboundedSender<KeyEvent>,
+    events: &mpsc::UnboundedSender<TimedKeyEvent>,
 ) -> usize {
     for (path, device) in readable_devices() {
         if opened.lock().contains(&path) || !is_keyboard(&device) {
@@ -93,7 +100,7 @@ async fn read_keyboard(
     device: DeviceId,
     path: PathBuf,
     opened: Arc<Mutex<HashSet<PathBuf>>>,
-    events: mpsc::UnboundedSender<KeyEvent>,
+    events: mpsc::UnboundedSender<TimedKeyEvent>,
 ) {
     let mut dropping = false;
     loop {
@@ -103,7 +110,7 @@ async fn read_keyboard(
                 tracing::debug!(?err, path = %path.display(), "keyboard went away");
                 // The reset goes out before the path may be opened again, so it never clears
                 // keys the reopened keyboard reports.
-                send(&events, KeyEvent::DeviceReset { device });
+                send(&events, KeyEvent::DeviceReset { device }, Instant::now());
                 opened.lock().remove(&path);
                 return;
             }
@@ -133,16 +140,17 @@ async fn read_keyboard(
             // out, since a trace would otherwise record what the user types elsewhere.
             let age = event.timestamp().elapsed().unwrap_or_default();
             let _key = tracing::debug_span!("key", age_us = age.as_micros()).entered();
-            if !send(&events, key_event) {
+            let at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+            if !send(&events, key_event, at) {
                 return;
             }
         }
     }
 }
 
-/// Sends a key event and says whether the daemon still listens.
-fn send(events: &mpsc::UnboundedSender<KeyEvent>, event: KeyEvent) -> bool {
-    events.send(event).is_ok()
+/// Sends a key event that happened `at`, and says whether the daemon still listens.
+fn send(events: &mpsc::UnboundedSender<TimedKeyEvent>, event: KeyEvent, at: Instant) -> bool {
+    events.send(TimedKeyEvent { event, at }).is_ok()
 }
 
 /// Whether a keyboard opens, as the daemon opens it.
