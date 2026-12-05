@@ -6,13 +6,15 @@ import Meta from 'gi://Meta';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
+import {Pill} from './pill.js';
 import {Stroke} from './stroke.js';
 
 const PRIMARY_BUTTON = 1;
 const SECONDARY_BUTTON = 3;
 
 export class Overlay {
-    constructor(style, onFinished) {
+    // Shows the drawing layer, and the recording pill for a recording of `area` if it holds one.
+    constructor(style, area, onFinished) {
         this._style = style;
         this._onFinished = onFinished;
         this._strokes = [];
@@ -24,6 +26,8 @@ export class Overlay {
         this._layer = new Clutter.Actor({reactive: false});
         this._fitStage();
         Main.layoutManager.uiGroup.add_child(this._layer);
+        // The pill is the layer's first child, so every stroke draws above it.
+        this._pill = new Pill(this._layer, area);
         this._monitorsChangedId = Main.layoutManager.connect('monitors-changed', () => this._fitStage());
         this._layer.connect('button-press-event', (_actor, event) => this._onPress(event));
         this._layer.connect('motion-event', (_actor, event) => this._onMotion(event));
@@ -42,7 +46,18 @@ export class Overlay {
         }
     }
 
+    // Whether the recording pill shows.
+    get showsPill() {
+        return this._pill.shown;
+    }
+
+    // Removes the recording pill once the recording stops, and leaves the drawings.
+    hidePill() {
+        this._pill.destroy();
+    }
+
     destroy() {
+        this._pill.destroy();
         this._setReactive(false);
         Main.layoutManager.disconnect(this._monitorsChangedId);
         this._layer.destroy();

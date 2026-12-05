@@ -7,7 +7,7 @@ import St from 'gi://St';
 import {Overlay} from './overlay.js';
 
 // Bumped whenever the D-Bus interface changes, so screenyap never drives an older extension.
-const PROTOCOL_VERSION = 1;
+const PROTOCOL_VERSION = 2;
 
 const BUS_NAME = 'io.github.romnn.Screenyap.Overlay';
 const OBJECT_PATH = '/io/github/romnn/Screenyap/Overlay';
@@ -17,7 +17,10 @@ const INTERFACE = `
     <property name="ProtocolVersion" type="u" access="read"/>
     <method name="Begin">
       <arg name="style" type="s" direction="in"/>
+      <arg name="area" type="s" direction="in"/>
+      <arg name="pill" type="b" direction="out"/>
     </method>
+    <method name="HidePill"/>
     <method name="End"/>
     <method name="SetTool">
       <arg name="tool" type="s" direction="in"/>
@@ -47,11 +50,15 @@ export class Service {
         return PROTOCOL_VERSION;
     }
 
-    BeginAsync([styleJson], invocation) {
+    BeginAsync([styleJson, areaJson], invocation) {
         try {
             const style = JSON.parse(styleJson);
+            const area = JSON.parse(areaJson);
+            // Checked before anything changes, so a bad request leaves no layer behind.
+            if (![area?.x, area?.y, area?.width, area?.height].every(Number.isFinite))
+                throw new Error(`the recorded area ${areaJson} is not a rectangle`);
             this._end();
-            this._overlay = new Overlay(style, drawing => {
+            this._overlay = new Overlay(style, area, drawing => {
                 this._dbus.emit_signal('DrawingFinished', new GLib.Variant('(s)', [JSON.stringify(drawing)]));
             });
             // If screenyap goes away mid-recording, end the overlay so it can never keep the
@@ -59,10 +66,14 @@ export class Service {
             this._ownerWatch = Gio.bus_watch_name_on_connection(
                 Gio.DBus.session, invocation.get_sender(), Gio.BusNameWatcherFlags.NONE,
                 null, () => this._end());
-            invocation.return_value(null);
+            invocation.return_value(new GLib.Variant('(b)', [this._overlay.showsPill]));
         } catch (error) {
             invocation.return_dbus_error('io.github.romnn.Screenyap.Error', String(error));
         }
+    }
+
+    HidePill() {
+        this._overlay?.hidePill();
     }
 
     End() {

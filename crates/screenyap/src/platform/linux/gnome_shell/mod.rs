@@ -18,7 +18,7 @@ use crate::platform::WindowInfo;
 
 /// The D-Bus interface version this build drives; matches `PROTOCOL_VERSION` in
 /// `extension/service.js`.
-const PROTOCOL_VERSION: u32 = 1;
+const PROTOCOL_VERSION: u32 = 2;
 
 #[zbus::proxy(
     interface = "io.github.romnn.Screenyap.Overlay1",
@@ -26,7 +26,8 @@ const PROTOCOL_VERSION: u32 = 1;
     default_path = "/io/github/romnn/Screenyap/Overlay"
 )]
 trait Overlay {
-    fn begin(&self, style: &str) -> zbus::Result<()>;
+    fn begin(&self, style: &str, area: &str) -> zbus::Result<bool>;
+    fn hide_pill(&self) -> zbus::Result<()>;
     fn end(&self) -> zbus::Result<()>;
     fn set_tool(&self, tool: &str) -> zbus::Result<()>;
     fn focused_window(&self) -> zbus::Result<String>;
@@ -124,12 +125,28 @@ impl Extension {
         }
     }
 
-    pub async fn begin_overlay(&self) -> eyre::Result<()> {
+    /// Shows the overlay, and the recording pill at the bottom of `recorded`, in stage
+    /// coordinates; says whether the pill shows, which an area too small to hold it goes without.
+    pub async fn begin_overlay(&self, recorded: Rect) -> eyre::Result<bool> {
         let style = serde_json::json!({
             "color": [INK.color.red, INK.color.green, INK.color.blue],
             "width": INK.width,
         });
-        Ok(self.overlay.begin(&style.to_string()).await?)
+        let area = serde_json::json!({
+            "x": recorded.x,
+            "y": recorded.y,
+            "width": recorded.width,
+            "height": recorded.height,
+        });
+        Ok(self
+            .overlay
+            .begin(&style.to_string(), &area.to_string())
+            .await?)
+    }
+
+    /// Removes the recording pill once the recording stops, and leaves the drawings.
+    pub async fn hide_pill(&self) -> eyre::Result<()> {
+        Ok(self.overlay.hide_pill().await?)
     }
 
     pub async fn end_overlay(&self) -> eyre::Result<()> {
