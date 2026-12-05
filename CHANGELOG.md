@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Drawing on Linux keeps up with the pointer while recording.** The encoder no longer wakes a thread per CPU core every frame, which starved the compositor on machines with many cores.
 - **screenyap installs with Homebrew on macOS and Linux.** `brew install --cask romnn/tap/screenyap`
 - **Recordings on Linux keep text sharp while the screen moves, and a mostly still screen takes a few MB per minute.** They were capped at 2 Mbit/s, which turned moving text into blocks.
 - **`screenyap setup` lets screenyap read the keyboard on Linux with one password prompt, without logging out.**
