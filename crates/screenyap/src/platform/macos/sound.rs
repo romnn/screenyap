@@ -6,7 +6,9 @@ use std::time::Duration;
 use color_eyre::eyre;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{AnyThread as _, DefinedClass as _, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::{
+    AnyThread as _, DefinedClass as _, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+};
 use objc2_app_kit::{NSSound, NSSoundDelegate};
 use objc2_foundation::NSData;
 use tokio::sync::oneshot;
@@ -59,7 +61,8 @@ pub async fn play(chime: Chime) -> eyre::Result<()> {
     })
     .await?;
     match ended {
-        Ok(Ok(())) => Ok(()),
+        Ok(Ok(true)) => Ok(()),
+        Ok(Ok(false)) => Err(eyre::eyre!("the sound was interrupted")),
         Ok(Err(_)) => Err(eyre::eyre!("the sound ended without reporting it")),
         Err(_) => Err(eyre::eyre!("the sound did not finish playing in time")),
     }
@@ -71,7 +74,7 @@ define_class!(
     #[unsafe(super = NSObject)]
     #[thread_kind = MainThreadOnly]
     #[name = "ScreenyapSoundEnd"]
-    #[ivars = RefCell<Option<oneshot::Sender<()>>>]
+    #[ivars = RefCell<Option<oneshot::Sender<bool>>>]
     struct SoundEnd;
 
     // SAFETY: `NSObjectProtocol` has no safety requirements.
@@ -80,9 +83,9 @@ define_class!(
     // SAFETY: the method's signature matches the protocol's.
     unsafe impl NSSoundDelegate for SoundEnd {
         #[unsafe(method(sound:didFinishPlaying:))]
-        fn did_finish(&self, _sound: &NSSound, _finished: bool) {
+        fn did_finish(&self, _sound: &NSSound, finished: bool) {
             if let Some(done) = self.ivars().borrow_mut().take()
-                && done.send(()).is_err()
+                && done.send(finished).is_err()
             {
                 tracing::debug!("nobody waited for the sound to finish");
             }
@@ -91,7 +94,7 @@ define_class!(
 );
 
 impl SoundEnd {
-    fn new(main: MainThreadMarker, done: oneshot::Sender<()>) -> Retained<Self> {
+    fn new(main: MainThreadMarker, done: oneshot::Sender<bool>) -> Retained<Self> {
         let this = Self::alloc(main).set_ivars(RefCell::new(Some(done)));
         // SAFETY: `NSObject`'s `init` is the designated initializer.
         #[expect(

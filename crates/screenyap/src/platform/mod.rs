@@ -82,6 +82,9 @@ pub struct CaptureRequest {
     pub video: PathBuf,
     /// The part of the desktop to record, in desktop coordinates; the whole monitor if `None`.
     pub region: Option<Rect>,
+    /// Whether the start chime plays once the screen to record is settled, just before the
+    /// microphone opens, so a take that never starts never chimes.
+    pub chime: bool,
 }
 
 /// A finished capture.

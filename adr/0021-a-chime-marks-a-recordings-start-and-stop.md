@@ -10,15 +10,14 @@ A chime would, but with speakers the microphone hears whatever plays while it re
 ## Decision
 
 - Two short notes, rising to start and falling to stop, the same on every platform: `chime.rs` synthesizes them and wraps them as WAV, and each platform's `sound.rs` plays them.
-- The start chime plays after the window or area is chosen and has finished before the capture starts; the stop chime plays once the capture has stopped.
+- The capture plays the start chime once the screen to record is settled, every dialog included, and it has finished before the microphone opens, so a take that never starts never chimes; the stop chime plays once the capture has stopped.
   The daemon handles one toggle at a time, so a recording started right after a stop waits for the stop chime.
 - Linux plays through `pulsesink`, whose end of stream comes once the sound server has played the last sample; `autoaudiosink` could fall back to a sink that ends at once.
   macOS plays through `NSSound` and waits for its delegate's report that the sound finished.
-- A sound that cannot play, or does not finish within two seconds of its length, is stopped and logged, and the recording goes on.
+- A sound that cannot play, or does not finish within two seconds of its length, a stalled sound server included, is stopped and logged, and the recording goes on; one given up on never plays later.
 - `sounds = false` in `config.toml` turns both off.
 
 ## Consequences
 
 The start adds about 0.3 seconds before the capture begins.
 That the sound has finished is a software ordering: the output's own latency and the room's echo can still reach the microphone in its first milliseconds.
-On the first recording under GNOME, the monitor dialog opens after the start chime, since the capture asks for it.

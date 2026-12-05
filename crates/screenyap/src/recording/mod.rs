@@ -7,11 +7,11 @@ use color_eyre::eyre::{self, WrapErr as _};
 use tokio::task::JoinHandle;
 
 use crate::arec::{self, DrawMoment, Recording, Source, Still, VideoInfo};
-use crate::chime::Chime;
+use crate::chime::{self, Chime};
 use crate::drawing::{FinishedDrawing, Shape};
 use crate::geometry::{Point, Rect};
 use crate::keys::RecordingKind;
-use crate::platform::{self, Capture, CaptureRequest, CaptureSummary, Desktop, FRAMES_PER_SECOND};
+use crate::platform::{Capture, CaptureRequest, CaptureSummary, Desktop, FRAMES_PER_SECOND};
 use crate::transcribe::Transcriber;
 use crate::video::VideoSize;
 use stills::FRAMES_DIR;
@@ -44,8 +44,8 @@ impl ActiveRecording {
     /// Creates the recording's folder, starts the capture and shows the overlay; `None` when the
     /// user cancels choosing the window to record.
     ///
-    /// With `sounds`, a chime plays first and has finished before the capture starts, so the
-    /// microphone never records it.
+    /// With `sounds`, the capture plays a chime once the screen to record is settled, while the
+    /// microphone is still off, and the stop plays another once it is off again.
     ///
     /// # Errors
     ///
@@ -70,15 +70,13 @@ impl ActiveRecording {
                 None => return Ok(None),
             },
         };
-        if sounds {
-            chime(Chime::Start).await;
-        }
         let local = jiff::ZonedDateTime::now();
         let folder = create_folder(output_dir, &local.strftime("%Y-%m-%d_%H-%M-%S").to_string())?;
         let capture = match desktop
             .start_capture(CaptureRequest {
                 video: folder.join(arec::VIDEO_FILE),
                 region,
+                chime: sounds,
             })
             .await
         {
@@ -182,9 +180,9 @@ impl ActiveRecording {
         }
         let video = capture.mapping().video;
         let summary = capture.stop().await;
-        // The capture has stopped, so the microphone no longer records the chime.
+        // The capture has stopped, so the chime plays while the microphone is off.
         if sounds {
-            chime(Chime::Stop).await;
+            chime::announce(Chime::Stop).await;
         }
         if let Err(err) = desktop.end_overlay().await {
             tracing::warn!(?err, "failed to remove the drawing overlay");
@@ -282,12 +280,5 @@ fn remove_empty_folder(folder: &Path) {
         if let Err(err) = std::fs::remove_dir(&dir) {
             tracing::debug!(?err, dir = %dir.display(), "failed to remove an empty folder");
         }
-    }
-}
-
-/// Plays `chime`, logging rather than failing when there is no audio output.
-async fn chime(chime: Chime) {
-    if let Err(err) = platform::play(chime).await {
-        tracing::warn!(?err, ?chime, "failed to play the chime");
     }
 }

@@ -20,6 +20,13 @@ const NOTE_LENGTH: f64 = 0.2;
 /// The peak level, a quarter of full scale, so the chime never startles.
 const LEVEL: f64 = 0.25;
 
+/// Plays `chime`, logging rather than failing, since a recording goes on without it.
+pub async fn announce(chime: Chime) {
+    if let Err(err) = crate::platform::play(chime).await {
+        tracing::warn!(?err, ?chime, "failed to play the chime");
+    }
+}
+
 /// A recording starting or stopping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Chime {
