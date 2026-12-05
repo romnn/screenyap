@@ -90,10 +90,20 @@ fn play_pipeline(
     source
         .end_of_stream()
         .wrap_err("failed to end the sound's stream")?;
-    // The sink connects to the sound server on the way to paused, the step that can stall.
+    // The sink connects to the sound server and opens its stream on the way to paused, which can
+    // stall and may finish after `set_state` returns, so playing is claimed only once paused is
+    // reached.
     pipeline
         .set_state(gst::State::Paused)
         .wrap_err("failed to open the audio output")?;
+    let (opened, reached, _) = pipeline.state(gst::ClockTime::from_nseconds(
+        u64::try_from(limit.as_nanos()).unwrap_or(u64::MAX),
+    ));
+    opened.wrap_err("failed to open the audio output")?;
+    eyre::ensure!(
+        reached == gst::State::Paused,
+        "the audio output did not open"
+    );
     {
         let mut gate = gate.lock();
         eyre::ensure!(*gate == Gate::Opening, "the audio output opened too late");
