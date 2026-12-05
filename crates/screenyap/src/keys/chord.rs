@@ -1,4 +1,5 @@
-//! Key chords as the configuration writes them, such as `Super+Alt+R` or `RightCtrl`.
+//! Key chords as the configuration writes them, such as `Ctrl+Super+W` or `RightCtrl`, and the
+//! shortcuts made of them, such as `Alt Alt` for a double tap of Alt.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -13,7 +14,7 @@ struct ModifierSpec {
     side: Option<Side>,
 }
 
-/// A key combination from the configuration, such as `Super+Alt+R` or `Ctrl+Shift`.
+/// A key combination from the configuration, such as `Ctrl+Super+W` or `Ctrl+Shift`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Chord {
     modifiers: Vec<ModifierSpec>,
@@ -35,8 +36,11 @@ pub enum ChordError {
         chord: String,
         binding: &'static str,
     },
-    #[error("chord {chord:?} for {binding} needs a non-modifier key, such as \"Super+Alt+R\"")]
-    NoKey {
+    #[error(
+        "shortcut {chord:?} for {binding} needs modifiers and one other key, such as \"Ctrl+Super+W\", \
+         or one modifier tapped twice, such as \"Alt Alt\""
+    )]
+    NotAShortcut {
         chord: String,
         binding: &'static str,
     },
@@ -130,16 +134,6 @@ impl Chord {
         every_spec_held && every_held_wanted
     }
 
-    pub(super) fn require_key(self, binding: &'static str) -> Result<Self, ChordError> {
-        if self.key.is_none() {
-            return Err(ChordError::NoKey {
-                chord: self.text,
-                binding,
-            });
-        }
-        Ok(self)
-    }
-
     pub(super) fn require_modifiers_only(self, binding: &'static str) -> Result<Self, ChordError> {
         if self.key.is_some() || self.modifiers.is_empty() {
             return Err(ChordError::NotModifiersOnly {
@@ -148,6 +142,70 @@ impl Chord {
             });
         }
         Ok(self)
+    }
+}
+
+/// A recording or hiding shortcut from the configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Shortcut {
+    /// Acts on the press of the chord's key with exactly its modifiers held, such as
+    /// `Ctrl+Super+W`.
+    Chord(Chord),
+    /// Acts when one modifier key is tapped twice in quick succession with no other key,
+    /// written as the modifier twice, such as `Alt Alt`.
+    DoubleTap(Chord),
+}
+
+impl Shortcut {
+    /// Parses the shortcut configured for `binding`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ChordError`] when a chord does not parse, or the text is neither a chord with
+    /// a key nor one modifier written twice.
+    pub fn parse(text: &str, binding: &'static str) -> Result<Self, ChordError> {
+        let not_a_shortcut = || ChordError::NotAShortcut {
+            chord: text.to_owned(),
+            binding,
+        };
+        // Spaces around a `+` belong to one chord, so only the rest separate the taps.
+        let compact = text.split('+').map(str::trim).collect::<Vec<_>>().join("+");
+        let chords = compact
+            .split_whitespace()
+            .map(str::parse::<Chord>)
+            .collect::<Result<Vec<_>, _>>()?;
+        match chords.as_slice() {
+            [] => Err(ChordError::Empty),
+            [chord] if chord.key.is_some() => Ok(Self::Chord(chord.clone())),
+            [first, second]
+                if first.key.is_none()
+                    && second.key.is_none()
+                    && first.modifiers.len() == 1
+                    && first.modifiers == second.modifiers =>
+            {
+                Ok(Self::DoubleTap(first.clone()))
+            }
+            _ => Err(not_a_shortcut()),
+        }
+    }
+}
+
+impl fmt::Display for Shortcut {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Chord(chord) => write!(formatter, "{chord}"),
+            Self::DoubleTap(chord) => write!(formatter, "{chord} tapped twice"),
+        }
+    }
+}
+
+impl Chord {
+    /// Whether tapping `key` alone taps this chord's one modifier.
+    pub(super) fn is_tapped_by(&self, key: Key) -> bool {
+        let Key::Modifier { modifier, side } = key else {
+            return false;
+        };
+        matches!(self.modifiers.as_slice(), [spec] if spec_covers(*spec, modifier, side))
     }
 }
 
@@ -175,5 +233,40 @@ mod tests {
             "Ctrl+A+B".parse::<Chord>(),
             Err(ChordError::SeveralKeys { .. })
         ));
+    }
+
+    #[test]
+    fn a_shortcut_is_a_chord_with_a_key_or_a_modifier_tapped_twice() {
+        let chord = |text: &str| text.parse::<Chord>().unwrap();
+        assert_eq!(
+            Shortcut::parse("Ctrl + Super + W", "hide"),
+            Ok(Shortcut::Chord(chord("Ctrl+Super+W")))
+        );
+        assert_eq!(
+            Shortcut::parse(" Alt  alt ", "hide"),
+            Ok(Shortcut::DoubleTap(chord("Alt")))
+        );
+        assert_eq!(
+            Shortcut::parse("RightCtrl RightCtrl", "hide"),
+            Ok(Shortcut::DoubleTap(chord("RightCtrl")))
+        );
+        for text in [
+            "Alt",
+            "Alt Ctrl",
+            "Alt+R Alt+R",
+            "Alt Alt Alt",
+            "Ctrl+Shift Ctrl+Shift",
+        ] {
+            assert!(
+                matches!(
+                    Shortcut::parse(text, "hide"),
+                    Err(ChordError::NotAShortcut {
+                        binding: "hide",
+                        ..
+                    })
+                ),
+                "{text}"
+            );
+        }
     }
 }

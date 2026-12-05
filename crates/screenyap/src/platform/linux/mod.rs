@@ -23,7 +23,7 @@ pub use input::setup;
 pub use sound::play;
 
 use crate::drawing::{FinishedDrawing, Tool};
-use crate::keys::{Action, KeyEvent, KeyTracker};
+use crate::keys::{Action, KeyTracker};
 use crate::platform::{CaptureRequest, DesktopEvents, WindowInfo};
 use x11::Overlay;
 
@@ -145,7 +145,7 @@ enum Drawing {
 /// Arming, tool changes and disarming all pass through this one task, so they apply in order.
 async fn route_keys(
     mut tracker: KeyTracker,
-    mut keys: mpsc::UnboundedReceiver<KeyEvent>,
+    mut keys: mpsc::UnboundedReceiver<input::TimedKeyEvent>,
     mut requests: mpsc::UnboundedReceiver<Drawing>,
     overlays: Arc<Overlays>,
     events: DesktopEvents,
@@ -176,7 +176,7 @@ async fn route_keys(
             key = keys.recv() => {
                 let Some(key) = key else { return };
                 let mut delivered = true;
-                for action in tracker.handle(key) {
+                for action in tracker.handle(key.event, key.at) {
                     delivered &= match action {
                         Action::Toggle(toggle) => events.toggles.send(toggle).is_ok(),
                         Action::SetTool(tool) => {

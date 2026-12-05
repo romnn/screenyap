@@ -6,9 +6,9 @@ The decisions behind it are in [`adr/`](adr/); start with [ADR 1](adr/0001-recor
 ## The workflow
 
 1. `screenyap` runs in the background.
-2. Super+Alt+R records the full screen; Super+Alt+W records the focused window where the desktop names it, and otherwise an area you drag out ([ADR 12](adr/0012-window-recordings-record-the-focused-window-or-a-dragged-area.md)).
+2. A double tap of Alt records the full screen; Ctrl+Super+W records the focused window where the desktop names it, and otherwise an area you drag out ([ADR 12](adr/0012-window-recordings-record-the-focused-window-or-a-dragged-area.md)).
 3. Use the app and talk. Hold Ctrl and drag to draw, Ctrl+Shift for a rectangle, Ctrl+Alt to erase; right-click while holding clears ([ADR 2](adr/0002-draw-only-while-a-key-chord-is-held.md)).
-4. Press the same chord to stop. When the folder is complete its path is on the clipboard, ready to paste into Claude Code or Codex.
+4. Press the same shortcut to stop. When the folder is complete its path is on the clipboard, ready to paste into Claude Code or Codex.
 
 ## Architecture in one paragraph
 

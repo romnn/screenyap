@@ -96,9 +96,9 @@ It runs on:
     screenyap
     ```
 
-3. Press <kbd>Super</kbd>+<kbd>Alt</kbd>+<kbd>R</kbd> and talk.
+3. Tap <kbd>Alt</kbd> twice and talk.
    Hold <kbd>Ctrl</kbd> and drag to draw where you mean.
-   Press <kbd>Super</kbd>+<kbd>Alt</kbd>+<kbd>R</kbd> again to stop.
+   Tap <kbd>Alt</kbd> twice again to stop.
    On GNOME, the first recording asks which monitor to share.
 
 4. The folder's path is on your clipboard:
@@ -127,9 +127,9 @@ Each drawing is a moment with its time, its place on the screen, its still, and 
 
 | Keys | What they do |
 | --- | --- |
-| <kbd>Super</kbd>+<kbd>Alt</kbd>+<kbd>R</kbd> | Start or stop recording a screen |
-| <kbd>Super</kbd>+<kbd>Alt</kbd>+<kbd>W</kbd> | Start or stop recording a window or an area |
-| <kbd>Super</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>H</kbd> | Hide the drawings and the pill and, on Linux, pause the recording; again to go on |
+| Tap <kbd>Alt</kbd> twice | Start or stop recording a screen |
+| <kbd>Ctrl</kbd>+<kbd>Super</kbd>+<kbd>W</kbd> | Start or stop recording a window or an area |
+| <kbd>Ctrl</kbd>+<kbd>Super</kbd>+<kbd>H</kbd> | Hide the drawings and the pill and, on Linux, pause the recording; again to go on |
 | Hold <kbd>Ctrl</kbd> and drag | Draw with a pen |
 | Hold <kbd>Ctrl</kbd>+<kbd>Shift</kbd> and drag | Draw a rectangle |
 | Hold <kbd>Ctrl</kbd>+<kbd>Alt</kbd> and drag | Erase |
@@ -137,7 +137,7 @@ Each drawing is a moment with its time, its place on the screen, its still, and 
 
 </div>
 
-<kbd>Super</kbd> is the <kbd>Command</kbd> key on macOS.
+<kbd>Super</kbd> is the <kbd>Command</kbd> key on macOS, and <kbd>Alt</kbd> is <kbd>Option</kbd>.
 The window key records the focused window where the desktop names it, and otherwise lets you drag out an area; a right-click cancels.
 Drawing works only while a recording runs, and the drawings are gone when it stops.
 
@@ -154,12 +154,13 @@ output_dir = "~/Videos/screenyap"
 # A short chime when a recording starts and stops, played while the microphone is off.
 sounds = true
 
-# A recording or hiding key is modifiers and one other key; a drawing key is modifiers only.
+# A recording or hiding key is modifiers and one other key, or modifiers tapped twice,
+# written twice, such as "Alt Alt"; a drawing key is modifiers only.
 # Name a side to tell them apart, such as RightCtrl.
 [keys]
-record_screen = "Super+Alt+R"
-record_window = "Super+Alt+W"
-hide = "Super+Alt+Shift+H"
+record_screen = "Alt Alt"
+record_window = "Ctrl+Super+W"
+hide = "Ctrl+Super+H"
 pen = "Ctrl"
 rectangle = "Ctrl+Shift"
 eraser = "Ctrl+Alt"
@@ -192,7 +193,7 @@ Restart `screenyap` after changing it.
 On GNOME under Wayland, `screenyap` installs and enables its GNOME Shell extension, which GNOME starts at your next login.
 Until then, `screenyap` draws through XWayland.
 
-With the extension, <kbd>Super</kbd>+<kbd>Alt</kbd>+<kbd>W</kbd> records the focused window; without it, you drag out the area to record.
+With the extension, <kbd>Ctrl</kbd>+<kbd>Super</kbd>+<kbd>W</kbd> records the focused window; without it, you drag out the area to record.
 To keep it off, disable it in GNOME's Extensions app.
 
 </details>
