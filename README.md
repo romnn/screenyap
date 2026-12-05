@@ -32,12 +32,12 @@
         />
         <img
             width="90%"
-            alt="A billing page with a red rectangle drawn around two buttons that do not line up, and a red line under a note"
+            alt="A pricing page in a window, with a red rectangle drawn around three buttons that do not line up, a red line under a note, and a small recording pill at the bottom of the screen"
             src="https://raw.githubusercontent.com/romnn/screenyap/main/docs/screenshots/hero.png"
         />
     </picture>
     <br />
-    A still <code>screenyap</code> saved for the agent: the buttons to align, and the note to reword.
+    A recording in progress: the buttons to align, the note to reword, and the pill counting the time.
     <br /><br />
 </p>
 
