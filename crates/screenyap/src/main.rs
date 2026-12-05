@@ -12,6 +12,7 @@ mod daemon;
 mod drawing;
 mod geometry;
 mod keys;
+mod pill;
 mod platform;
 mod recording;
 mod transcribe;

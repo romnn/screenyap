@@ -19,12 +19,12 @@ use x11rb::wrapper::ConnectionExt as _;
 use super::Command;
 use super::desktop;
 use super::ink;
-use super::pill::Pill;
 use super::setup::{OVERHANG, Setup, overhung};
 use crate::clock::MonotonicTime;
 use crate::drawing::stroke::Stroke;
 use crate::drawing::{FinishedDrawing, Shape, Tool};
 use crate::geometry::{Point, Rect};
+use crate::pill::Pill;
 
 /// How long after connecting the overlay maps no 32-bit window.
 ///
@@ -201,6 +201,10 @@ impl State {
                     drag: None,
                 };
                 self.pill = pill;
+                // The pill counts from when it shows, after the startup wait above.
+                if let Some(pill) = &mut self.pill {
+                    pill.restart();
+                }
                 self.damage.extend(self.pill.as_ref().map(Pill::bounds));
                 self.connection.map_window(windows.ink)?;
                 self.raise(windows.ink)?;

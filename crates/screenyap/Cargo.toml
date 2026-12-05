@@ -31,11 +31,13 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 symphonia = { version = "0.6.1", default-features = false, features = ["isomp4", "aac"] }
 thiserror = "2.0.21"
+tiny-skia = { version = "0.12.0", default-features = false, features = ["std", "simd"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "signal", "net"] }
 toml = "1.2.1"
 tracing = "0.1.44"
 tracing-perfetto = { git = "https://github.com/romnn/tracing-perfetto.git", rev = "727521ed52143cb26f638e52a787abdae6ec7210", optional = true }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+ttf-parser = { version = "0.25.1", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true
