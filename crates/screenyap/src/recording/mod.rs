@@ -238,6 +238,15 @@ impl ActiveRecording {
         }
         let video = capture.mapping().video;
         let summary = capture.stop().await;
+        if let Ok(CaptureSummary { duration }) = &summary {
+            tracing::info!(
+                folder = %folder.display(),
+                ?duration,
+                drawings = moments.len(),
+                stills = moments.iter().filter(|moment| moment.still.is_some()).count(),
+                "recording stopped; transcribing"
+            );
+        }
         // The capture has stopped, so the chime plays while the microphone is off.
         if sounds {
             chime::announce(Chime::Stop).await;

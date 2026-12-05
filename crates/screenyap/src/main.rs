@@ -96,6 +96,19 @@ fn run(options: Options) -> eyre::Result<()> {
         .or_else(config::default_path)
         .ok_or_eyre("no configuration directory; pass --config")?;
     let config = Config::load(&config_path)?;
+    let keys = &config.keys;
+    tracing::info!(
+        config = %config_path.display(),
+        found = config_path.exists(),
+        output_dir = %config.output_dir().display(),
+        record_screen = keys.record_screen,
+        record_window = keys.record_window,
+        hide = keys.hide,
+        pen = keys.pen,
+        rectangle = keys.rectangle,
+        eraser = keys.eraser,
+        "read the configuration"
+    );
     let runtime = tokio::runtime::Runtime::new()?;
     if let Some(Command::Setup { keyboard_access }) = options.command {
         let access = keyboard_access.unwrap_or(config.linux.keyboard_access);

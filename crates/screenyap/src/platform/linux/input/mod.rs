@@ -40,6 +40,7 @@ const RESCAN_INTERVAL: Duration = Duration::from_secs(2);
 pub fn spawn(events: mpsc::UnboundedSender<TimedKeyEvent>) -> eyre::Result<()> {
     let opened = Arc::new(Mutex::new(HashSet::new()));
     let found = open_new_keyboards(&opened, &events);
+    tracing::info!(keyboards = found, "reading the keyboards");
     if found == 0 {
         eyre::bail!(
             "screenyap could not open any keyboard under /dev/input, where it reads global keys; \
