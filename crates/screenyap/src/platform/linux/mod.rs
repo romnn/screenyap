@@ -187,12 +187,13 @@ async fn route_keys(
                 Some(Drawing::Disarm { done }) => {
                     armed = false;
                     pill_clock = None;
+                    // The pointer goes back to the apps first, then the pill goes.
+                    let delivered = switch_tool(&overlays, None, &events.drawings).await;
                     if std::mem::take(&mut pill)
                         && let Err(err) = overlays.hide_pill().await
                     {
                         tracing::debug!(?err, "failed to hide the recording pill");
                     }
-                    let delivered = switch_tool(&overlays, None, &events.drawings).await;
                     if done.send(()).is_err() {
                         tracing::debug!("nobody waited for the drawing to end");
                     }

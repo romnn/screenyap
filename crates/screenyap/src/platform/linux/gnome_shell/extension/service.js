@@ -54,6 +54,9 @@ export class Service {
         try {
             const style = JSON.parse(styleJson);
             const area = JSON.parse(areaJson);
+            // Checked before anything changes, so a bad request leaves no layer behind.
+            if (![area?.x, area?.y, area?.width, area?.height].every(Number.isFinite))
+                throw new Error(`the recorded area ${areaJson} is not a rectangle`);
             this._end();
             this._overlay = new Overlay(style, area, drawing => {
                 this._dbus.emit_signal('DrawingFinished', new GLib.Variant('(s)', [JSON.stringify(drawing)]));
