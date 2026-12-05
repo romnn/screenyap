@@ -91,7 +91,7 @@ pub async fn run(options: Options) -> eyre::Result<()> {
                 }
             }
             reason = desktop.overlay_stopped() => {
-                notify(&desktop, "screenyap stopped", &format!("The drawing overlay stopped: {reason}")).await;
+                notify(&desktop, "screenyap stopped", &format!("The drawing overlay stopped: {reason}"), None).await;
                 break Err(eyre::eyre!("the drawing overlay stopped: {reason}"));
             }
             interrupt = tokio::signal::ctrl_c() => {
@@ -173,13 +173,14 @@ async fn deliver_in_order(
             &desktop,
             "Finishing the recording",
             "Transcribing, then the folder goes on the clipboard.",
+            None,
         )
         .await;
         match stopped.deliver(&transcriber).await {
             Ok(folder) => hand_over(&desktop, &folder).await,
             Err(err) => {
                 tracing::error!(?err, "failed to finish the recording");
-                notify(&desktop, "Recording failed", &format!("{err:#}")).await;
+                notify(&desktop, "Recording failed", &format!("{err:#}"), None).await;
             }
         }
     }
@@ -197,17 +198,24 @@ async fn hand_over(desktop: &Desktop, folder: &Path) {
             format!("Saved to {path}; copying it to the clipboard failed.")
         }
     };
-    notify(desktop, "Recording ready", &body).await;
+    notify(desktop, "Recording ready", &body, Some(folder)).await;
     tracing::info!(folder = %path, "recording ready");
 }
 
 async fn report_start_failure(desktop: &Desktop, err: &eyre::Report) {
     tracing::error!(?err, "failed to start recording");
-    notify(desktop, "Could not start recording", &format!("{err:#}")).await;
+    notify(
+        desktop,
+        "Could not start recording",
+        &format!("{err:#}"),
+        None,
+    )
+    .await;
 }
 
-async fn notify(desktop: &Desktop, summary: &str, body: &str) {
-    if let Err(err) = desktop.notify(summary, body).await {
+/// Shows a notification, which opens `folder` when it is clicked where the desktop allows.
+async fn notify(desktop: &Desktop, summary: &str, body: &str, folder: Option<&Path>) {
+    if let Err(err) = desktop.notify(summary, body, folder).await {
         tracing::debug!(?err, "failed to notify");
     }
 }

@@ -52,7 +52,8 @@ enum Session {
 #[derive(Debug)]
 pub struct Desktop {
     session: Session,
-    connection: zbus::Connection,
+    /// Shows notifications and opens a recording's folder when its notification is clicked.
+    notifier: notify::Notifier,
     /// Shared with the task that routes keys, which changes the tool.
     overlays: Arc<Overlays>,
     /// Arms and disarms drawing for a take, through the task that routes keys.
@@ -281,6 +282,7 @@ impl Desktop {
             Session::X11
         };
         let connection = zbus::Connection::session().await?;
+        let notifier = notify::Notifier::start(&connection).await?;
         let overlay = Overlay::connect(drawings.clone(), session == Session::X11)?;
         // The extension makes up for what Wayland keeps from X11 clients, which an X11 session
         // does not.
@@ -308,7 +310,7 @@ impl Desktop {
         ));
         Ok(Self {
             session,
-            connection,
+            notifier,
             overlays,
             drawing,
         })
@@ -472,8 +474,13 @@ impl Desktop {
         self.overlays.x11.copy(text).await
     }
 
-    /// Shows a desktop notification.
-    pub async fn notify(&self, summary: &str, body: &str) -> eyre::Result<()> {
-        notify::send(&self.connection, summary, body).await
+    /// Shows a desktop notification, which opens `folder` when it is clicked.
+    pub async fn notify(
+        &self,
+        summary: &str,
+        body: &str,
+        folder: Option<&std::path::Path>,
+    ) -> eyre::Result<()> {
+        self.notifier.send(summary, body, folder).await
     }
 }
