@@ -19,6 +19,8 @@ pub struct Options {
     pub keys: KeyTracker,
     pub transcriber: Transcriber,
     pub output_dir: PathBuf,
+    /// Whether a chime marks a recording's start and stop.
+    pub sounds: bool,
 }
 
 /// Runs until interrupted, finishing any recording in progress before it returns.
@@ -34,6 +36,7 @@ pub async fn run(options: Options) -> eyre::Result<()> {
         keys,
         transcriber,
         output_dir,
+        sounds,
     } = options;
     let _instance = lock_instance()?;
     let (recording_sender, mut toggles) = mpsc::unbounded_channel();
@@ -58,7 +61,7 @@ pub async fn run(options: Options) -> eyre::Result<()> {
             kind = toggles.recv() => {
                 let Some(kind) = kind else { break Ok(()) };
                 match recording.take() {
-                    None => match ActiveRecording::start(&desktop, kind, &output_dir).await {
+                    None => match ActiveRecording::start(&desktop, kind, &output_dir, sounds).await {
                         Ok(started) => recording = started,
                         Err(err) => report_start_failure(&desktop, &err).await,
                     },

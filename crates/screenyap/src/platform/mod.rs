@@ -1,8 +1,8 @@
 //! Everything that differs per platform, behind one API.
 //!
 //! Each platform module provides a [`Desktop`], which owns the overlay, the global keys, the
-//! clipboard and notifications, a [`Capture`] of one recording, and [`setup`], which grants
-//! screenyap what it needs to read global keys.
+//! clipboard and notifications, a [`Capture`] of one recording, [`setup`], which grants
+//! screenyap what it needs to read global keys, and [`play`], which plays a chime.
 //! They have the same signatures on every platform.
 
 use std::path::PathBuf;
@@ -28,7 +28,7 @@ cfg_select! {
     }
 }
 
-pub use imp::{Capture, Desktop, block_on, setup};
+pub use imp::{Capture, Desktop, block_on, play, setup};
 
 /// The frame rate of every recording.
 pub const FRAMES_PER_SECOND: u32 = 60;
@@ -82,6 +82,9 @@ pub struct CaptureRequest {
     pub video: PathBuf,
     /// The part of the desktop to record, in desktop coordinates; the whole monitor if `None`.
     pub region: Option<Rect>,
+    /// Whether the start chime plays once the screen to record is settled, just before the
+    /// capture starts and the microphone opens.
+    pub chime: bool,
 }
 
 /// A finished capture.

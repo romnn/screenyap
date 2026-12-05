@@ -7,6 +7,7 @@ use color_eyre::eyre::{self, WrapErr as _};
 use tokio::task::JoinHandle;
 
 use crate::arec::{self, DrawMoment, Recording, Source, Still, VideoInfo};
+use crate::chime::{self, Chime};
 use crate::drawing::{FinishedDrawing, Shape};
 use crate::geometry::{Point, Rect};
 use crate::keys::RecordingKind;
@@ -25,6 +26,8 @@ pub struct ActiveRecording {
     source: Source,
     capture: Capture,
     drawings: Vec<PendingDrawing>,
+    /// Whether a chime marks the stop.
+    sounds: bool,
 }
 
 /// A drawing whose still image may still be searched for.
@@ -41,6 +44,9 @@ impl ActiveRecording {
     /// Creates the recording's folder, starts the capture and shows the overlay; `None` when the
     /// user cancels choosing the window to record.
     ///
+    /// With `sounds`, the capture plays a chime once the screen to record is settled, while the
+    /// microphone is still off, and the stop plays another once it is off again.
+    ///
     /// # Errors
     ///
     /// Returns an error when the folder cannot be created or the capture or overlay does not
@@ -49,6 +55,7 @@ impl ActiveRecording {
         desktop: &Desktop,
         kind: RecordingKind,
         output_dir: &Path,
+        sounds: bool,
     ) -> eyre::Result<Option<Self>> {
         desktop.prepare_take().await?;
         let (region, source) = match kind {
@@ -69,6 +76,7 @@ impl ActiveRecording {
             .start_capture(CaptureRequest {
                 video: folder.join(arec::VIDEO_FILE),
                 region,
+                chime: sounds,
             })
             .await
         {
@@ -92,6 +100,7 @@ impl ActiveRecording {
             source,
             capture,
             drawings: Vec::new(),
+            sounds,
         }))
     }
 
@@ -151,6 +160,7 @@ impl ActiveRecording {
             source,
             capture,
             drawings,
+            sounds,
         } = self;
         // Each search gives up STILL_TIMEOUT after its drawing, so this wait is bounded, and the
         // last drawing's frame is recorded before the capture stops.
@@ -170,6 +180,10 @@ impl ActiveRecording {
         }
         let video = capture.mapping().video;
         let summary = capture.stop().await;
+        // The capture has stopped, so the chime plays while the microphone is off.
+        if sounds {
+            chime::announce(Chime::Stop).await;
+        }
         if let Err(err) = desktop.end_overlay().await {
             tracing::warn!(?err, "failed to remove the drawing overlay");
         }

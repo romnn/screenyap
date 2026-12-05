@@ -22,7 +22,6 @@ mod pipeline;
 mod portal;
 
 use std::os::fd::AsRawFd as _;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,6 +30,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use tokio::sync::watch;
 
+use crate::chime::{self, Chime};
 use crate::clock::MonotonicTime;
 use crate::geometry::{Point, Rect};
 use crate::platform::placement::{Placement, place_on_monitors};
@@ -126,7 +126,7 @@ impl Capture {
             }
         };
         let source = pipeline::screen_source(stream.session.remote.as_raw_fd(), stream.node);
-        let mut capture = match Self::launch(&source, &request.video, monitor, region, None).await {
+        let mut capture = match Self::launch(&source, &request, monitor, region, None).await {
             Ok(capture) => capture,
             Err(err) => {
                 portal::close_portal(stream.session).await;
@@ -154,19 +154,22 @@ impl Capture {
             area: region,
             changes,
         };
-        Self::launch(&source, &request.video, region, region, Some(guard)).await
+        Self::launch(&source, &request, region, region, Some(guard)).await
     }
 
     /// Builds and starts the pipeline from `source`; with `guard`, the source ends when the X
     /// screen changes, guarded from before the first frame on.
     async fn launch(
         source: &str,
-        video: &Path,
+        request: &CaptureRequest,
         monitor: Rect,
         region: Rect,
         guard: Option<pipeline::ScreenGuard>,
     ) -> eyre::Result<Self> {
-        let description = pipeline::description(source, video);
+        if request.chime {
+            chime::announce(Chime::Start).await;
+        }
+        let description = pipeline::description(source, &request.video);
         tracing::debug!(%description, "starting capture pipeline");
         let pipeline = gst::parse::launch(&description)
             .wrap_err("failed to build the capture pipeline")?

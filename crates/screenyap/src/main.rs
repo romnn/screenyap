@@ -5,6 +5,7 @@
 //! the screen, and the finished folder's path goes to the clipboard.
 
 mod arec;
+mod chime;
 mod clock;
 mod config;
 mod daemon;
@@ -110,6 +111,7 @@ fn run(options: Options) -> eyre::Result<()> {
         keys: KeyTracker::new(config.bindings()?),
         transcriber: Transcriber::new(&config.transcription, api_key)?,
         output_dir: config.output_dir(),
+        sounds: config.sounds(),
     };
     platform::block_on(&runtime, daemon::run(options))
 }
