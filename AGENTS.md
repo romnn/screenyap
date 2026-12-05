@@ -33,6 +33,9 @@ From Linux, `task lint:fc` checks the macOS target through cargo-zigbuild withou
 
 On Linux the build links the system's GStreamer, which needs `libgstreamer1.0-dev` and `libgstreamer-plugins-base1.0-dev`.
 
+To profile, build with `--features trace` and run with `--trace-output <FILE>`, which writes a Perfetto trace of screenyap's spans; release builds never carry the feature.
+Stop a traced daemon with Ctrl-C (SIGINT), which finishes the trace; SIGTERM ends the process before it can.
+
 ## Tests
 
 Unit tests are fast and hermetic and run in the `default` nextest profile.

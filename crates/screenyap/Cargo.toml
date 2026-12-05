@@ -13,6 +13,8 @@ publish = false
 default = ["local-whisper"]
 # The built-in speech recognizer, the fallback when the transcription endpoint is unreachable.
 local-whisper = ["dep:clipy-local-stt"]
+# `--trace-output`, a Perfetto trace of screenyap's spans, for profiling.
+trace = ["dep:tracing-perfetto"]
 
 [dependencies]
 clap = { version = "4.6.9", features = ["derive", "env"] }
@@ -32,6 +34,7 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "signal", "net"] }
 toml = "1.2.1"
 tracing = "0.1.44"
+tracing-perfetto = { git = "https://github.com/romnn/tracing-perfetto.git", rev = "727521ed52143cb26f638e52a787abdae6ec7210", optional = true }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [lints]

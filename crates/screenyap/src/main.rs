@@ -16,10 +16,23 @@ mod recording;
 mod transcribe;
 mod video;
 
+cfg_select! {
+    feature = "trace" => {
+        mod trace;
+    }
+    _ => {
+        mod trace_disabled;
+        use trace_disabled as trace;
+    }
+}
+
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use color_eyre::eyre::{self, OptionExt as _};
+use tracing_subscriber::Layer as _;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
 
 use config::Config;
 use keys::KeyTracker;
@@ -33,6 +46,14 @@ struct Options {
     /// The configuration file; defaults to config.toml in screenyap's configuration directory.
     #[arg(long, env = "SCREENYAP_CONFIG")]
     config: Option<PathBuf>,
+
+    /// Writes a Perfetto trace of screenyap's spans to this file, for profiling.
+    #[cfg_attr(
+        feature = "trace",
+        arg(long, value_name = "FILE", env = "SCREENYAP_TRACE_OUTPUT")
+    )]
+    #[cfg_attr(not(feature = "trace"), arg(skip))]
+    trace_output: Option<PathBuf>,
 
     /// Without a command, screenyap runs as the daemon.
     #[command(subcommand)]
@@ -53,15 +74,22 @@ enum Command {
 
 fn main() -> eyre::Result<()> {
     color_eyre::install()?;
-    tracing_subscriber::fmt()
-        .with_env_filter(
+    let options = Options::parse();
+    let logs = tracing_subscriber::fmt::layer()
+        .with_writer(std::io::stderr)
+        .with_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("screenyap=info")),
-        )
-        .with_writer(std::io::stderr)
-        .init();
+        );
+    let (spans, recording) = trace::layer(options.trace_output.as_deref())?;
+    tracing_subscriber::registry().with(logs).with(spans).init();
 
-    let options = Options::parse();
+    let outcome = run(options);
+    recording.finish()?;
+    outcome
+}
+
+fn run(options: Options) -> eyre::Result<()> {
     let config_path = options
         .config
         .or_else(config::default_path)
