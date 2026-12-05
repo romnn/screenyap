@@ -218,6 +218,10 @@ impl State {
                 }
             }
             Command::SetHidden(hidden) => {
+                // The pill's clock stands still while hidden, as the cut video does.
+                if let Some(pill) = &mut self.pill {
+                    pill.set_paused(hidden);
+                }
                 // Only a take's ink window hides; its expose repaints it when it shows again.
                 if matches!(self.mode, Mode::Drawing { .. }) {
                     if hidden {

@@ -233,6 +233,23 @@ impl Capture {
         self.frames.clone()
     }
 
+    /// Would cut everything from now on out of the video; macOS keeps recording instead, since
+    /// its writer takes host-clock times, so there is no cut and this returns `None`.
+    #[expect(
+        clippy::unused_self,
+        reason = "the platform API is a method everywhere; Linux cuts its own capture"
+    )]
+    pub fn pause(&self) -> Option<Duration> {
+        None
+    }
+
+    /// Would end the cut [`Capture::pause`] began; macOS makes none.
+    #[expect(
+        clippy::unused_self,
+        reason = "the platform API is a method everywhere; Linux cuts its own capture"
+    )]
+    pub fn resume(&self) {}
+
     /// Where host-clock instant `at` lands in the video; `None` before time zero.
     #[must_use]
     pub fn media_time(&self, at: MonotonicTime) -> Option<Duration> {

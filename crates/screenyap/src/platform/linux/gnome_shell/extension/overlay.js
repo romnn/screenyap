@@ -60,6 +60,7 @@ export class Overlay {
             this._finishDrag();
             this._setReactive(false);
         }
+        this._pill.setPaused(hidden);
         this._layer.visible = !hidden;
     }
 

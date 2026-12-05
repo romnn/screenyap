@@ -252,6 +252,28 @@ impl Capture {
         self.timing.position_at(at, base_time)
     }
 
+    /// Cuts everything from now on out of the video and the audio until [`Capture::resume`],
+    /// and returns where the cut is in the video; `None` before time zero.
+    pub fn pause(&self) -> Option<Duration> {
+        let running = self.running_now()?;
+        let at = self.timing.position(running);
+        self.timing.pause(running);
+        at
+    }
+
+    /// Ends the cut [`Capture::pause`] began.
+    pub fn resume(&self) {
+        if let Some(running) = self.running_now() {
+            self.timing.resume(running);
+        }
+    }
+
+    /// The pipeline's running time now.
+    fn running_now(&self) -> Option<u64> {
+        let now = self.pipeline.clock()?.time().nseconds();
+        now.checked_sub(self.pipeline.base_time()?.nseconds())
+    }
+
     /// Resolves when the capture ends on its own, because a source stopped or failed.
     pub async fn ended(&self) {
         let mut progress = self.progress.clone();

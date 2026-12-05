@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use color_eyre::eyre::{self, WrapErr as _};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::arec::{self, DrawMoment, Recording, Source, Still, VideoInfo};
@@ -30,8 +31,11 @@ pub struct ActiveRecording {
     sounds: bool,
     /// Whether the overlay shows the recording pill, which the capture records.
     recording_pill: bool,
-    /// Whether everything screenyap draws is hidden.
+    /// Whether everything screenyap draws is hidden, which also cuts the stretch out of the
+    /// video.
     hidden: bool,
+    /// Where in the video the latest cut is, which bounds the still searches before it.
+    cut: watch::Sender<Option<Duration>>,
 }
 
 /// A drawing whose still image may still be searched for.
@@ -110,16 +114,27 @@ impl ActiveRecording {
             sounds,
             recording_pill,
             hidden: false,
+            cut: watch::Sender::new(None),
         }))
     }
 
     /// Hides everything screenyap draws, the ink and the recording pill, or shows it again.
+    ///
+    /// The hidden stretch is cut out of the video and the audio: the cut starts before the ink
+    /// goes and ends after it is back, so no frame shows it half hidden. Recording on while
+    /// hidden instead means leaving out the two calls on the capture.
     pub async fn toggle_hidden(&mut self, desktop: &Desktop) {
         let hidden = !self.hidden;
+        if hidden && let Some(at) = self.capture.pause() {
+            self.cut.send_replace(Some(at));
+        }
         // The state changes only once the overlay did, so the next press asks for the opposite.
         match desktop.set_overlay_hidden(hidden).await {
             Ok(()) => self.hidden = hidden,
             Err(err) => tracing::warn!(?err, hidden, "failed to hide or show the overlay"),
+        }
+        if !self.hidden {
+            self.capture.resume();
         }
     }
 
@@ -144,6 +159,7 @@ impl ActiveRecording {
             .collect();
         let still = tokio::spawn(stills::find_still(
             self.capture.frames(),
+            self.cut.subscribe(),
             samples,
             finished,
             self.folder.join(FRAMES_DIR),

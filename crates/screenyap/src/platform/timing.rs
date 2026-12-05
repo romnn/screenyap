@@ -1,11 +1,15 @@
-//! The capture's timeline: time zero of the file, and where a running time lands in it.
+//! The capture's timeline: time zero of the file, the pauses cut out of it, and where a running
+//! time lands in it.
 //!
 //! A running time is a capture clock's time, in nanoseconds, since the capture's base time:
 //! the pipeline's running time on Linux, and the host clock with a base time of zero on macOS.
+//! A pause is a stretch of running time the file leaves out: samples in it are dropped, and
+//! every later time lands earlier in the file by the time paused before it.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+use parking_lot::Mutex;
 use tokio::sync::watch;
 
 use crate::clock::MonotonicTime;
@@ -25,6 +29,22 @@ pub struct Timing {
     latest: AtomicU64,
     /// Becomes true when time zero is known.
     started: watch::Sender<bool>,
+    /// The stretches cut out of the file, in order.
+    pauses: Mutex<Vec<Pause>>,
+}
+
+/// A stretch of running time the file leaves out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Pause {
+    from: u64,
+    /// `None` while the pause lasts.
+    until: Option<u64>,
+}
+
+impl Pause {
+    fn contains(self, running: u64) -> bool {
+        running >= self.from && self.until.is_none_or(|until| running < until)
+    }
 }
 
 impl Timing {
@@ -34,7 +54,78 @@ impl Timing {
             origin: AtomicU64::new(UNSET),
             latest: AtomicU64::new(0),
             started: watch::Sender::new(false),
+            pauses: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Leaves out everything from running time `at` until [`Timing::resume`]; does nothing while
+    /// already paused.
+    #[allow(
+        dead_code,
+        reason = "only the Linux capture cuts yet; macOS keeps recording while hidden (#26)"
+    )]
+    pub fn pause(&self, at: u64) {
+        let mut pauses = self.pauses.lock();
+        if pauses.last().is_none_or(|last| last.until.is_some()) {
+            pauses.push(Pause {
+                from: at,
+                until: None,
+            });
+        }
+    }
+
+    /// Ends the pause at running time `at`; does nothing when not paused.
+    #[allow(
+        dead_code,
+        reason = "only the Linux capture cuts yet; macOS keeps recording while hidden (#26)"
+    )]
+    pub fn resume(&self, at: u64) {
+        if let Some(last) = self.pauses.lock().last_mut()
+            && last.until.is_none()
+        {
+            last.until = Some(at.max(last.from));
+        }
+    }
+
+    /// The part of the running times `from..until` the file keeps: from the first time outside
+    /// a pause to the next pause, or `None` when all of it is cut.
+    ///
+    /// A pause shorter than a buffer that falls inside it also cuts the rest of the buffer.
+    #[allow(
+        dead_code,
+        reason = "only the Linux capture cuts yet; macOS keeps recording while hidden (#26)"
+    )]
+    pub fn kept(&self, from: u64, until: u64) -> Option<(u64, u64)> {
+        let pauses = self.pauses.lock();
+        let mut start = from;
+        for pause in pauses.iter() {
+            if pause.contains(start) {
+                start = pause.until?;
+            }
+        }
+        let end = pauses
+            .iter()
+            .map(|pause| pause.from)
+            .find(|&from| from > start)
+            .map_or(until, |from| from.min(until));
+        (start < end).then_some((start, end))
+    }
+
+    /// The running time `running` would have without the pauses before it, which is where it
+    /// lands in the file; `None` inside a pause.
+    pub fn unpaused(&self, running: u64) -> Option<u64> {
+        let mut paused = 0;
+        for pause in self.pauses.lock().iter() {
+            if pause.contains(running) {
+                return None;
+            }
+            if let Some(until) = pause.until
+                && until <= running
+            {
+                paused += until - pause.from;
+            }
+        }
+        Some(running - paused)
     }
 
     fn origin(&self) -> Option<u64> {
@@ -45,7 +136,8 @@ impl Timing {
     /// Whether a video frame with running time `running` belongs in the file.
     pub fn admit_video(&self, running: u64) -> bool {
         self.video_started.store(true, Ordering::Release);
-        let kept = self.origin().is_some_and(|origin| running >= origin);
+        let kept = self.origin().is_some_and(|origin| running >= origin)
+            && self.unpaused(running).is_some();
         if kept {
             self.latest.fetch_max(running, Ordering::AcqRel);
         }
@@ -55,7 +147,8 @@ impl Timing {
     /// Whether an audio buffer with running time `running` belongs in the file; the first one
     /// after the screen started becomes time zero.
     ///
-    /// Audio buffers arrive in order on one streaming thread, so every later buffer is kept.
+    /// Audio buffers arrive in order on one streaming thread, so every later buffer is kept,
+    /// apart from what [`Timing::kept`] cuts out of it.
     pub fn admit_audio(&self, running: u64) -> bool {
         if self.origin().is_some() {
             return true;
@@ -68,10 +161,10 @@ impl Timing {
         true
     }
 
-    /// The file position of running time `running`; `None` before time zero is known and for
-    /// any time before it.
+    /// The file position of running time `running`; `None` before time zero is known, for any
+    /// time before it, and inside a pause.
     pub fn position(&self, running: u64) -> Option<Duration> {
-        running
+        self.unpaused(running)?
             .checked_sub(self.origin()?)
             .map(Duration::from_nanos)
     }
@@ -148,5 +241,59 @@ mod tests {
             timing.position_at(MonotonicTime::from_nanos(1250), 1000),
             Some(Duration::from_nanos(250))
         );
+    }
+
+    #[test]
+    fn a_pause_is_cut_out_of_the_file() {
+        let timing = Timing::new();
+        assert!(!timing.admit_video(0));
+        assert!(timing.admit_audio(100));
+        assert!(timing.admit_video(150));
+
+        // From 200 to 500 is cut: samples in it are dropped and have no position.
+        timing.pause(200);
+        assert!(!timing.admit_video(250));
+        assert_eq!(timing.position(300), None);
+        timing.resume(500);
+
+        // Later times land 300 earlier, and earlier times stay where they were.
+        assert!(timing.admit_video(520));
+        assert_eq!(timing.unpaused(520), Some(220));
+        assert_eq!(timing.position(520), Some(Duration::from_nanos(120)));
+        assert_eq!(timing.position(150), Some(Duration::from_nanos(50)));
+
+        // A second pause adds up with the first, and the file's length leaves both out.
+        timing.pause(600);
+        timing.pause(650);
+        timing.resume(700);
+        assert!(timing.admit_video(800));
+        assert_eq!(timing.position(800), Some(Duration::from_nanos(300)));
+        assert_eq!(timing.position(650), None);
+        let frame = Duration::from_secs(1) / FRAMES_PER_SECOND;
+        assert_eq!(timing.duration(), Duration::from_nanos(300) + frame);
+    }
+
+    #[test]
+    fn resuming_without_a_pause_changes_nothing() {
+        let timing = Timing::new();
+        timing.resume(100);
+        assert_eq!(timing.unpaused(150), Some(150));
+    }
+
+    #[test]
+    fn an_audio_buffer_keeps_what_is_outside_the_pauses() {
+        let timing = Timing::new();
+        timing.pause(200);
+        timing.resume(500);
+        // Before, across the start, inside, across the end, and after a pause.
+        assert_eq!(timing.kept(100, 150), Some((100, 150)));
+        assert_eq!(timing.kept(150, 250), Some((150, 200)));
+        assert_eq!(timing.kept(250, 300), None);
+        assert_eq!(timing.kept(450, 550), Some((500, 550)));
+        assert_eq!(timing.kept(600, 650), Some((600, 650)));
+        // A pause that has not ended cuts everything from its start.
+        timing.pause(700);
+        assert_eq!(timing.kept(650, 750), Some((650, 700)));
+        assert_eq!(timing.kept(750, 800), None);
     }
 }
