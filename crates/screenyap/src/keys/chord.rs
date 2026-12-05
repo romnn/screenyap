@@ -199,6 +199,16 @@ impl fmt::Display for Shortcut {
     }
 }
 
+impl Chord {
+    /// Whether tapping `key` alone taps this chord's one modifier.
+    pub(super) fn is_tapped_by(&self, key: Key) -> bool {
+        let Key::Modifier { modifier, side } = key else {
+            return false;
+        };
+        matches!(self.modifiers.as_slice(), [spec] if spec_covers(*spec, modifier, side))
+    }
+}
+
 fn spec_covers(spec: ModifierSpec, modifier: Modifier, side: Side) -> bool {
     spec.modifier == modifier && spec.side.is_none_or(|wanted| wanted == side)
 }

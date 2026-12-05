@@ -198,6 +198,7 @@ fn create(context: *mut Tap) -> Option<CFRetained<CFMachPort>> {
         CGEventType::LeftMouseUp,
         CGEventType::RightMouseDown,
         CGEventType::RightMouseDragged,
+        CGEventType::OtherMouseDown,
         CGEventType::RightMouseUp,
     ]
     .iter()
@@ -316,6 +317,10 @@ impl Tap {
             CGEventType::RightMouseDown => {
                 self.tracker.interrupt();
                 self.right_down(at())
+            }
+            CGEventType::OtherMouseDown => {
+                self.tracker.interrupt();
+                true
             }
             CGEventType::RightMouseDragged => !self.routing.lock().right_taken,
             CGEventType::RightMouseUp => !std::mem::take(&mut self.routing.lock().right_taken),

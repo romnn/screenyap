@@ -21,7 +21,7 @@ use crate::keys::{DeviceId, Key, KeyEvent, Modifier, Side};
 
 pub use access::setup;
 
-/// A key event and when the kernel saw it, which a double tap is timed by.
+/// A key event and when screenyap read it, which a double tap is timed by.
 #[derive(Debug)]
 pub struct TimedKeyEvent {
     pub event: KeyEvent,
@@ -140,8 +140,9 @@ async fn read_keyboard(
             // out, since a trace would otherwise record what the user types elsewhere.
             let age = event.timestamp().elapsed().unwrap_or_default();
             let _key = tracing::debug_span!("key", age_us = age.as_micros()).entered();
-            let at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
-            if !send(&events, key_event, at) {
+            // Read as it arrives, before the queue the overlay's calls may hold it in; the
+            // kernel's timestamp is wall-clock time, which can jump.
+            if !send(&events, key_event, Instant::now()) {
                 return;
             }
         }

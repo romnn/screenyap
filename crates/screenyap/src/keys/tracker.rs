@@ -87,15 +87,12 @@ const TAP_HOLD: Duration = Duration::from_millis(300);
 /// The longest pause between the two taps of a double tap.
 const TAP_GAP: Duration = Duration::from_millis(400);
 
-/// A modifier key pressed while no other key was down, which may become one tap of a double
-/// tap.
+/// A modifier key on one keyboard, and when it went down or came up.
 #[derive(Debug)]
-struct Tap {
+struct TapEdge {
     device: DeviceId,
     key: Key,
-    down: Instant,
-    /// When it was released, or `None` while it is still down.
-    up: Option<Instant>,
+    at: Instant,
 }
 
 /// Tracks which keys are down and turns key events into [`Action`]s.
@@ -104,10 +101,10 @@ pub struct KeyTracker {
     bindings: Bindings,
     held: HashSet<(DeviceId, Key)>,
     tool: Option<Tool>,
-    /// The tap in progress, or the last one while a second tap may still follow it.
-    tap: Option<Tap>,
-    /// The completed tap the tap in progress would make a double tap of.
-    first_tap: Option<Tap>,
+    /// The press of a modifier while no other key was down, which its release makes a tap.
+    pressed: Option<TapEdge>,
+    /// The release that ended the last tap, which a second tap may follow.
+    tapped: Option<TapEdge>,
 }
 
 impl KeyTracker {
@@ -118,8 +115,8 @@ impl KeyTracker {
             bindings,
             held: HashSet::new(),
             tool: None,
-            tap: None,
-            first_tap: None,
+            pressed: None,
+            tapped: None,
         }
     }
 
@@ -165,8 +162,8 @@ impl KeyTracker {
     /// Forgets a double tap in progress, for input that comes between its taps without being a
     /// key, such as a mouse click.
     pub fn interrupt(&mut self) {
-        self.tap = None;
-        self.first_tap = None;
+        self.pressed = None;
+        self.tapped = None;
     }
 
     /// The toggles of the shortcuts that `pressed` says were pressed, logged: every recording
@@ -206,49 +203,33 @@ impl KeyTracker {
     /// another key.
     fn tap_down(&mut self, device: DeviceId, key: Key, at: Instant) {
         let fresh = matches!(key, Key::Modifier { .. }) && self.held.len() == 1;
-        if !fresh {
+        if fresh {
+            self.pressed = Some(TapEdge { device, key, at });
+        } else {
             self.interrupt();
-            return;
         }
-        // Only a completed tap can be the first of two.
-        self.first_tap = self.tap.take().filter(|tap| tap.up.is_some());
-        self.tap = Some(Tap {
-            device,
-            key,
-            down: at,
-            up: None,
-        });
     }
 
     /// Completes the tap on `key` released at `at`, and returns the toggles it completes as
     /// the second tap of a double tap.
     fn tap_up(&mut self, device: DeviceId, key: Key, at: Instant) -> Vec<Action> {
-        let Some(mut tap) = self.tap.take() else {
+        let Some(pressed) = self.pressed.take() else {
             return Vec::new();
         };
-        let ends_tap = tap.device == device && tap.key == key && tap.up.is_none();
-        if !ends_tap || at.duration_since(tap.down) > TAP_HOLD {
+        let same_key = |edge: &TapEdge| edge.device == device && edge.key == key;
+        if !same_key(&pressed) || at.duration_since(pressed.at) > TAP_HOLD {
             self.interrupt();
             return Vec::new();
         }
-        tap.up = Some(at);
-        let doubled = self.first_tap.take().is_some_and(|first| {
-            first.device == device
-                && first.key == key
-                && first
-                    .up
-                    .is_some_and(|up| tap.down.duration_since(up) <= TAP_GAP)
+        let doubled = self.tapped.take().is_some_and(|first| {
+            same_key(&first) && pressed.at.duration_since(first.at) <= TAP_GAP
         });
         if !doubled {
-            self.tap = Some(tap);
+            self.tapped = Some(TapEdge { device, key, at });
             return Vec::new();
         }
-        let Key::Modifier { modifier, side } = key else {
-            return Vec::new();
-        };
-        let tapped = HashSet::from([(modifier, side)]);
         self.toggles(|shortcut| match shortcut {
-            Shortcut::DoubleTap(chord) => chord.modifiers_match(&tapped),
+            Shortcut::DoubleTap(chord) => chord.is_tapped_by(key),
             Shortcut::Chord(_) => false,
         })
     }

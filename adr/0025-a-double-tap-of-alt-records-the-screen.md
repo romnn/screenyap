@@ -22,9 +22,10 @@ Keys are observed, not swallowed ([ADR 4](0004-read-global-keys-from-evdev-on-li
 
   The tool chords stay as ADR 2 sets them.
 - A tap is a press of the modifier while no other key is down, released within 300 ms with no other key pressed in between.
-  A double tap is two taps of the same key on the same keyboard, the second pressed within 400 ms of the first's release; it acts on the second release, and a third tap starts a new double tap.
+  A double tap is two taps of the same key, the second pressed within 400 ms of the first's release; it acts on the second release, and a third tap starts a new double tap.
+  On Linux both taps also come from the same keyboard; the macOS event tap cannot tell keyboards apart.
   Any other key, a keyboard reset, and on macOS a mouse click or Caps Lock, ends a double tap in progress.
-- Each key event is timed where the platform reads it, so events queued behind the overlay keep their spacing: the kernel's timestamp on Linux, and the moment the event tap sees it on macOS.
+- Each key event is timed on the monotonic clock as the platform reads it, before it can wait behind the overlay: as the keyboard's reader receives it on Linux, and as the event tap sees it on macOS.
 - Each recognized shortcut is logged with what it does; other keys are never logged.
 
 ## Consequences
