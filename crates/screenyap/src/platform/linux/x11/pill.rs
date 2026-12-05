@@ -39,6 +39,7 @@ const TEXT_COLOR: [u8; 4] = [242, 242, 247, 255];
 
 /// The pill of one recording.
 pub(super) struct Pill {
+    face: &'static Face<'static>,
     /// The recorded area, in the overlay's pixels.
     recorded: Rect,
     /// Overlay pixels per logical pixel.
@@ -50,17 +51,17 @@ pub(super) struct Pill {
 
 impl Pill {
     /// The pill of a recording of `recorded` that starts now, or `None` when the font does not
-    /// load or the area is too small to hold it.
+    /// load or the area is too small to hold it with the widest time below ten hours.
     pub(super) fn new(recorded: Rect, scale: f64) -> Option<Self> {
-        FACE.as_ref()?;
         let pill = Self {
+            face: FACE.as_ref()?,
             recorded,
             scale,
             started: Instant::now(),
             label: label(Duration::ZERO),
         };
-        let bounds = pill.bounds()?;
-        let fits = bounds.width <= recorded.width && bounds.height * 2.0 <= recorded.height;
+        let widest = pill.width("0:00:00");
+        let fits = widest <= recorded.width && HEIGHT * scale * 2.0 <= recorded.height;
         fits.then_some(pill)
     }
 
@@ -73,47 +74,54 @@ impl Pill {
         }
         let before = self.bounds();
         self.label = shown;
-        match (before, self.bounds()) {
-            (Some(before), Some(after)) => Some(
-                before
-                    .including(Point {
-                        x: after.x,
-                        y: after.y,
-                    })
-                    .including(Point {
-                        x: after.x + after.width,
-                        y: after.y + after.height,
-                    }),
-            ),
-            (before, after) => before.or(after),
-        }
+        let after = self.bounds();
+        Some(
+            before
+                .including(Point {
+                    x: after.x,
+                    y: after.y,
+                })
+                .including(Point {
+                    x: after.x + after.width,
+                    y: after.y + after.height,
+                }),
+        )
     }
 
-    /// The capsule's area in the overlay's pixels.
-    pub(super) fn bounds(&self) -> Option<Rect> {
-        let face = FACE.as_ref()?;
+    /// The pill's area in the overlay's pixels, its edge included.
+    pub(super) fn bounds(&self) -> Rect {
         let height = HEIGHT * self.scale;
-        let width = (PADDING * 2.0 + DOT + GAP) * self.scale
-            + text_width(face, &self.label, self.text_size());
-        Some(Rect {
+        let width = self.width(&self.label);
+        Rect {
             x: self.recorded.x + (self.recorded.width - width) / 2.0,
             y: self.recorded.y + self.recorded.height - height - MARGIN * self.scale,
             width,
             height,
-        })
+        }
+    }
+
+    /// The pill's width while it shows `label`.
+    fn width(&self, label: &str) -> f64 {
+        (PADDING * 2.0 + DOT + GAP) * self.scale + text_width(self.face, label, self.text_size())
     }
 
     /// Draws the pill onto `pixmap`, whose top left corner is at `origin`.
     pub(super) fn render(&self, pixmap: &mut Pixmap, origin: Point) {
-        let (Some(face), Some(bounds)) = (FACE.as_ref(), self.bounds()) else {
-            return;
-        };
+        let face = self.face;
+        let bounds = self.bounds();
         let local = |x: f64, y: f64| (to_f32(x - origin.x), to_f32(y - origin.y));
         let (left, top) = local(bounds.x, bounds.y);
         let (width, height) = (to_f32(bounds.width), to_f32(bounds.height));
 
-        // The capsule, then its edge.
-        if let Some(capsule) = capsule(left, top, width, height) {
+        // The capsule, then its edge, drawn inside the bounds so a repaint of them covers it.
+        let edge_width = to_f32(self.scale);
+        let inset = edge_width / 2.0;
+        if let Some(capsule) = capsule(
+            left + inset,
+            top + inset,
+            width - edge_width,
+            height - edge_width,
+        ) {
             pixmap.fill_path(
                 &capsule,
                 &paint(FILL),
@@ -122,7 +130,7 @@ impl Pill {
                 None,
             );
             let edge = tiny_skia::Stroke {
-                width: to_f32(self.scale),
+                width: edge_width,
                 ..tiny_skia::Stroke::default()
             };
             pixmap.stroke_path(&capsule, &paint(EDGE), &edge, Transform::identity(), None);
@@ -308,6 +316,20 @@ mod tests {
         assert_eq!(label(Duration::from_secs(3725)), "1:02:05");
     }
 
+    /// An area that holds the first minutes' pill but not an hour's leaves the pill out, so it
+    /// never outgrows the area.
+    #[test]
+    fn the_pill_is_left_out_of_an_area_too_narrow_for_an_hour() {
+        let area = |width| Rect {
+            x: 0.0,
+            y: 0.0,
+            width,
+            height: 400.0,
+        };
+        assert!(Pill::new(area(90.0), 1.0).is_none());
+        assert!(Pill::new(area(140.0), 1.0).is_some());
+    }
+
     /// The pill sits at the bottom center of the recorded area, and its digits draw: the capsule
     /// is dark, the dot red without blue, and the text light.
     #[test]
@@ -319,9 +341,7 @@ mod tests {
             height: 600.0,
         };
         let pill = Pill::new(recorded, 1.0).ok_or_else(|| color_eyre::eyre::eyre!("no pill"))?;
-        let bounds = pill
-            .bounds()
-            .ok_or_else(|| color_eyre::eyre::eyre!("no bounds"))?;
+        let bounds = pill.bounds();
         assert!((bounds.x + bounds.width / 2.0 - 400.0).abs() < 1.0);
         assert!((bounds.y + bounds.height - (600.0 - MARGIN)).abs() < 1.0);
 

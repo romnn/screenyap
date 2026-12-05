@@ -57,8 +57,6 @@ pub struct Desktop {
     overlays: Arc<Overlays>,
     /// Arms and disarms drawing for a take, through the task that routes keys.
     drawing: mpsc::UnboundedSender<Drawing>,
-    /// Keeps the X11 overlay's recording pill counting during a take.
-    pill_clock: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 /// How often the recording pill checks whether its time turned over.
@@ -101,8 +99,12 @@ impl Overlays {
 #[derive(Debug)]
 enum Drawing {
     /// The overlay shows for a take: tool chords hand it the pointer, starting with one held now,
-    /// and `done` is answered once that one has.
-    Arm { done: oneshot::Sender<()> },
+    /// and `done` is answered once that one has; with `pill`, the X11 overlay's recording pill
+    /// counts the time until the take disarms.
+    Arm {
+        done: oneshot::Sender<()>,
+        pill: bool,
+    },
     /// The take is stopping: tool chords no longer reach the overlay, the tool in use is put
     /// away, and `done` is answered once the drawing that finished, if any, has been sent.
     Disarm { done: oneshot::Sender<()> },
@@ -123,8 +125,21 @@ async fn route_keys(
     // The tool whose chord is held, armed or not, so arming applies a chord held through the
     // start.
     let mut held = None;
+    // Turns the recording pill's time over while a take that shows it is armed.
+    let mut pill_clock: Option<tokio::time::Interval> = None;
     loop {
         let delivered = tokio::select! {
+            _ = async {
+                match pill_clock.as_mut() {
+                    Some(clock) => clock.tick().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Err(err) = overlays.x11.tick() {
+                    tracing::debug!(?err, "failed to update the recording pill");
+                }
+                true
+            }
             key = keys.recv() => {
                 let Some(key) = key else { return };
                 let mut delivered = true;
@@ -140,8 +155,14 @@ async fn route_keys(
                 delivered
             }
             request = requests.recv() => match request {
-                Some(Drawing::Arm { done }) => {
+                Some(Drawing::Arm { done, pill }) => {
                     armed = true;
+                    pill_clock = pill.then(|| {
+                        // A few ticks a second, so the time turns over close to each whole second.
+                        let mut clock = tokio::time::interval(PILL_TICK);
+                        clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        clock
+                    });
                     let delivered = match held {
                         Some(tool) => switch_tool(&overlays, Some(tool), &events.drawings).await,
                         None => true,
@@ -153,6 +174,11 @@ async fn route_keys(
                 }
                 Some(Drawing::Disarm { done }) => {
                     armed = false;
+                    if pill_clock.take().is_some()
+                        && let Err(err) = overlays.x11.hide_pill()
+                    {
+                        tracing::debug!(?err, "failed to hide the recording pill");
+                    }
                     let delivered = switch_tool(&overlays, None, &events.drawings).await;
                     if done.send(()).is_err() {
                         tracing::debug!("nobody waited for the drawing to end");
@@ -233,7 +259,6 @@ impl Desktop {
             connection,
             overlays,
             drawing,
-            pill_clock: parking_lot::Mutex::new(None),
         })
     }
 
@@ -270,47 +295,28 @@ impl Desktop {
     /// Shows the overlay for a recording, and says whether it shows the recording pill, which
     /// the capture then records: the X11 overlay does, the GNOME Shell extension does not yet.
     pub async fn begin_overlay(&self, capture: &Capture) -> eyre::Result<bool> {
-        let pill = if let Some(extension) = self.overlays.drawing_extension() {
-            extension.begin_overlay().await?;
-            false
-        } else {
-            self.overlays
+        let pill = match self.overlays.drawing_extension() {
+            Some(extension) => {
+                extension.begin_overlay().await?;
+                false
+            }
+            None => self
+                .overlays
                 .x11
-                .begin(capture.overlay_scale(), capture.mapping().source)?;
-            true
+                .begin(capture.overlay_scale(), capture.mapping().source)?,
         };
         let (done, armed) = oneshot::channel();
         self.drawing
-            .send(Drawing::Arm { done })
+            .send(Drawing::Arm { done, pill })
             .map_err(|_| eyre::eyre!("the task that routes keys stopped"))?;
         armed
             .await
             .map_err(|_| eyre::eyre!("the task that routes keys stopped"))?;
-        if pill {
-            let overlays = Arc::clone(&self.overlays);
-            // A few ticks a second, so the time turns over close to each whole second.
-            let clock = tokio::spawn(async move {
-                let mut ticks = tokio::time::interval(PILL_TICK);
-                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop {
-                    ticks.tick().await;
-                    if overlays.x11.tick().is_err() {
-                        return;
-                    }
-                }
-            });
-            if let Some(previous) = self.pill_clock.lock().replace(clock) {
-                previous.abort();
-            }
-        }
         Ok(pill)
     }
 
     /// Removes the overlay and every drawing on it.
     pub async fn end_overlay(&self) -> eyre::Result<()> {
-        if let Some(clock) = self.pill_clock.lock().take() {
-            clock.abort();
-        }
         match self.overlays.drawing_extension() {
             Some(extension) => extension.end_overlay().await,
             None => self.overlays.x11.end(),

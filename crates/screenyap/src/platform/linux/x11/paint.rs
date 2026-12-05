@@ -62,9 +62,7 @@ impl State {
             };
             // The pill goes under the drawings, so a stroke across it stays on top.
             if let Some(pill) = &self.pill
-                && pill
-                    .bounds()
-                    .is_some_and(|bounds| bounds.intersect(&area_rect).is_some())
+                && pill.bounds().intersect(&area_rect).is_some()
             {
                 pill.render(&mut pixmap, origin);
             }

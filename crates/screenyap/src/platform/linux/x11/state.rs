@@ -185,7 +185,7 @@ impl State {
     fn command(&mut self, command: Command) -> eyre::Result<()> {
         let windows = self.setup.windows;
         match command {
-            Command::Begin { scale, recorded } => {
+            Command::Begin { scale, pill } => {
                 if !self.blended()? {
                     // The capture of this take ends on the change, and the take with it.
                     tracing::warn!("no compositing manager runs; the overlay stays hidden");
@@ -199,9 +199,8 @@ impl State {
                     tool: None,
                     drag: None,
                 };
-                self.pill = Pill::new(recorded, scale);
-                self.damage
-                    .extend(self.pill.as_ref().and_then(Pill::bounds));
+                self.pill = pill;
+                self.damage.extend(self.pill.as_ref().map(Pill::bounds));
                 self.connection.map_window(windows.ink)?;
                 self.raise(windows.ink)?;
             }
@@ -217,6 +216,10 @@ impl State {
                 if let Some(changed) = self.pill.as_mut().and_then(Pill::tick) {
                     self.damage.push(changed);
                 }
+            }
+            Command::HidePill => {
+                self.damage
+                    .extend(self.pill.take().as_ref().map(Pill::bounds));
             }
             Command::SetTool { tool, finished } => {
                 let drawing = self.set_tool(tool)?;
@@ -321,8 +324,7 @@ impl State {
                 self.connection
                     .clear_area(false, self.setup.windows.ink, 0, 0, 0, 0)?;
                 // Clearing took the pill with the drawings.
-                self.damage
-                    .extend(self.pill.as_ref().and_then(Pill::bounds));
+                self.damage.extend(self.pill.as_ref().map(Pill::bounds));
             }
             Mode::Selecting { from, to, .. } if button == PRIMARY_BUTTON => {
                 *from = Some(point);
