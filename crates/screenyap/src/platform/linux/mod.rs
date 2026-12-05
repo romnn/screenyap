@@ -277,6 +277,16 @@ impl Desktop {
             self.overlays
                 .x11
                 .begin(capture.overlay_scale(), capture.mapping().source)?;
+            true
+        };
+        let (done, armed) = oneshot::channel();
+        self.drawing
+            .send(Drawing::Arm { done })
+            .map_err(|_| eyre::eyre!("the task that routes keys stopped"))?;
+        armed
+            .await
+            .map_err(|_| eyre::eyre!("the task that routes keys stopped"))?;
+        if pill {
             let overlays = Arc::clone(&self.overlays);
             // A few ticks a second, so the time turns over close to each whole second.
             let clock = tokio::spawn(async move {
@@ -292,15 +302,7 @@ impl Desktop {
             if let Some(previous) = self.pill_clock.lock().replace(clock) {
                 previous.abort();
             }
-            true
-        };
-        let (done, armed) = oneshot::channel();
-        self.drawing
-            .send(Drawing::Arm { done })
-            .map_err(|_| eyre::eyre!("the task that routes keys stopped"))?;
-        armed
-            .await
-            .map_err(|_| eyre::eyre!("the task that routes keys stopped"))?;
+        }
         Ok(pill)
     }
 
