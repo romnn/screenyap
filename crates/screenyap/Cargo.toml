@@ -42,6 +42,7 @@ workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tiny-skia = { version = "0.12.0", default-features = false, features = ["std", "simd"] }
+ttf-parser = { version = "0.25.1", default-features = false, features = ["std"] }
 ashpd = { version = "0.14.1", default-features = false, features = ["tokio", "screencast"] }
 evdev = { version = "0.13.2", features = ["tokio"] }
 gstreamer = "0.25.4"

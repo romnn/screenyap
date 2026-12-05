@@ -59,7 +59,7 @@ The binary's crate is `crates/screenyap`; each module owns one part of the workf
 | `platform/` | everything that differs per platform, behind one API (`platform/mod.rs`), and the rules both backends share: the capture's timeline (`timing.rs`) and which monitor a recording covers (`placement.rs`) |
 | `platform/linux/input/` | the keyboard reader (`mod.rs`) and how `screenyap setup` grants it the keyboards, through a udev rule or the `input` group (`access.rs`) |
 | `platform/linux/capture/` | the ScreenCast portal (`portal.rs`), the GStreamer pipeline (`pipeline.rs`) and the crop (`crop.rs`) |
-| `platform/linux/x11/` | the X11 overlay: its API (`mod.rs`), X resources (`setup.rs`), pointer and modes (`state.rs`), painting (`paint.rs`), the ink in its bitmap (`ink.rs`), the clipboard (`clipboard.rs`), and what the X server says about the desktop (`desktop.rs`) |
+| `platform/linux/x11/` | the X11 overlay: its API (`mod.rs`), X resources (`setup.rs`), pointer and modes (`state.rs`), painting (`paint.rs`), the ink in its bitmap (`ink.rs`), the recording pill (`pill.rs`), the clipboard (`clipboard.rs`), and what the X server says about the desktop (`desktop.rs`) |
 | `platform/linux/gnome_shell/` | the optional GNOME Shell extension: the D-Bus client (`mod.rs`), installing it (`install.rs`), and its JavaScript (`extension/`) |
 | `platform/macos/` | AppKit on the main thread (`app.rs`), the event tap (`input.rs`), the overlay panel (`overlay.rs`), ScreenCaptureKit into `AVAssetWriter` (`capture.rs`), the host clock (`clock.rs`), displays (`displays.rs`), the focused window (`window.rs`), and the clipboard and notifications (`system.rs`) |
 

@@ -21,8 +21,10 @@ esac
 export GGML_NATIVE=OFF
 cargo build --profile dist --locked --package screenyap
 
-# The files sit at the archive's root, where the cask's `binary "screenyap"` finds them.
+# The files sit at the archive's root, where the cask's `binary "screenyap"` finds them; the
+# binary embeds the Inter font, whose license travels with it.
 mkdir -p dist
 archive="dist/screenyap_${version}_${os}_${arch}.tar.gz"
-tar -czf "$archive" -C target/dist screenyap -C "$PWD" LICENSE README.md
+tar -czf "$archive" -C target/dist screenyap -C "$PWD" LICENSE README.md \
+	-C crates/screenyap/assets LICENSE-Inter.txt
 echo "$archive"

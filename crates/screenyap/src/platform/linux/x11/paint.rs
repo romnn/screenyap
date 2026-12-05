@@ -60,6 +60,12 @@ impl State {
                 width: f64::from(area.width),
                 height: f64::from(area.height),
             };
+            // The pill goes under the drawings, so a stroke across it stays on top.
+            if let Some(pill) = &self.pill
+                && pill.bounds().intersect(&area_rect).is_some()
+            {
+                pill.render(&mut pixmap, origin);
+            }
             for stroke in self.strokes.iter().chain(in_progress) {
                 if stroke.bounds().grown(reach).intersect(&area_rect).is_some() {
                     ink::render(stroke, &mut pixmap, origin, self.scale);

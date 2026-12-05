@@ -16,6 +16,7 @@ mod clipboard;
 mod desktop;
 mod ink;
 mod paint;
+mod pill;
 mod setup;
 mod state;
 
@@ -32,6 +33,7 @@ use x11rb::rust_connection::RustConnection;
 use crate::drawing::{FinishedDrawing, Tool};
 use crate::geometry::{Point, Rect};
 use crate::platform::WindowInfo;
+use pill::Pill;
 use setup::Setup;
 use state::State;
 
@@ -59,8 +61,13 @@ impl std::fmt::Debug for Overlay {
 
 /// What the overlay thread is asked to do.
 enum Command {
-    /// Shows the ink window for a recording, with `scale` overlay pixels per logical pixel.
-    Begin { scale: f64 },
+    /// Shows the ink window for a recording, with `scale` overlay pixels per logical pixel, and
+    /// `pill` if the recorded area holds one.
+    Begin { scale: f64, pill: Option<Pill> },
+    /// Updates the time on the recording pill.
+    Tick,
+    /// Removes the recording pill and leaves the drawings.
+    HidePill,
     /// Hides the ink window and forgets every drawing.
     End,
     /// Activates `tool`, or returns the pointer to the apps with `None`.
@@ -136,9 +143,24 @@ impl Overlay {
         }
     }
 
-    /// Shows the overlay for a recording, with `scale` overlay pixels per logical pixel.
-    pub fn begin(&self, scale: f64) -> eyre::Result<()> {
-        self.send(Command::Begin { scale })
+    /// Shows the overlay for a recording of `recorded`, in the overlay's pixels, with `scale`
+    /// overlay pixels per logical pixel, and the recording pill at the bottom of that area; says
+    /// whether it shows the pill, which an area too small to hold it goes without.
+    pub fn begin(&self, scale: f64, recorded: Rect) -> eyre::Result<bool> {
+        let pill = Pill::new(recorded, scale);
+        let shown = pill.is_some();
+        self.send(Command::Begin { scale, pill })?;
+        Ok(shown)
+    }
+
+    /// Updates the time on the recording pill, repainting it when the shown second changed.
+    pub fn tick(&self) -> eyre::Result<()> {
+        self.send(Command::Tick)
+    }
+
+    /// Removes the recording pill once the recording stops, and leaves the drawings.
+    pub fn hide_pill(&self) -> eyre::Result<()> {
+        self.send(Command::HidePill)
     }
 
     /// Removes the overlay and every drawing on it.
