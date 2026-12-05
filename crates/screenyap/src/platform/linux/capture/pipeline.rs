@@ -2,13 +2,14 @@
 //! capture's timeline.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
 use futures_util::StreamExt as _;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
+use gstreamer_audio as gst_audio;
 use tokio::sync::{oneshot, watch};
 
 use super::crop::{CropPlan, PixelSize};
@@ -167,7 +168,7 @@ pub(super) fn description(source: &str, video: &Path) -> String {
         "{source} \
          ! videocrop name=crop \
          ! videoscale n-threads=4 ! capsfilter name=size \
-         ! videorate ! video/x-raw,framerate={FRAMES_PER_SECOND}/1 \
+         ! videorate name=rate ! video/x-raw,framerate={FRAMES_PER_SECOND}/1 \
          ! tee name=split \
          split. ! queue max-size-buffers=2 leaky=downstream \
              ! videoconvert ! video/x-raw,format=BGRx \
@@ -254,18 +255,21 @@ pub(super) fn size_from_negotiated_caps(
     Ok(receiver)
 }
 
-/// Drops each track's buffers from before time zero and inside a pause, as [`Timing`] decides,
-/// and moves every later buffer back by the time paused before it, so the encoders see one
+/// Drops each track's buffers from before time zero and inside a cut, as [`Timing`] decides,
+/// and moves every later buffer back by the time cut before it, so the encoders see one
 /// unbroken timeline.
 ///
-/// An audio buffer that crosses a pause's edge keeps its samples outside the pause.
+/// Video is cut where the screen's frames enter the frame rate converter, before it can repeat
+/// a frame from inside a cut after it, so the stills and the encoder get the same frames on the
+/// cut timeline. Audio keeps every sample outside a cut, joining what a cut inside one buffer
+/// leaves on either side.
 pub(super) fn start_tracks_together(
     pipeline: &gst::Pipeline,
     timing: &Arc<Timing>,
 ) -> eyre::Result<()> {
-    let pad = static_pad(&element(pipeline, "encoder")?, "sink")?;
-    let video_timing = Arc::clone(timing);
-    pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+    let gate = static_pad(&element(pipeline, "rate")?, "sink")?;
+    let gate_timing = Arc::clone(timing);
+    gate.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
         let Some(running) = info
             .buffer()
             .and_then(|buffer| buffer.pts())
@@ -273,11 +277,7 @@ pub(super) fn start_tracks_together(
         else {
             return gst::PadProbeReturn::Drop;
         };
-        let Some(unpaused) = video_timing
-            .admit_video(running)
-            .then(|| video_timing.unpaused(running))
-            .flatten()
-        else {
+        let Some(unpaused) = gate_timing.unpaused(running) else {
             return gst::PadProbeReturn::Drop;
         };
         if unpaused != running
@@ -289,94 +289,116 @@ pub(super) fn start_tracks_together(
         }
         gst::PadProbeReturn::Ok
     });
-    let pad = static_pad(&element(pipeline, "audio_encoder")?, "sink")?;
-    let audio_timing = Arc::clone(timing);
-    pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
-        let Some(buffer) = info.buffer() else {
-            return gst::PadProbeReturn::Drop;
-        };
-        let Some(running) = buffer.pts().map(gst::ClockTime::nseconds) else {
-            return gst::PadProbeReturn::Drop;
-        };
-        if !audio_timing.admit_audio(running) {
-            return gst::PadProbeReturn::Drop;
-        }
-        let Some(layout) = AudioLayout::of(pad) else {
-            return gst::PadProbeReturn::Drop;
-        };
-        let samples = buffer.size() / layout.bytes_per_sample;
-        let until = running + layout.nanos(samples);
-        let Some((start, end)) = audio_timing.kept(running, until) else {
-            return gst::PadProbeReturn::Drop;
-        };
-        let Some(unpaused) = audio_timing.unpaused(start) else {
-            return gst::PadProbeReturn::Drop;
-        };
-        let kept = if (start, end) == (running, until) {
-            None
+    let encoder = static_pad(&element(pipeline, "encoder")?, "sink")?;
+    let video_timing = Arc::clone(timing);
+    encoder.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        let admitted = info
+            .buffer()
+            .and_then(|buffer| buffer.pts())
+            .is_some_and(|unpaused| video_timing.admit_video(unpaused.nseconds()));
+        if admitted {
+            gst::PadProbeReturn::Ok
         } else {
-            let skipped = layout.samples(start - running) * layout.bytes_per_sample;
-            let length = layout.samples(end - start) * layout.bytes_per_sample;
-            match buffer.copy_region(gst::BufferCopyFlags::all(), skipped..skipped + length) {
-                Ok(part) => Some(part),
-                Err(_) => return gst::PadProbeReturn::Drop,
-            }
+            gst::PadProbeReturn::Drop
+        }
+    });
+    let microphone = static_pad(&element(pipeline, "audio_encoder")?, "sink")?;
+    let audio_timing = Arc::clone(timing);
+    let layout = OnceLock::new();
+    microphone.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+        let Some(layout) = layout.get().or_else(|| {
+            let caps = pad.current_caps()?;
+            let info = gst_audio::AudioInfo::from_caps(&caps).ok()?;
+            layout.set(info).ok();
+            layout.get()
+        }) else {
+            return gst::PadProbeReturn::Drop;
         };
-        if let Some(part) = kept {
-            info.data = Some(gst::PadProbeData::Buffer(part));
+        match cut_audio(info.buffer(), layout, &audio_timing) {
+            Cut::Keep => gst::PadProbeReturn::Ok,
+            Cut::Drop => gst::PadProbeReturn::Drop,
+            Cut::Replace(kept) => {
+                info.data = Some(gst::PadProbeData::Buffer(kept));
+                gst::PadProbeReturn::Ok
+            }
         }
-        if let Some(buffer) = info.buffer_mut() {
-            let buffer = buffer.make_mut();
-            buffer.set_pts(gst::ClockTime::from_nseconds(unpaused));
-            buffer.set_duration(gst::ClockTime::from_nseconds(end - start));
-        }
-        gst::PadProbeReturn::Ok
     });
     Ok(())
 }
 
-/// How raw audio on a pad is laid out, for cutting it on sample boundaries.
-struct AudioLayout {
-    rate: u64,
-    /// Bytes of one sample of every channel.
-    bytes_per_sample: usize,
+/// What becomes of an audio buffer at the cuts.
+enum Cut {
+    Keep,
+    Drop,
+    /// The samples outside the cuts, joined, on the cut timeline.
+    Replace(gst::Buffer),
 }
 
-impl AudioLayout {
-    /// The layout of the audio `pad` carries, from its caps.
-    fn of(pad: &gst::Pad) -> Option<Self> {
-        let caps = pad.current_caps()?;
-        let structure = caps.structure(0)?;
-        let rate = u64::try_from(structure.get::<i32>("rate").ok()?).ok()?;
-        let channels = usize::try_from(structure.get::<i32>("channels").ok()?).ok()?;
-        let width = sample_width(structure.get::<&str>("format").ok()?)?;
-        (rate > 0).then_some(Self {
-            rate,
-            bytes_per_sample: width * channels,
+/// Keeps the samples of `buffer` outside the cuts, on the cut timeline.
+fn cut_audio(buffer: Option<&gst::Buffer>, layout: &gst_audio::AudioInfo, timing: &Timing) -> Cut {
+    let Some(buffer) = buffer else {
+        return Cut::Drop;
+    };
+    let Some(running) = buffer.pts().map(gst::ClockTime::nseconds) else {
+        return Cut::Drop;
+    };
+    if !timing.admit_audio(running) {
+        return Cut::Drop;
+    }
+    let rate = u64::from(layout.rate());
+    let frame = usize::try_from(layout.bpf()).unwrap_or(0);
+    if rate == 0 || frame == 0 {
+        return Cut::Drop;
+    }
+    let samples = buffer.size() / frame;
+    // Sample `index` plays at `running + index / rate`; it is kept when that time is outside
+    // every cut, so a kept stretch starts at the first sample at or after its start.
+    let at = |index: u64| running + index * 1_000_000_000 / rate;
+    let first_at =
+        |time: u64| (u128::from(time - running) * u128::from(rate)).div_ceil(1_000_000_000);
+    let until = at(u64::try_from(samples).unwrap_or(u64::MAX));
+    let ranges: Vec<(usize, usize)> = timing
+        .kept(running, until)
+        .into_iter()
+        .filter_map(|(start, end)| {
+            let first = usize::try_from(first_at(start)).ok()?;
+            let last = usize::try_from(first_at(end)).ok()?.min(samples);
+            (first < last).then_some((first, last))
         })
-    }
-
-    fn nanos(&self, samples: usize) -> u64 {
-        u64::try_from(samples).unwrap_or(u64::MAX) * 1_000_000_000 / self.rate
-    }
-
-    fn samples(&self, nanos: u64) -> usize {
-        usize::try_from(nanos * self.rate / 1_000_000_000).unwrap_or(0)
-    }
-}
-
-/// The bytes of one sample of one channel in a raw audio `format` such as `S16LE`.
-fn sample_width(format: &str) -> Option<usize> {
-    match format {
-        "U8" | "S8" => Some(1),
-        "S16LE" | "S16BE" | "U16LE" | "U16BE" => Some(2),
-        "S24LE" | "S24BE" | "U24LE" | "U24BE" => Some(3),
-        "S32LE" | "S32BE" | "U32LE" | "U32BE" | "S24_32LE" | "S24_32BE" | "F32LE" | "F32BE" => {
-            Some(4)
+        .collect();
+    let Some(&(first, _)) = ranges.first() else {
+        return Cut::Drop;
+    };
+    let Some(unpaused) = timing.unpaused(at(u64::try_from(first).unwrap_or(0))) else {
+        return Cut::Drop;
+    };
+    let kept: usize = ranges.iter().map(|(first, last)| last - first).sum();
+    if ranges == [(0, samples)] {
+        if unpaused == running {
+            return Cut::Keep;
         }
-        "F64LE" | "F64BE" => Some(8),
-        _ => None,
+        let mut copy = buffer.copy();
+        copy.make_mut()
+            .set_pts(gst::ClockTime::from_nseconds(unpaused));
+        return Cut::Replace(copy);
     }
+    let Ok(map) = buffer.map_readable() else {
+        return Cut::Drop;
+    };
+    let mut bytes = Vec::with_capacity(kept * frame);
+    for &(first, last) in &ranges {
+        let Some(samples) = map.get(first * frame..last * frame) else {
+            return Cut::Drop;
+        };
+        bytes.extend_from_slice(samples);
+    }
+    let mut joined = gst::Buffer::from_mut_slice(bytes);
+    let joined_mut = joined.make_mut();
+    joined_mut.set_pts(gst::ClockTime::from_nseconds(unpaused));
+    joined_mut.set_duration(gst::ClockTime::from_nseconds(
+        u64::try_from(kept).unwrap_or(u64::MAX) * 1_000_000_000 / rate,
+    ));
+    Cut::Replace(joined)
 }
 
 /// Posts a message when the screen or the microphone ends its stream on its own.
@@ -486,7 +508,8 @@ fn frame_from_sample(sample: &gst::Sample, timing: &Timing) -> Option<Frame> {
     let width = u32::try_from(structure.get::<i32>("width").ok()?).ok()?;
     let height = u32::try_from(structure.get::<i32>("height").ok()?).ok()?;
     let buffer = sample.buffer_owned()?;
-    let at = timing.position(buffer.pts()?.nseconds())?;
+    // The gate before the frame rate converter already put the frame on the cut timeline.
+    let at = timing.file_position(buffer.pts()?.nseconds())?;
     let pixels = buffer.into_mapped_buffer_readable().ok()?;
     Some(Frame {
         at,

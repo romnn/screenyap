@@ -99,7 +99,7 @@ impl Overlays {
     async fn set_hidden(&self, hidden: bool) -> eyre::Result<()> {
         match self.drawing_extension() {
             Some(extension) => extension.set_hidden(hidden).await,
-            None => self.x11.set_hidden(hidden),
+            None => self.x11.set_hidden(hidden).await,
         }
     }
 

@@ -154,11 +154,11 @@ fn write_png(frame: &Frame, path: &Path) -> Result<(), StillError> {
 /// Watches the frames from `not_before` on and saves the first one it sees that shows the
 /// drawing; the search sees the newest frame each time it looks, so it can skip some.
 ///
-/// It stops at the first cut after `not_before`, where `cut` says the latest cut is: the frames
-/// after it may show other things under the same ink.
+/// It stops at the first of the `cuts` after `not_before`: the frames after a cut may show other
+/// things under the same ink.
 pub async fn find_still(
     mut frames: watch::Receiver<Option<Arc<Frame>>>,
-    cut: watch::Receiver<Option<Duration>>,
+    cuts: watch::Receiver<Vec<Duration>>,
     samples: Vec<Point>,
     not_before: Duration,
     frames_dir: PathBuf,
@@ -166,7 +166,7 @@ pub async fn find_still(
     let deadline = tokio::time::Instant::now() + STILL_TIMEOUT;
     loop {
         let frame = frames.borrow_and_update().clone();
-        let cut = (*cut.borrow()).filter(|&cut| cut >= not_before);
+        let cut = cuts.borrow().iter().copied().find(|&cut| cut >= not_before);
         if let Some(frame) = frame {
             if cut.is_some_and(|cut| frame.at >= cut) {
                 return None;

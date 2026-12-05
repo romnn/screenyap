@@ -14,14 +14,17 @@ Clearing the drawings loses them, and stopping ends the recording.
 - Hiding puts the tool in use away, finishing a stroke in progress, and tool chords do nothing until the drawings show again; hiding makes no moment.
 - Each overlay keeps its drawings while hidden: the X11 overlay unmaps its ink window, the GNOME Shell extension hides its layer (protocol 3), and macOS orders its panel out.
 - The key reaches the daemon through the same ordered channel as the recording keys, and the take carries out the hide.
-- While hidden, the recording pauses: the stretch is cut out of the video and the audio.
-  The capture's timeline owns the cuts: samples inside one are dropped, later ones move back by the time cut before them, and an audio buffer across a cut's edge keeps its samples outside it, so the moments, the stills and the transcript all use the cut timeline.
-  The cut starts before the ink hides and ends after it shows again, so no frame shows it half hidden, and a still search for a drawing before a cut stops at the cut.
+- On Linux, while hidden the recording pauses: the stretch is cut out of the video and the audio.
+  The capture's timeline owns the cuts: samples inside one are dropped and later ones move back by the time cut before them, so the moments, the stills and the transcript all use the cut timeline.
+  Video is cut where the screen's frames enter the frame rate converter, before it can repeat a frame from inside a cut after it, and the stills and the encoder share those frames; audio keeps every sample outside a cut, joining what a cut inside one buffer leaves on either side.
+  The cut starts once the ink is gone, so a drawing that hiding finishes keeps its moment and a failed hide cuts nothing, and it ends shortly after the overlay has painted the ink again, so the frames after it show the ink.
+  A still search for a drawing before a cut stops at that cut.
   The pill's clock stands still while hidden, so it shows the video's time.
   Keeping on recording while hidden instead means leaving out the take's two calls on the capture.
 - macOS keeps recording while hidden until its writer, which appends samples at host-clock times, cuts too ([#26](https://github.com/romnn/screenyap/issues/26)).
 
 ## Consequences
 
-Whatever is said while hidden is not in the recording or its transcript.
+On Linux, whatever is said while hidden is not in the recording or its transcript; on macOS it is.
+The frame or two between the ink going and the cut starting show the screen without it.
 A still searched for a drawing finished just before hiding may find none, which the recording reports as a missing still.

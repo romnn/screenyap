@@ -87,28 +87,33 @@ impl Timing {
         }
     }
 
-    /// The part of the running times `from..until` the file keeps: from the first time outside
-    /// a pause to the next pause, or `None` when all of it is cut.
-    ///
-    /// A pause shorter than a buffer that falls inside it also cuts the rest of the buffer.
+    /// The stretches of the running times `from..until` the file keeps, in order; empty when a
+    /// cut covers all of it.
     #[allow(
         dead_code,
         reason = "only the Linux capture cuts yet; macOS keeps recording while hidden (#26)"
     )]
-    pub fn kept(&self, from: u64, until: u64) -> Option<(u64, u64)> {
-        let pauses = self.pauses.lock();
+    pub fn kept(&self, from: u64, until: u64) -> Vec<(u64, u64)> {
+        let mut kept = Vec::new();
         let mut start = from;
-        for pause in pauses.iter() {
-            if pause.contains(start) {
-                start = pause.until?;
+        for pause in self.pauses.lock().iter() {
+            if pause.from >= until {
+                break;
+            }
+            let end = pause.until.unwrap_or(u64::MAX);
+            if end <= start {
+                continue;
+            }
+            if pause.from > start {
+                kept.push((start, pause.from));
+            }
+            start = end;
+            if start >= until {
+                return kept;
             }
         }
-        let end = pauses
-            .iter()
-            .map(|pause| pause.from)
-            .find(|&from| from > start)
-            .map_or(until, |from| from.min(until));
-        (start < end).then_some((start, end))
+        kept.push((start, until));
+        kept
     }
 
     /// The running time `running` would have without the pauses before it, which is where it
@@ -133,13 +138,13 @@ impl Timing {
         (origin != UNSET).then_some(origin)
     }
 
-    /// Whether a video frame with running time `running` belongs in the file.
-    pub fn admit_video(&self, running: u64) -> bool {
+    /// Whether a video frame belongs in the file, given its running time moved back by the
+    /// cuts before it ([`Timing::unpaused`]).
+    pub fn admit_video(&self, unpaused: u64) -> bool {
         self.video_started.store(true, Ordering::Release);
-        let kept = self.origin().is_some_and(|origin| running >= origin)
-            && self.unpaused(running).is_some();
+        let kept = self.origin().is_some_and(|origin| unpaused >= origin);
         if kept {
-            self.latest.fetch_max(running, Ordering::AcqRel);
+            self.latest.fetch_max(unpaused, Ordering::AcqRel);
         }
         kept
     }
@@ -161,12 +166,18 @@ impl Timing {
         true
     }
 
+    /// The file position of a running time already moved back by the cuts before it; `None`
+    /// before time zero is known and for any time before it.
+    pub fn file_position(&self, unpaused: u64) -> Option<Duration> {
+        unpaused
+            .checked_sub(self.origin()?)
+            .map(Duration::from_nanos)
+    }
+
     /// The file position of running time `running`; `None` before time zero is known, for any
     /// time before it, and inside a pause.
     pub fn position(&self, running: u64) -> Option<Duration> {
-        self.unpaused(running)?
-            .checked_sub(self.origin()?)
-            .map(Duration::from_nanos)
+        self.file_position(self.unpaused(running)?)
     }
 
     /// The file position of clock instant `at` in a pipeline started at `base_time`; `None` for
@@ -189,7 +200,7 @@ impl Timing {
     /// How long the file is: up to the end of its last video frame.
     pub fn duration(&self) -> Duration {
         let frame = Duration::from_secs(1) / FRAMES_PER_SECOND;
-        self.position(self.latest.load(Ordering::Acquire))
+        self.file_position(self.latest.load(Ordering::Acquire))
             .map_or(Duration::ZERO, |last| last + frame)
     }
 }
@@ -250,15 +261,15 @@ mod tests {
         assert!(timing.admit_audio(100));
         assert!(timing.admit_video(150));
 
-        // From 200 to 500 is cut: samples in it are dropped and have no position.
+        // From 200 to 500 is cut: times in it have no place in the file.
         timing.pause(200);
-        assert!(!timing.admit_video(250));
+        assert_eq!(timing.unpaused(250), None);
         assert_eq!(timing.position(300), None);
         timing.resume(500);
 
         // Later times land 300 earlier, and earlier times stay where they were.
-        assert!(timing.admit_video(520));
         assert_eq!(timing.unpaused(520), Some(220));
+        assert!(timing.admit_video(220));
         assert_eq!(timing.position(520), Some(Duration::from_nanos(120)));
         assert_eq!(timing.position(150), Some(Duration::from_nanos(50)));
 
@@ -266,7 +277,8 @@ mod tests {
         timing.pause(600);
         timing.pause(650);
         timing.resume(700);
-        assert!(timing.admit_video(800));
+        assert_eq!(timing.unpaused(800), Some(400));
+        assert!(timing.admit_video(400));
         assert_eq!(timing.position(800), Some(Duration::from_nanos(300)));
         assert_eq!(timing.position(650), None);
         let frame = Duration::from_secs(1) / FRAMES_PER_SECOND;
@@ -286,14 +298,15 @@ mod tests {
         timing.pause(200);
         timing.resume(500);
         // Before, across the start, inside, across the end, and after a pause.
-        assert_eq!(timing.kept(100, 150), Some((100, 150)));
-        assert_eq!(timing.kept(150, 250), Some((150, 200)));
-        assert_eq!(timing.kept(250, 300), None);
-        assert_eq!(timing.kept(450, 550), Some((500, 550)));
-        assert_eq!(timing.kept(600, 650), Some((600, 650)));
+        assert_eq!(timing.kept(100, 150), [(100, 150)]);
+        assert_eq!(timing.kept(150, 250), [(150, 200)]);
+        assert_eq!(timing.kept(250, 300), []);
+        assert_eq!(timing.kept(450, 550), [(500, 550)]);
+        // A pause inside one buffer keeps both ends.
+        assert_eq!(timing.kept(100, 600), [(100, 200), (500, 600)]);
         // A pause that has not ended cuts everything from its start.
         timing.pause(700);
-        assert_eq!(timing.kept(650, 750), Some((650, 700)));
-        assert_eq!(timing.kept(750, 800), None);
+        assert_eq!(timing.kept(650, 750), [(650, 700)]);
+        assert_eq!(timing.kept(750, 800), []);
     }
 }

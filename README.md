@@ -129,7 +129,7 @@ Each drawing is a moment with its time, its place on the screen, its still, and 
 | --- | --- |
 | <kbd>Super</kbd>+<kbd>Alt</kbd>+<kbd>R</kbd> | Start or stop recording a screen |
 | <kbd>Super</kbd>+<kbd>Alt</kbd>+<kbd>W</kbd> | Start or stop recording a window or an area |
-| <kbd>Super</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>H</kbd> | Hide the drawings and the pill and pause the recording, or go on |
+| <kbd>Super</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>H</kbd> | Hide the drawings and the pill and, on Linux, pause the recording; again to go on |
 | Hold <kbd>Ctrl</kbd> and drag | Draw with a pen |
 | Hold <kbd>Ctrl</kbd>+<kbd>Shift</kbd> and drag | Draw a rectangle |
 | Hold <kbd>Ctrl</kbd>+<kbd>Alt</kbd> and drag | Erase |
