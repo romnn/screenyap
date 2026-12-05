@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use color_eyre::eyre::{self, OptionExt as _};
 use futures_util::StreamExt as _;
-use tokio::sync::Mutex;
+use parking_lot::Mutex;
 
 /// The action a notification service invokes when the notification itself is clicked.
 const CLICKED: &str = "default";
@@ -42,8 +42,10 @@ struct Clickable {
 #[derive(Debug)]
 pub struct Notifier {
     notifications: zbus::Proxy<'static>,
-    /// Held by [`Notifier::send`] until a notification is registered, so the listener handles
-    /// no click on it before.
+    /// The notifications that open a folder, registered as soon as the service answers.
+    ///
+    /// A click handled before its notification is registered, in the moment after the service
+    /// answers, opens nothing.
     clickable: Arc<Mutex<HashMap<NotificationId, Clickable>>>,
 }
 
@@ -68,7 +70,7 @@ impl Notifier {
             let clickable = Arc::clone(&clickable);
             async move {
                 while let Some(Ok(signal)) = signals.next().await {
-                    let opens = handle(&signal, &mut *clickable.lock().await);
+                    let opens = handle(&signal, &mut clickable.lock());
                     if let Some((folder, token)) = opens {
                         // Opening runs apart, so a slow file manager holds up no later click.
                         tokio::spawn(open(file_manager.clone(), folder, token));
@@ -95,7 +97,6 @@ impl Notifier {
             None => Vec::new(),
         };
         let hints: HashMap<&str, zbus::Variant<'_>> = HashMap::new();
-        let mut clickable = self.clickable.lock().await;
         let reply = self
             .notifications
             .call_method(
@@ -121,7 +122,7 @@ impl Notifier {
                 .to_string();
             // A relative folder would not survive the trip through a file URI.
             let folder = std::path::absolute(folder)?;
-            clickable.insert(
+            self.clickable.lock().insert(
                 (server, number),
                 Clickable {
                     folder,
