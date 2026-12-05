@@ -18,6 +18,7 @@ use x11rb::rust_connection::RustConnection;
 use super::Command;
 use super::desktop;
 use super::ink;
+use super::pill::Pill;
 use super::setup::{OVERHANG, Setup, overhung};
 use crate::clock::MonotonicTime;
 use crate::drawing::stroke::Stroke;
@@ -78,6 +79,8 @@ pub(super) struct State {
     /// Areas of the ink window to repaint once the queued events are handled.
     pub(super) damage: Vec<Rect>,
     pub(super) clipboard: Option<Vec<u8>>,
+    /// The recording pill, while a recording shows one.
+    pub(super) pill: Option<Pill>,
 }
 
 impl State {
@@ -100,6 +103,7 @@ impl State {
             scale: 1.0,
             damage: Vec::new(),
             clipboard: None,
+            pill: None,
         }
     }
 
@@ -181,7 +185,7 @@ impl State {
     fn command(&mut self, command: Command) -> eyre::Result<()> {
         let windows = self.setup.windows;
         match command {
-            Command::Begin { scale } => {
+            Command::Begin { scale, recorded } => {
                 if !self.blended()? {
                     // The capture of this take ends on the change, and the take with it.
                     tracing::warn!("no compositing manager runs; the overlay stays hidden");
@@ -195,15 +199,24 @@ impl State {
                     tool: None,
                     drag: None,
                 };
+                self.pill = Pill::new(recorded, scale);
+                self.damage
+                    .extend(self.pill.as_ref().and_then(Pill::bounds));
                 self.connection.map_window(windows.ink)?;
                 self.raise(windows.ink)?;
             }
             Command::End => {
                 self.strokes.clear();
                 self.damage.clear();
+                self.pill = None;
                 self.mode = Mode::Hidden;
                 self.connection.unmap_window(windows.catch)?;
                 self.connection.unmap_window(windows.ink)?;
+            }
+            Command::Tick => {
+                if let Some(changed) = self.pill.as_mut().and_then(Pill::tick) {
+                    self.damage.push(changed);
+                }
             }
             Command::SetTool { tool, finished } => {
                 let drawing = self.set_tool(tool)?;
@@ -307,6 +320,9 @@ impl State {
                 // The window's transparent background replaces everything, without a repaint.
                 self.connection
                     .clear_area(false, self.setup.windows.ink, 0, 0, 0, 0)?;
+                // Clearing took the pill with the drawings.
+                self.damage
+                    .extend(self.pill.as_ref().and_then(Pill::bounds));
             }
             Mode::Selecting { from, to, .. } if button == PRIMARY_BUTTON => {
                 *from = Some(point);

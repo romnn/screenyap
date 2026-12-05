@@ -16,6 +16,7 @@ mod clipboard;
 mod desktop;
 mod ink;
 mod paint;
+mod pill;
 mod setup;
 mod state;
 
@@ -59,8 +60,11 @@ impl std::fmt::Debug for Overlay {
 
 /// What the overlay thread is asked to do.
 enum Command {
-    /// Shows the ink window for a recording, with `scale` overlay pixels per logical pixel.
-    Begin { scale: f64 },
+    /// Shows the ink window for a recording of `recorded`, with `scale` overlay pixels per
+    /// logical pixel, and the recording pill at the bottom of that area.
+    Begin { scale: f64, recorded: Rect },
+    /// Updates the time on the recording pill.
+    Tick,
     /// Hides the ink window and forgets every drawing.
     End,
     /// Activates `tool`, or returns the pointer to the apps with `None`.
@@ -136,9 +140,15 @@ impl Overlay {
         }
     }
 
-    /// Shows the overlay for a recording, with `scale` overlay pixels per logical pixel.
-    pub fn begin(&self, scale: f64) -> eyre::Result<()> {
-        self.send(Command::Begin { scale })
+    /// Shows the overlay for a recording of `recorded`, in the overlay's pixels, with `scale`
+    /// overlay pixels per logical pixel, and the recording pill at the bottom of that area.
+    pub fn begin(&self, scale: f64, recorded: Rect) -> eyre::Result<()> {
+        self.send(Command::Begin { scale, recorded })
+    }
+
+    /// Updates the time on the recording pill, repainting it when the shown second changed.
+    pub fn tick(&self) -> eyre::Result<()> {
+        self.send(Command::Tick)
     }
 
     /// Removes the overlay and every drawing on it.

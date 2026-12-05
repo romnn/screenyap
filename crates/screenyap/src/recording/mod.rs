@@ -28,6 +28,8 @@ pub struct ActiveRecording {
     drawings: Vec<PendingDrawing>,
     /// Whether a chime marks the stop.
     sounds: bool,
+    /// Whether the overlay shows the recording pill, which the capture records.
+    recording_pill: bool,
 }
 
 /// A drawing whose still image may still be searched for.
@@ -86,13 +88,16 @@ impl ActiveRecording {
                 return Err(err);
             }
         };
-        if let Err(err) = desktop.begin_overlay(&capture).await {
-            capture
-                .stop()
-                .await
-                .inspect_err(|err| tracing::warn!(?err, "failed to stop the capture"))?;
-            return Err(err.wrap_err("failed to show the drawing overlay"));
-        }
+        let recording_pill = match desktop.begin_overlay(&capture).await {
+            Ok(recording_pill) => recording_pill,
+            Err(err) => {
+                capture
+                    .stop()
+                    .await
+                    .inspect_err(|err| tracing::warn!(?err, "failed to stop the capture"))?;
+                return Err(err.wrap_err("failed to show the drawing overlay"));
+            }
+        };
         tracing::info!(folder = %folder.display(), ?kind, "recording started");
         Ok(Some(Self {
             folder,
@@ -101,6 +106,7 @@ impl ActiveRecording {
             capture,
             drawings: Vec::new(),
             sounds,
+            recording_pill,
         }))
     }
 
@@ -161,6 +167,7 @@ impl ActiveRecording {
             capture,
             drawings,
             sounds,
+            recording_pill,
         } = self;
         // Each search gives up STILL_TIMEOUT after its drawing, so this wait is bounded, and the
         // last drawing's frame is recorded before the capture stops.
@@ -194,6 +201,7 @@ impl ActiveRecording {
             video,
             summary,
             moments,
+            recording_pill,
         }
     }
 }
@@ -207,6 +215,7 @@ pub struct StoppedRecording {
     video: VideoSize,
     summary: eyre::Result<CaptureSummary>,
     moments: Vec<DrawMoment>,
+    recording_pill: bool,
 }
 
 impl StoppedRecording {
@@ -223,6 +232,7 @@ impl StoppedRecording {
             video,
             summary,
             moments,
+            recording_pill,
         } = self;
         let summary =
             summary.wrap_err_with(|| format!("the video in {} is not usable", folder.display()))?;
@@ -238,6 +248,7 @@ impl StoppedRecording {
             source,
             transcript,
             moments,
+            shows_pill: recording_pill,
         }
         .render();
         let path = folder.join(arec::DOCUMENT_FILE);

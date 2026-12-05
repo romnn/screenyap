@@ -36,6 +36,8 @@ pub struct Recording {
     pub source: Source,
     pub transcript: TranscriptOutcome,
     pub moments: Vec<DrawMoment>,
+    /// Whether screenyap's recording pill shows in the video and the stills.
+    pub shows_pill: bool,
 }
 
 /// The video file's format.
@@ -95,6 +97,9 @@ struct MomentJson<'a> {
     /// `[x, y, width, height]` as fractions of the frame.
     bbox: [f64; 4],
 }
+
+/// What the guidance says about the recording pill when the video shows it.
+const PILL_NOTE: &str = "\nThe red dot and timer in a dark pill at the bottom center are screenyap's recording indicator, not part of the interface; ignore them when judging the screen.";
 
 impl Recording {
     /// Whether everything was captured and processed.
@@ -202,7 +207,7 @@ impl Recording {
                 Resolve relative paths against this document's directory.
                 Every moment is a drawing the speaker made on purpose, with a pen stroke or a rectangle, to point at something on screen.
                 A moment's frame is the first frame captured after the drawing was finished in which the drawing's color shows along most of its path; it is a candidate, so check that it shows the drawing.
-                Captions quote the transcript around the drawing; they do not describe the picture, so verify anything visual in the image itself.
+                Captions quote the transcript around the drawing; they do not describe the picture, so verify anything visual in the image itself.{pill}
 
                 ## How to use this recording
 
@@ -215,6 +220,7 @@ impl Recording {
 
             ",
                 at = seconds(example),
+                pill = if self.shows_pill { PILL_NOTE } else { "" },
             }
         ));
     }
@@ -370,6 +376,7 @@ mod tests {
             source: Source::Part {
                 window_title: Some("Settings — Firefox".to_owned()),
             },
+            shows_pill: false,
             transcript,
             moments: vec![
                 DrawMoment {
@@ -479,6 +486,18 @@ mod tests {
         );
         assert!(document.contains("- The drawing finished at 00:00:21.000 has no frame"));
         assert!(document.contains("- Status: Partial"));
+    }
+
+    /// The agent learns about the recording pill only when the video shows it.
+    #[test]
+    fn the_guidance_names_the_recording_pill_only_when_it_shows() {
+        let mut shown = recording(transcribed());
+        assert!(!shown.render().contains("recording indicator"));
+        shown.shows_pill = true;
+        assert!(shown.render().contains(
+            "The red dot and timer in a dark pill at the bottom center are screenyap's recording \
+             indicator"
+        ));
     }
 
     #[test]
