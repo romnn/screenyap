@@ -113,23 +113,16 @@ impl Capture {
     /// or the microphone delivers nothing in time.
     pub async fn start(request: CaptureRequest, pointer: Point) -> eyre::Result<Self> {
         let started = Self::launch(request, pointer).await;
-        // The pill shows once the capture runs, and goes when it does not start.
-        let running = started.is_ok();
-        let shown = app::on_main(move |_| {
-            if running {
-                pill::reveal();
-            } else {
-                pill::hide();
-            }
-        })
-        .await;
-        if let Err(err) = shown {
-            tracing::debug!(?err, "failed to show or hide the recording pill");
+        if started.is_err()
+            && let Err(err) = app::on_main(|_| pill::hide()).await
+        {
+            tracing::debug!(?err, "failed to hide the recording pill");
         }
         started
     }
 
-    /// Starts the capture, with the recording pill prepared and left out of it.
+    /// Starts the capture, with the recording pill prepared and left out of it; the overlay
+    /// shows the pill.
     async fn launch(request: CaptureRequest, pointer: Point) -> eyre::Result<Self> {
         let all = displays::all();
         let monitors: Vec<Rect> = all.iter().map(|display| display.bounds).collect();
@@ -294,6 +287,10 @@ impl Capture {
     ///
     /// Returns an error when the writer fails to finish the file.
     pub async fn stop(self) -> eyre::Result<CaptureSummary> {
+        // A take whose overlay never showed still has the pill prepared.
+        if let Err(err) = app::on_main(|_| pill::hide()).await {
+            tracing::debug!(?err, "failed to hide the recording pill");
+        }
         let Self {
             stream,
             queue,
@@ -905,6 +902,23 @@ impl Writing {
     }
 }
 
+/// Whether `window` is this process's window numbered `number`.
+#[expect(
+    unsafe_code,
+    reason = "reading a listed window's ID and owner are calls objc2 marks unsafe"
+)]
+fn is_own_window(window: &SCWindow, number: isize) -> bool {
+    // SAFETY: reading a listed window's ID and its owner's process ID have no preconditions.
+    let (id, owner) = unsafe {
+        (
+            window.windowID(),
+            window.owningApplication().map(|app| app.processID()),
+        )
+    };
+    isize::try_from(id).is_ok_and(|id| id == number)
+        && owner.and_then(|pid| u32::try_from(pid).ok()) == Some(std::process::id())
+}
+
 /// Prepares the recording pill over `region`, on a display with `scale` pixels per point, and
 /// lists `display` and the pill's window for the capture, which leaves the pill out.
 async fn prepare_content(
@@ -956,10 +970,9 @@ fn request_content(
                         .map(|display| SharedContent {
                             display,
                             pill: pill.and_then(|number| {
-                                unsafe { content.windows() }.iter().find(|window| {
-                                    i64::from(unsafe { window.windowID() })
-                                        == i64::try_from(number).unwrap_or(-1)
-                                })
+                                unsafe { content.windows() }
+                                    .iter()
+                                    .find(|window| is_own_window(window, number))
                             }),
                         });
                     shared.ok_or_else(|| eyre::eyre!("the display to record is not shareable"))

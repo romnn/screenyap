@@ -83,6 +83,8 @@ impl Desktop {
             let shown = overlay::begin(main, display, drawings);
             if shown {
                 routing.lock().arm(display.bounds);
+                // The capture already leaves the pill out, so it can show now.
+                pill::reveal();
             }
             shown
         })

@@ -17,7 +17,7 @@ An indicator on screen tells the user, but on Linux the capture records the scre
   An area too narrow for the pill with a time of an hour or more goes without it, so it never outgrows the area.
 - Its dot is a warm red with no blue, which the still search does not take for the ink's pink, and its dark capsule keeps it apart from the screen below.
 - `recording.arec` tells the agent that the pill is screenyap's indicator, only for a take whose video shows it, which on macOS none does.
-- macOS draws the same pill into a click-through panel of its own, which the capture's content filter excludes, so it is in neither the video nor the stills; the panel is listed with ScreenCaptureKit before the stream starts and shows once it runs, and a pill ScreenCaptureKit does not list stays hidden.
+- macOS draws the same pill into a click-through panel of its own, which the capture's content filter excludes, so it is in neither the video nor the stills; the panel goes on screen still empty before the stream starts, so ScreenCaptureKit lists it as screenyap's own window, and the pill is drawn into it once the overlay shows; a pill ScreenCaptureKit does not list stays hidden.
 
 ## Consequences
 

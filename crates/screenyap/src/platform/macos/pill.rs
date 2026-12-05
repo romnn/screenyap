@@ -11,10 +11,11 @@ use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{NSColor, NSPanel};
-use objc2_core_foundation::{CFRetained, CFType};
+use objc2_core_foundation::{CFRetained, CFType, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImage, CGImageAlphaInfo,
 };
+use objc2_quartz_core::CALayer;
 use tiny_skia::Pixmap;
 
 use super::displays;
@@ -28,6 +29,8 @@ const TICK: Duration = Duration::from_millis(250);
 /// The pill of the current take and its panel.
 struct Shown {
     panel: Retained<NSPanel>,
+    /// The layer showing the pill, which the panel's own AppKit layer holds.
+    image: Retained<CALayer>,
     pill: Pill,
     /// Pixels per point on the recorded display; the pill is drawn in pixels.
     scale: f64,
@@ -41,8 +44,9 @@ thread_local! {
 }
 
 /// Builds the pill for a recording of `recorded`, in global points, on a display with `scale`
-/// pixels per point, without showing it; returns the panel's window number, which the capture
-/// leaves out, or `None` when the area is too small to hold the pill.
+/// pixels per point, and puts its panel on screen still empty, so ScreenCaptureKit lists it;
+/// returns the panel's window number, which the capture leaves out, or `None` when the area is
+/// too small to hold the pill.
 pub fn prepare(main: MainThreadMarker, recorded: Rect, scale: f64) -> Option<isize> {
     hide();
     let in_pixels = Rect {
@@ -54,28 +58,33 @@ pub fn prepare(main: MainThreadMarker, recorded: Rect, scale: f64) -> Option<isi
     let pill = Pill::new(in_pixels, scale)?;
     let panel = make_panel(main);
     panel.setBackgroundColor(Some(&NSColor::clearColor()));
-    panel.contentView()?.setWantsLayer(true);
+    let view = panel.contentView()?;
+    view.setWantsLayer(true);
+    // AppKit owns the view's layer, so the pill goes on a layer of its own.
+    let image = CALayer::new();
+    view.layer()?.addSublayer(&image);
     let take = TAKES.get() + 1;
     TAKES.set(take);
     let shown = Shown {
         panel,
+        image,
         pill,
         scale,
         take,
     };
-    shown.draw();
+    shown.place();
+    shown.panel.orderFrontRegardless();
     let number = shown.panel.windowNumber();
     SHOWN.set(Some(shown));
     Some(number)
 }
 
-/// Shows the prepared pill, counting from now.
+/// Draws the prepared pill, counting from now, once the capture leaves it out.
 pub fn reveal() {
     let take = SHOWN.with_borrow_mut(|shown| {
         let shown = shown.as_mut()?;
         shown.pill.restart();
         shown.draw();
-        shown.panel.orderFrontRegardless();
         Some(shown.take)
     });
     if let Some(take) = take {
@@ -115,17 +124,9 @@ fn schedule_tick(take: u64) {
 }
 
 impl Shown {
-    /// Draws the pill into the panel's layer and fits the panel around it.
-    #[expect(
-        unsafe_code,
-        reason = "setting a layer's contents is a call objc2 marks unsafe"
-    )]
-    fn draw(&self) {
+    /// Fits the panel and its layer around the pill.
+    fn place(&self) {
         let bounds = self.pill.bounds();
-        let Some(image) = image(&self.pill, bounds) else {
-            tracing::debug!("failed to draw the recording pill");
-            return;
-        };
         let in_points = Rect {
             x: bounds.x / self.scale,
             y: bounds.y / self.scale,
@@ -134,12 +135,26 @@ impl Shown {
         };
         self.panel
             .setFrame_display(displays::to_appkit(in_points), true);
-        let Some(layer) = self.panel.contentView().and_then(|view| view.layer()) else {
+        self.image.setFrame(CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(in_points.width, in_points.height),
+        ));
+    }
+
+    /// Draws the pill into its layer.
+    #[expect(
+        unsafe_code,
+        reason = "setting a layer's contents is a call objc2 marks unsafe"
+    )]
+    fn draw(&self) {
+        self.place();
+        let Some(image) = image(&self.pill, self.pill.bounds()) else {
+            tracing::debug!("failed to draw the recording pill");
             return;
         };
         let contents: &CFType = &image;
         // SAFETY: a layer's contents may be a CGImage, which the layer retains.
-        unsafe { layer.setContents(Some(contents.as_ref())) };
+        unsafe { self.image.setContents(Some(contents.as_ref())) };
     }
 }
 
