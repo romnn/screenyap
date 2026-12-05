@@ -20,7 +20,7 @@ const OUTLINE_WIDTH: u16 = 3;
 
 impl State {
     /// Repaints the damaged areas of the ink window from the drawings.
-    #[tracing::instrument(skip_all, fields(rects = self.damage.len(), pixels))]
+    #[tracing::instrument(level = "debug", skip_all, fields(rects = self.damage.len(), pixels))]
     pub(super) fn repaint(&mut self) -> eyre::Result<()> {
         if self.damage.is_empty() {
             return Ok(());

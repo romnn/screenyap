@@ -26,7 +26,9 @@ where
     let Some(path) = path else {
         return Ok((None, Recording(None)));
     };
-    let file = File::create(path)
+    // A new file only, so a launch that fails, such as a second daemon, never empties a trace
+    // another run is writing.
+    let file = File::create_new(path)
         .wrap_err_with(|| format!("failed to create the trace {}", path.display()))?;
     let layer = PerfettoLayer::new(Mutex::new(BufWriter::new(file))).with_debug_annotations(true);
     let finish = layer.finish_handle();

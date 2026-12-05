@@ -160,9 +160,9 @@ pub(super) fn description(source: &str, video: &Path) -> String {
     // text into blocks, so `vbv-buf-capacity=0` switches the cap off.
     // Its default keyframe interval, 10 seconds at 60 frames per second, keeps a still screen
     // cheap; the stills come from the frames before encoding and do not depend on it.
-    // Four threads: with `zerolatency`, the default starts one thread per core and wakes them all
-    // every frame, which on a 48-core machine took 2.7 times the CPU of four threads and encoded
-    // slower, starving XWayland and the compositor that draw the ink.
+    // Four threads: with `zerolatency`, the default wakes about two dozen slice threads every
+    // frame at 2560×1440, which on a 48-core machine took 2.7 times the CPU of four threads and
+    // encoded slower, starving XWayland and the compositor that draw the ink.
     format!(
         "{source} \
          ! videocrop name=crop \
