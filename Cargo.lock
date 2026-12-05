@@ -2636,6 +2636,7 @@ dependencies = [
  "tracing-perfetto",
  "tracing-subscriber",
  "ttf-parser",
+ "url",
  "x11rb",
  "zbus",
 ]
