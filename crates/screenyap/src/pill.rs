@@ -1,5 +1,5 @@
 //! The recording pill: a small dark capsule with a red dot and the elapsed time, at the bottom
-//! center of the recorded area, painted into the ink window under the drawings.
+//! center of the recorded area, as the X11 overlay and macOS draw it.
 //!
 //! Its colors keep it apart from the ink: the dot is a warm red with no blue, which the still
 //! search does not take for the ink's pink, and the capsule's dark fill separates it from the
@@ -15,7 +15,7 @@ use crate::geometry::{Point, Rect};
 
 /// The digits and the colon of the Inter font in its semibold weight, under the SIL Open Font
 /// License (`assets/LICENSE-Inter.txt`).
-static FONT: &[u8] = include_bytes!("../../../../assets/Inter-SemiBold-digits.ttf");
+static FONT: &[u8] = include_bytes!("../assets/Inter-SemiBold-digits.ttf");
 
 /// The font, or `None` when it does not parse, which leaves the pill out.
 static FACE: LazyLock<Option<Face<'static>>> = LazyLock::new(|| Face::parse(FONT, 0).ok());
@@ -38,7 +38,7 @@ const DOT_COLOR: [u8; 4] = [255, 56, 0, 255];
 const TEXT_COLOR: [u8; 4] = [242, 242, 247, 255];
 
 /// The pill of one recording.
-pub(super) struct Pill {
+pub(crate) struct Pill {
     face: &'static Face<'static>,
     /// The recorded area, in the overlay's pixels.
     recorded: Rect,
@@ -54,7 +54,7 @@ pub(super) struct Pill {
 impl Pill {
     /// The pill of a recording of `recorded` that starts now, or `None` when the font does not
     /// load or the area is too small to hold it with the widest time below ten hours.
-    pub(super) fn new(recorded: Rect, scale: f64) -> Option<Self> {
+    pub(crate) fn new(recorded: Rect, scale: f64) -> Option<Self> {
         let pill = Self {
             face: FACE.as_ref()?,
             recorded,
@@ -68,9 +68,16 @@ impl Pill {
         fits.then_some(pill)
     }
 
+    /// Counts from now again, for a pill prepared before its recording showed it.
+    pub(crate) fn restart(&mut self) {
+        self.started = Instant::now();
+        self.paused = None;
+        self.label = label(Duration::ZERO);
+    }
+
     /// Stops the clock while the recording is cut, or starts it again where it stopped, so the
     /// pill shows the video's time.
-    pub(super) fn set_paused(&mut self, paused: bool) {
+    pub(crate) fn set_paused(&mut self, paused: bool) {
         match (paused, self.paused) {
             (true, None) => self.paused = Some(Instant::now()),
             (false, Some(since)) => {
@@ -83,7 +90,7 @@ impl Pill {
 
     /// Updates the time shown and returns the area to repaint when it changed: the old and the
     /// new bounds, which differ when the time gains a digit.
-    pub(super) fn tick(&mut self) -> Option<Rect> {
+    pub(crate) fn tick(&mut self) -> Option<Rect> {
         if self.paused.is_some() {
             return None;
         }
@@ -108,7 +115,7 @@ impl Pill {
     }
 
     /// The pill's area in the overlay's pixels, its edge included.
-    pub(super) fn bounds(&self) -> Rect {
+    pub(crate) fn bounds(&self) -> Rect {
         let height = HEIGHT * self.scale;
         let width = self.width(&self.label);
         Rect {
@@ -125,7 +132,7 @@ impl Pill {
     }
 
     /// Draws the pill onto `pixmap`, whose top left corner is at `origin`.
-    pub(super) fn render(&self, pixmap: &mut Pixmap, origin: Point) {
+    pub(crate) fn render(&self, pixmap: &mut Pixmap, origin: Point) {
         let face = self.face;
         let bounds = self.bounds();
         let local = |x: f64, y: f64| (to_f32(x - origin.x), to_f32(y - origin.y));

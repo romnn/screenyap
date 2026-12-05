@@ -7,6 +7,7 @@ mod clock;
 mod displays;
 mod input;
 mod overlay;
+mod pill;
 mod setup;
 mod sound;
 mod system;
@@ -68,7 +69,7 @@ impl Desktop {
     }
 
     /// Shows the overlay over the recorded display and arms drawing, and says whether it shows a
-    /// recording pill the capture records, which macOS does not yet.
+    /// recording pill the capture records, which on macOS it never does.
     ///
     /// # Errors
     ///
@@ -87,7 +88,7 @@ impl Desktop {
         })
         .await?;
         eyre::ensure!(shown, "the overlay could not be shown");
-        // No recording pill yet on macOS.
+        // The capture leaves the recording pill out, so the video shows none.
         Ok(false)
     }
 
@@ -144,7 +145,8 @@ impl Desktop {
     /// Returns an error when AppKit's loop has stopped.
     pub async fn end_drawing(&self) -> eyre::Result<()> {
         self.routing.lock().disarm();
-        app::on_main(|_| ()).await
+        // The recording pill goes with the stop, and the drawings stay for the last stills.
+        app::on_main(|_| pill::hide()).await
     }
 
     /// What a window recording records: the frontmost app's focused window, or else an area the

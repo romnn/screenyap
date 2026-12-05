@@ -16,7 +16,6 @@ mod clipboard;
 mod desktop;
 mod ink;
 mod paint;
-mod pill;
 mod setup;
 mod state;
 
@@ -32,8 +31,8 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::drawing::{FinishedDrawing, Tool};
 use crate::geometry::{Point, Rect};
+use crate::pill::Pill;
 use crate::platform::WindowInfo;
-use pill::Pill;
 use setup::Setup;
 use state::State;
 

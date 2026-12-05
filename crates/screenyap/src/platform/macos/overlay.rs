@@ -249,7 +249,7 @@ fn show(main: MainThreadMarker, display: Display, mode: Mode, dim: Option<CGFloa
     unsafe_code,
     reason = "turning off a window's release on close is a call objc2 marks unsafe"
 )]
-fn make_panel(main: MainThreadMarker) -> Retained<NSPanel> {
+pub(super) fn make_panel(main: MainThreadMarker) -> Retained<NSPanel> {
     let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
     let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
         main.alloc::<NSPanel>(),
