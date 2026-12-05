@@ -195,7 +195,13 @@ impl Desktop {
     /// # Errors
     ///
     /// Returns an error when `osascript` fails.
-    pub async fn notify(&self, summary: &str, body: &str) -> eyre::Result<()> {
+    pub async fn notify(
+        &self,
+        summary: &str,
+        body: &str,
+        _folder: Option<&std::path::Path>,
+    ) -> eyre::Result<()> {
+        // A notification shown through osascript cannot react to a click.
         system::notify(summary, body).await
     }
 }

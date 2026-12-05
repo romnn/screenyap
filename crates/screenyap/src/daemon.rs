@@ -197,7 +197,7 @@ async fn hand_over(desktop: &Desktop, folder: &Path) {
             format!("Saved to {path}; copying it to the clipboard failed.")
         }
     };
-    notify(desktop, "Recording ready", &body).await;
+    notify_opening(desktop, "Recording ready", &body, Some(folder)).await;
     tracing::info!(folder = %path, "recording ready");
 }
 
@@ -207,7 +207,12 @@ async fn report_start_failure(desktop: &Desktop, err: &eyre::Report) {
 }
 
 async fn notify(desktop: &Desktop, summary: &str, body: &str) {
-    if let Err(err) = desktop.notify(summary, body).await {
+    notify_opening(desktop, summary, body, None).await;
+}
+
+/// Shows a notification that opens `folder` when it is clicked, where the desktop allows.
+async fn notify_opening(desktop: &Desktop, summary: &str, body: &str, folder: Option<&Path>) {
+    if let Err(err) = desktop.notify(summary, body, folder).await {
         tracing::debug!(?err, "failed to notify");
     }
 }
