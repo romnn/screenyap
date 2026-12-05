@@ -183,33 +183,30 @@ url = "https://github.com/romnn/cargo-feature-combinations/releases/download/v0.
 url_api = "https://api.github.com/repos/romnn/cargo-feature-combinations/releases/assets/761373192"
 
 [[tools."github:romnn/cooldown"]]
-version = "0.1.0"
+version = "0.1.1"
 backend = "github:romnn/cooldown"
 specifiers = ["latest"]
 
 [tools."github:romnn/cooldown"."platforms.linux-arm64"]
-checksum = "sha256:1713fdef774685f58e2f4ca5ae9b3a70816448ba76047b351ee6989d077b5afa"
-checksum_source = "mise-versions"
-url = "https://github.com/romnn/cooldown/releases/download/v0.1.0/cooldown_0.1.0_linux_arm64.tar.gz"
-url_api = "https://api.github.com/repos/romnn/cooldown/releases/assets/825295085"
+checksum = "sha256:08f8525c43d6186dc301d20cbd7ea3cc886e14ed287886316acb1b1c72a700a7"
+url = "https://github.com/romnn/cooldown/releases/download/v0.1.1/cooldown_0.1.1_linux_arm64.tar.gz"
+url_api = "https://api.github.com/repos/romnn/cooldown/releases/assets/830252780"
 
 [tools."github:romnn/cooldown"."platforms.linux-x64"]
-checksum = "sha256:61ef03f1734d8ab43607989de24c36f6e9b0a795f91a716194a35fb8499600b6"
+checksum = "sha256:f955be90dd97ac5315533868a548d1b70c5ce0c6797b33f44d0a7a80b342cc65"
 checksum_source = "mise-versions"
-url = "https://github.com/romnn/cooldown/releases/download/v0.1.0/cooldown_0.1.0_linux_amd64.tar.gz"
-url_api = "https://api.github.com/repos/romnn/cooldown/releases/assets/825295084"
+url = "https://github.com/romnn/cooldown/releases/download/v0.1.1/cooldown_0.1.1_linux_amd64.tar.gz"
+url_api = "https://api.github.com/repos/romnn/cooldown/releases/assets/830252866"
 
 [tools."github:romnn/cooldown"."platforms.macos-arm64"]
-checksum = "sha256:ed6e7083eba77bf001e86a6277673a721fab435bc97d37ff420523312b705fa1"
-checksum_source = "mise-versions"
-url = "https://github.com/romnn/cooldown/releases/download/v0.1.0/cooldown_0.1.0_darwin_arm64.tar.gz"
-url_api = "https://api.github.com/repos/romnn/cooldown/releases/assets/825295136"
+checksum = "sha256:1d4b68bfceada0a396b62d6ce5bfb44ac1f43eefafa1a246363e6fac166c0d3b"
+url = "https://github.com/romnn/cooldown/releases/download/v0.1.1/cooldown_0.1.1_darwin_arm64.tar.gz"
+url_api = "https://api.github.com/repos/romnn/cooldown/releases/assets/830252784"
 
 [tools."github:romnn/cooldown"."platforms.macos-x64"]
-checksum = "sha256:3ef5e5a22c7a5b79e1efe78f2a87711625c1a8279fc48b0da8da8f7f9e13dc61"
-checksum_source = "mise-versions"
-url = "https://github.com/romnn/cooldown/releases/download/v0.1.0/cooldown_0.1.0_darwin_amd64.tar.gz"
-url_api = "https://api.github.com/repos/romnn/cooldown/releases/assets/825295081"
+checksum = "sha256:e3ac46dc6c475bb60f472f5cb108115cd8032963b2737892c38f5a816c3b974e"
+url = "https://github.com/romnn/cooldown/releases/download/v0.1.1/cooldown_0.1.1_darwin_amd64.tar.gz"
+url_api = "https://api.github.com/repos/romnn/cooldown/releases/assets/830252783"
 
 [[tools."github:rust-cross/cargo-zigbuild"]]
 version = "0.24.1"
