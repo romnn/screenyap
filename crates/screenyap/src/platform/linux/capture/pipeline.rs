@@ -155,6 +155,11 @@ pub(super) fn description(source: &str, video: &Path) -> String {
         "voaacenc"
     };
     let video = video.display().to_string().replace('"', "\\\"");
+    // `x264enc` runs at constant quality, quantizer 20, which keeps text sharp.
+    // In that mode it also caps the rate at its `bitrate`, 2 Mbit/s unless set, which turns moving
+    // text into blocks, so `vbv-buf-capacity=0` switches the cap off.
+    // Its default keyframe interval, 10 seconds at 60 frames per second, keeps a still screen
+    // cheap; the stills come from the frames before encoding and do not depend on it.
     format!(
         "{source} \
          ! videocrop name=crop \
@@ -166,8 +171,8 @@ pub(super) fn description(source: &str, video: &Path) -> String {
              ! appsink name=frames max-buffers=1 drop=true sync=false \
          split. ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=3000000000 \
              ! videoconvert n-threads=4 ! video/x-raw,format=I420 \
-             ! x264enc name=encoder tune=zerolatency speed-preset=veryfast pass=qual quantizer=23 \
-                 key-int-max={FRAMES_PER_SECOND} \
+             ! x264enc name=encoder tune=zerolatency speed-preset=veryfast pass=qual quantizer=20 \
+                 vbv-buf-capacity=0 \
              ! video/x-h264,profile=high ! h264parse ! queue ! mux. \
          pulsesrc name=mic do-timestamp=true ! audioconvert ! audioresample \
              ! audio/x-raw,rate=48000,channels=1 \
