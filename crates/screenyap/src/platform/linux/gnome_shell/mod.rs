@@ -16,9 +16,19 @@ use crate::drawing::{FinishedDrawing, INK, Shape, Tool};
 use crate::geometry::{Point, Rect};
 use crate::platform::WindowInfo;
 
-/// The D-Bus interface version this build drives; matches `PROTOCOL_VERSION` in
-/// `extension/service.js`.
-const PROTOCOL_VERSION: u32 = 3;
+/// The oldest version of the extension's interface, `PROTOCOL_VERSION` in
+/// `extension/service.js`, that can draw a take: 3 only added `SetHidden`, so until the next
+/// login loads the update an extension at 2 draws, and only the hide key fails.
+const OLDEST_DRAWING_VERSION: u32 = 2;
+
+/// Why the extension cannot draw a take.
+#[derive(Debug, Clone, Copy)]
+pub enum Unavailable {
+    /// GNOME Shell does not run it now: it was installed after the login, or it is disabled.
+    NotRunning,
+    /// GNOME Shell runs a copy too old to draw until the next login loads the update.
+    Outdated,
+}
 
 #[zbus::proxy(
     interface = "io.github.romnn.Screenyap.Overlay1",
@@ -38,6 +48,12 @@ trait Overlay {
 
     #[zbus(signal)]
     fn drawing_finished(&self, drawing: String) -> zbus::Result<()>;
+}
+
+/// Whether a call failed because the running extension's interface lacks the method, as an
+/// older copy of it does.
+fn is_unknown_method(err: &zbus::Error) -> bool {
+    matches!(err, zbus::Error::FDO(err) if matches!(**err, zbus::fdo::Error::UnknownMethod(_)))
 }
 
 /// A drawing as the extension reports it.
@@ -108,20 +124,24 @@ impl Extension {
         Ok(Self { overlay })
     }
 
-    /// Whether GNOME Shell runs the extension now, in the protocol version this build speaks.
-    pub async fn is_running(&self) -> bool {
+    /// Whether GNOME Shell runs the extension now in a protocol version that can draw a take.
+    ///
+    /// # Errors
+    ///
+    /// Returns why it cannot when it does not run or runs a copy too old to draw.
+    pub async fn can_draw(&self) -> Result<(), Unavailable> {
         match self.overlay.protocol_version().await {
-            Ok(PROTOCOL_VERSION) => true,
+            Ok(version) if version >= OLDEST_DRAWING_VERSION => Ok(()),
             Ok(version) => {
-                tracing::info!(
+                tracing::debug!(
                     version,
-                    "the running GNOME Shell extension is outdated until the next login"
+                    "the running GNOME Shell extension is too old to draw"
                 );
-                false
+                Err(Unavailable::Outdated)
             }
             Err(err) => {
                 tracing::debug!(?err, "the GNOME Shell extension is not running");
-                false
+                Err(Unavailable::NotRunning)
             }
         }
     }
@@ -153,7 +173,13 @@ impl Extension {
     /// Hides the drawings and the pill without forgetting them, with the tool put away, or
     /// shows them again.
     pub async fn set_hidden(&self, hidden: bool) -> eyre::Result<()> {
-        Ok(self.overlay.set_hidden(hidden).await?)
+        match self.overlay.set_hidden(hidden).await {
+            Err(err) if is_unknown_method(&err) => eyre::bail!(
+                "the GNOME Shell extension running now is too old to hide the drawings; log out \
+                 and back in to load its update"
+            ),
+            hidden => Ok(hidden?),
+        }
     }
 
     pub async fn end_overlay(&self) -> eyre::Result<()> {
@@ -201,6 +227,19 @@ fn parse_drawing(json: &str) -> eyre::Result<FinishedDrawing> {
 
 #[cfg(test)]
 mod tests {
+    /// The reply GNOME Shell sends for `SetHidden` from an extension older than protocol 3.
+    #[test]
+    fn an_older_extensions_missing_method_is_recognized() -> eyre::Result<()> {
+        let call = zbus::Message::method_call("/io/github/romnn/Screenyap/Overlay", "SetHidden")
+            .interface("io.github.romnn.Screenyap.Overlay1")
+            .build(&(true,))?;
+        let reply =
+            zbus::Message::error(&call.header(), "org.freedesktop.DBus.Error.UnknownMethod")
+                .build(&("No such method “SetHidden”",))?;
+        assert!(is_unknown_method(&zbus::Error::from(reply)));
+        Ok(())
+    }
+
     use super::*;
 
     #[test]

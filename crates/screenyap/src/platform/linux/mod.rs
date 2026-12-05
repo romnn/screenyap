@@ -58,6 +58,9 @@ pub struct Desktop {
     overlays: Arc<Overlays>,
     /// Arms and disarms drawing for a take, through the task that routes keys.
     drawing: mpsc::UnboundedSender<Drawing>,
+    /// Whether the user was told that takes draw without the GNOME Shell extension, which is
+    /// said once per daemon.
+    told_no_extension: AtomicBool,
 }
 
 /// How often the recording pill checks whether its time turned over.
@@ -331,6 +334,7 @@ impl Desktop {
             notifier,
             overlays,
             drawing,
+            told_no_extension: AtomicBool::new(false),
         })
     }
 
@@ -343,7 +347,13 @@ impl Desktop {
     /// transparent windows would hide the screen.
     pub async fn prepare_take(&self) -> eyre::Result<()> {
         let draws = match &self.overlays.extension {
-            Some(extension) => extension.is_running().await,
+            Some(extension) => match extension.can_draw().await {
+                Ok(()) => true,
+                Err(why) => {
+                    self.tell_no_extension(why).await;
+                    false
+                }
+            },
             None => false,
         };
         self.overlays
@@ -362,6 +372,36 @@ impl Desktop {
         };
         tracing::info!(overlay, "this take draws through the {overlay} overlay");
         Ok(())
+    }
+
+    /// Says, in the log and once per daemon in a notification, that this GNOME session's takes
+    /// draw through XWayland, which cannot draw over native Wayland windows.
+    async fn tell_no_extension(&self, why: gnome_shell::Unavailable) {
+        let (summary, fix) = match why {
+            gnome_shell::Unavailable::NotRunning => (
+                "screenyap's GNOME Shell extension is not running",
+                "Log out and back in, or turn it on in Extensions.",
+            ),
+            gnome_shell::Unavailable::Outdated => (
+                "screenyap's GNOME Shell extension is outdated",
+                "Log out and back in to load its update.",
+            ),
+        };
+        tracing::warn!(
+            ?why,
+            "this take draws through XWayland, which cannot draw over Wayland windows; {fix}"
+        );
+        if self.told_no_extension.load(Ordering::Acquire) {
+            return;
+        }
+        let body = format!(
+            "Drawing works only over X11 windows, not over Wayland ones such as most browsers. \
+             {fix}"
+        );
+        match self.notify(summary, &body, None).await {
+            Ok(()) => self.told_no_extension.store(true, Ordering::Release),
+            Err(err) => tracing::debug!(?err, "failed to say that the extension does not draw"),
+        }
     }
 
     /// Shows the overlay for a recording, and says whether it shows the recording pill, which
