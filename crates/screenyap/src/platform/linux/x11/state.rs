@@ -217,6 +217,17 @@ impl State {
                     self.damage.push(changed);
                 }
             }
+            Command::SetHidden(hidden) => {
+                // Only a take's ink window hides; its expose repaints it when it shows again.
+                if matches!(self.mode, Mode::Drawing { .. }) {
+                    if hidden {
+                        self.connection.unmap_window(windows.ink)?;
+                    } else {
+                        self.connection.map_window(windows.ink)?;
+                        self.raise(windows.ink)?;
+                    }
+                }
+            }
             Command::HidePill => {
                 self.damage
                     .extend(self.pill.take().as_ref().map(Pill::bounds));

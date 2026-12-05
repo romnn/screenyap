@@ -27,7 +27,7 @@ use super::clock;
 use super::overlay::{self, Pointer};
 use crate::drawing::Tool;
 use crate::geometry::{Point, Rect};
-use crate::keys::{Action, DeviceId, Key, KeyEvent, KeyTracker, Modifier, RecordingKind, Side};
+use crate::keys::{Action, DeviceId, Key, KeyEvent, KeyTracker, Modifier, Side, Toggle};
 
 /// The one keyboard an event tap reports, since it merges every keyboard.
 const KEYBOARD: DeviceId = DeviceId(0);
@@ -89,7 +89,7 @@ struct Tap {
     tracker: KeyTracker,
     routing: Arc<Mutex<Routing>>,
     /// Dropped with the tap, which ends the daemon's wait for recording keys.
-    recordings: mpsc::UnboundedSender<RecordingKind>,
+    toggles: mpsc::UnboundedSender<Toggle>,
     /// The tap itself, to enable it again when the system disables it.
     port: Option<CFRetained<CFMachPort>>,
 }
@@ -103,7 +103,7 @@ struct Tap {
 pub fn spawn(
     tracker: KeyTracker,
     routing: Arc<Mutex<Routing>>,
-    recordings: mpsc::UnboundedSender<RecordingKind>,
+    toggles: mpsc::UnboundedSender<Toggle>,
 ) -> eyre::Result<()> {
     let (started, start) = std::sync::mpsc::channel();
     std::thread::Builder::new()
@@ -113,7 +113,7 @@ pub fn spawn(
                 Tap {
                     tracker,
                     routing,
-                    recordings,
+                    toggles,
                     port: None,
                 },
                 &started,
@@ -316,8 +316,8 @@ impl Tap {
     fn key(&mut self, event: KeyEvent) {
         for action in self.tracker.handle(event) {
             match action {
-                Action::ToggleRecording(kind) => {
-                    if self.recordings.send(kind).is_err() {
+                Action::Toggle(toggle) => {
+                    if self.toggles.send(toggle).is_err() {
                         tracing::debug!("the daemon stopped listening for recording keys");
                     }
                 }

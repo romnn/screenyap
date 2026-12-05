@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 
 use crate::drawing::FinishedDrawing;
 use crate::geometry::Rect;
-use crate::keys::RecordingKind;
+use crate::keys::Toggle;
 
 mod placement;
 mod timing;
@@ -57,8 +57,8 @@ pub enum KeyboardAccess {
 /// Neither channel is bounded, so a busy daemon never stalls the input path or the overlay.
 #[derive(Debug)]
 pub struct DesktopEvents {
-    /// A recording chord went down: start a recording of this kind, or stop the running one.
-    pub recordings: mpsc::UnboundedSender<RecordingKind>,
+    /// A recording or hiding chord went down, in the order the keys were pressed.
+    pub toggles: mpsc::UnboundedSender<Toggle>,
     /// Every drawing the overlay finishes, in order.
     ///
     /// [`Desktop::end_drawing`] is a barrier: when it returns, every drawing finished before it

@@ -8,7 +8,7 @@ mod chord;
 mod tracker;
 
 pub use chord::{Chord, ChordError};
-pub use tracker::{Action, Bindings, BindingsSpec, KeyTracker, RecordingKind};
+pub use tracker::{Action, Bindings, BindingsSpec, KeyTracker, RecordingKind, Toggle};
 
 /// A modifier key, regardless of its side.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

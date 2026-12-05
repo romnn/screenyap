@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **A key hides the drawings and the recording pill during a recording, and shows them again.** `keys.hide`, <kbd>Super</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>H</kbd> by default.
 - **A small pill at the bottom of the recorded area shows that a recording runs and for how long.** On Linux it is in the video, and `recording.arec` tells the agent so.
 - **Drawing on Linux keeps up with the pointer while recording.** The encoder runs four threads instead of waking about two dozen every frame, which starved the compositor on machines with many cores.
 - **screenyap installs with Homebrew on macOS and Linux.** `brew install --cask romnn/tap/screenyap`

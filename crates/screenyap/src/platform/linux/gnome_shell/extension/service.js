@@ -7,7 +7,7 @@ import St from 'gi://St';
 import {Overlay} from './overlay.js';
 
 // Bumped whenever the D-Bus interface changes, so screenyap never drives an older extension.
-const PROTOCOL_VERSION = 2;
+const PROTOCOL_VERSION = 3;
 
 const BUS_NAME = 'io.github.romnn.Screenyap.Overlay';
 const OBJECT_PATH = '/io/github/romnn/Screenyap/Overlay';
@@ -21,6 +21,9 @@ const INTERFACE = `
       <arg name="pill" type="b" direction="out"/>
     </method>
     <method name="HidePill"/>
+    <method name="SetHidden">
+      <arg name="hidden" type="b" direction="in"/>
+    </method>
     <method name="End"/>
     <method name="SetTool">
       <arg name="tool" type="s" direction="in"/>
@@ -74,6 +77,10 @@ export class Service {
 
     HidePill() {
         this._overlay?.hidePill();
+    }
+
+    SetHidden(hidden) {
+        this._overlay?.setHidden(hidden);
     }
 
     End() {

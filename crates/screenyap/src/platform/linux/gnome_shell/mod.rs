@@ -18,7 +18,7 @@ use crate::platform::WindowInfo;
 
 /// The D-Bus interface version this build drives; matches `PROTOCOL_VERSION` in
 /// `extension/service.js`.
-const PROTOCOL_VERSION: u32 = 2;
+const PROTOCOL_VERSION: u32 = 3;
 
 #[zbus::proxy(
     interface = "io.github.romnn.Screenyap.Overlay1",
@@ -28,6 +28,7 @@ const PROTOCOL_VERSION: u32 = 2;
 trait Overlay {
     fn begin(&self, style: &str, area: &str) -> zbus::Result<bool>;
     fn hide_pill(&self) -> zbus::Result<()>;
+    fn set_hidden(&self, hidden: bool) -> zbus::Result<()>;
     fn end(&self) -> zbus::Result<()>;
     fn set_tool(&self, tool: &str) -> zbus::Result<()>;
     fn focused_window(&self) -> zbus::Result<String>;
@@ -147,6 +148,12 @@ impl Extension {
     /// Removes the recording pill once the recording stops, and leaves the drawings.
     pub async fn hide_pill(&self) -> eyre::Result<()> {
         Ok(self.overlay.hide_pill().await?)
+    }
+
+    /// Hides the drawings and the pill without forgetting them, with the tool put away, or
+    /// shows them again.
+    pub async fn set_hidden(&self, hidden: bool) -> eyre::Result<()> {
+        Ok(self.overlay.set_hidden(hidden).await?)
     }
 
     pub async fn end_overlay(&self) -> eyre::Result<()> {

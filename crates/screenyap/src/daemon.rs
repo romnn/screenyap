@@ -8,6 +8,7 @@ use tokio::sync::mpsc;
 
 use crate::drawing::FinishedDrawing;
 use crate::keys::KeyTracker;
+use crate::keys::Toggle;
 use crate::platform::{Desktop, DesktopEvents};
 use crate::recording::{ActiveRecording, StoppedRecording};
 use crate::transcribe::Transcriber;
@@ -39,13 +40,13 @@ pub async fn run(options: Options) -> eyre::Result<()> {
         sounds,
     } = options;
     let _instance = lock_instance()?;
-    let (recording_sender, mut toggles) = mpsc::unbounded_channel();
+    let (toggle_sender, mut toggles) = mpsc::unbounded_channel();
     let (drawing_sender, mut drawings) = mpsc::unbounded_channel();
     let desktop = Arc::new(
         Desktop::connect(
             keys,
             DesktopEvents {
-                recordings: recording_sender,
+                toggles: toggle_sender,
                 drawings: drawing_sender,
             },
         )
@@ -58,14 +59,24 @@ pub async fn run(options: Options) -> eyre::Result<()> {
 
     let outcome = loop {
         tokio::select! {
-            kind = toggles.recv() => {
-                let Some(kind) = kind else { break Ok(()) };
-                match recording.take() {
-                    None => match ActiveRecording::start(&desktop, kind, &output_dir, sounds).await {
-                        Ok(started) => recording = started,
-                        Err(err) => report_start_failure(&desktop, &err).await,
-                    },
-                    Some(active) => stop(active, &desktop, &mut drawings, &deliveries).await,
+            toggle = toggles.recv() => {
+                let Some(toggle) = toggle else { break Ok(()) };
+                match (toggle, recording.take()) {
+                    (Toggle::Recording(kind), None) => {
+                        match ActiveRecording::start(&desktop, kind, &output_dir, sounds).await {
+                            Ok(started) => recording = started,
+                            Err(err) => report_start_failure(&desktop, &err).await,
+                        }
+                    }
+                    (Toggle::Recording(_), Some(active)) => {
+                        stop(active, &desktop, &mut drawings, &deliveries).await;
+                    }
+                    (Toggle::Hidden, Some(mut active)) => {
+                        active.toggle_hidden(&desktop).await;
+                        recording = Some(active);
+                    }
+                    // Outside a recording nothing shows, so there is nothing to hide.
+                    (Toggle::Hidden, None) => {}
                 }
             }
             drawing = drawings.recv() => {

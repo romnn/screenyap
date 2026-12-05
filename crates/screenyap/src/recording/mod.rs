@@ -30,6 +30,8 @@ pub struct ActiveRecording {
     sounds: bool,
     /// Whether the overlay shows the recording pill, which the capture records.
     recording_pill: bool,
+    /// Whether everything screenyap draws is hidden.
+    hidden: bool,
 }
 
 /// A drawing whose still image may still be searched for.
@@ -107,7 +109,18 @@ impl ActiveRecording {
             drawings: Vec::new(),
             sounds,
             recording_pill,
+            hidden: false,
         }))
+    }
+
+    /// Hides everything screenyap draws, the ink and the recording pill, or shows it again.
+    pub async fn toggle_hidden(&mut self, desktop: &Desktop) {
+        let hidden = !self.hidden;
+        // The state changes only once the overlay did, so the next press asks for the opposite.
+        match desktop.set_overlay_hidden(hidden).await {
+            Ok(()) => self.hidden = hidden,
+            Err(err) => tracing::warn!(?err, hidden, "failed to hide or show the overlay"),
+        }
     }
 
     /// Places a finished drawing on the video and starts looking for its still image.
@@ -168,6 +181,7 @@ impl ActiveRecording {
             drawings,
             sounds,
             recording_pill,
+            ..
         } = self;
         // Each search gives up STILL_TIMEOUT after its drawing, so this wait is bounded, and the
         // last drawing's frame is recorded before the capture stops.
