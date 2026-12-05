@@ -27,8 +27,7 @@ use super::clock;
 use super::overlay::{self, Pointer};
 use crate::drawing::Tool;
 use crate::geometry::{Point, Rect};
-use crate::keys::{Action, DeviceId, Key, KeyEvent, KeyTracker, Modifier, Side};
-use crate::platform::Toggle;
+use crate::keys::{Action, DeviceId, Key, KeyEvent, KeyTracker, Modifier, Side, Toggle};
 
 /// The one keyboard an event tap reports, since it merges every keyboard.
 const KEYBOARD: DeviceId = DeviceId(0);
@@ -317,14 +316,9 @@ impl Tap {
     fn key(&mut self, event: KeyEvent) {
         for action in self.tracker.handle(event) {
             match action {
-                Action::ToggleRecording(kind) => {
-                    if self.toggles.send(Toggle::Recording(kind)).is_err() {
+                Action::Toggle(toggle) => {
+                    if self.toggles.send(toggle).is_err() {
                         tracing::debug!("the daemon stopped listening for recording keys");
-                    }
-                }
-                Action::ToggleHidden => {
-                    if self.toggles.send(Toggle::Hidden).is_err() {
-                        tracing::debug!("the daemon stopped listening for hiding keys");
                     }
                 }
                 Action::SetTool(tool) => {

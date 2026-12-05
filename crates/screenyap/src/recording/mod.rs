@@ -115,13 +115,11 @@ impl ActiveRecording {
 
     /// Hides everything screenyap draws, the ink and the recording pill, or shows it again.
     pub async fn toggle_hidden(&mut self, desktop: &Desktop) {
-        self.hidden = !self.hidden;
-        if let Err(err) = desktop.set_overlay_hidden(self.hidden).await {
-            tracing::warn!(
-                ?err,
-                hidden = self.hidden,
-                "failed to hide or show the overlay"
-            );
+        let hidden = !self.hidden;
+        // The state changes only once the overlay did, so the next press asks for the opposite.
+        match desktop.set_overlay_hidden(hidden).await {
+            Ok(()) => self.hidden = hidden,
+            Err(err) => tracing::warn!(?err, hidden, "failed to hide or show the overlay"),
         }
     }
 

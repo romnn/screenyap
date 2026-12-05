@@ -24,7 +24,7 @@ pub use sound::play;
 
 use crate::drawing::{FinishedDrawing, Tool};
 use crate::keys::{Action, KeyEvent, KeyTracker};
-use crate::platform::{CaptureRequest, DesktopEvents, Toggle, WindowInfo};
+use crate::platform::{CaptureRequest, DesktopEvents, WindowInfo};
 use x11::Overlay;
 
 /// Runs `future` on `runtime` to its end.
@@ -125,10 +125,10 @@ enum Drawing {
     /// away, and `done` is answered once the drawing that finished, if any, has been sent.
     Disarm { done: oneshot::Sender<()> },
     /// The overlay hides everything it draws, with the tool in use put away and tool chords
-    /// ignored, or shows it again; `done` is answered once it has.
+    /// ignored, or shows it again; `done` is answered with whether it did.
     Hide {
         hidden: bool,
-        done: oneshot::Sender<()>,
+        done: oneshot::Sender<eyre::Result<()>>,
     },
 }
 
@@ -171,10 +171,7 @@ async fn route_keys(
                 let mut delivered = true;
                 for action in tracker.handle(key) {
                     delivered &= match action {
-                        Action::ToggleRecording(kind) => {
-                            events.toggles.send(Toggle::Recording(kind)).is_ok()
-                        }
-                        Action::ToggleHidden => events.toggles.send(Toggle::Hidden).is_ok(),
+                        Action::Toggle(toggle) => events.toggles.send(toggle).is_ok(),
                         Action::SetTool(tool) => {
                             held = tool;
                             !armed || hidden || switch_tool(&overlays, tool, &events.drawings).await
@@ -220,23 +217,22 @@ async fn route_keys(
                     delivered
                 }
                 Some(Drawing::Hide { hidden: hide, done }) => {
-                    hidden = hide;
-                    // The pointer goes back to the apps before the ink hides, and a held chord
-                    // takes it again once the ink shows.
-                    let delivered = match (armed && hide, armed && !hide, held) {
-                        (true, _, _) => switch_tool(&overlays, None, &events.drawings).await,
-                        _ => true,
-                    };
-                    if let Err(err) = overlays.set_hidden(hide).await {
-                        tracing::warn!(?err, hide, "failed to hide or show the overlay");
+                    // The pointer goes back to the apps, with a drawing in progress finished,
+                    // before the ink hides.
+                    let mut delivered = true;
+                    if armed && hide {
+                        delivered = switch_tool(&overlays, None, &events.drawings).await;
                     }
-                    let delivered = match (armed && !hide, held) {
-                        (true, Some(tool)) => {
-                            delivered && switch_tool(&overlays, Some(tool), &events.drawings).await
+                    let applied = overlays.set_hidden(hide).await;
+                    if applied.is_ok() {
+                        hidden = hide;
+                        // A chord held through the show takes the pointer again.
+                        if let (true, false, Some(tool)) = (armed, hide, held) {
+                            delivered &=
+                                switch_tool(&overlays, Some(tool), &events.drawings).await;
                         }
-                        _ => delivered,
-                    };
-                    if done.send(()).is_err() {
+                    }
+                    if done.send(applied).is_err() {
                         tracing::debug!("nobody waited for the overlay to hide or show");
                     }
                     delivered
@@ -381,7 +377,8 @@ impl Desktop {
     ///
     /// # Errors
     ///
-    /// Returns an error when the task that routes keys has stopped.
+    /// Returns an error when the task that routes keys has stopped or the overlay could not
+    /// hide or show.
     pub async fn set_overlay_hidden(&self, hidden: bool) -> eyre::Result<()> {
         let (done, applied) = oneshot::channel();
         self.drawing
@@ -389,7 +386,7 @@ impl Desktop {
             .map_err(|_| eyre::eyre!("the task that routes keys stopped"))?;
         applied
             .await
-            .map_err(|_| eyre::eyre!("the task that routes keys stopped"))
+            .map_err(|_| eyre::eyre!("the task that routes keys stopped"))?
     }
 
     /// Puts the drawing tool away for good in this take and sends the drawing this finished.

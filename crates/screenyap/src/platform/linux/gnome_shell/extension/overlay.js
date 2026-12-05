@@ -54,8 +54,12 @@ export class Overlay {
     // Hides the drawings and the pill without forgetting them, with the tool put away, or
     // shows them again.
     setHidden(hidden) {
-        if (hidden)
-            this.setTool(null);
+        if (hidden) {
+            // Hiding ends a drag in progress, whose release the layer then never sees.
+            this._tool = null;
+            this._finishDrag();
+            this._setReactive(false);
+        }
         this._layer.visible = !hidden;
     }
 
@@ -129,11 +133,19 @@ export class Overlay {
     _onRelease(event) {
         if (event.get_button() !== PRIMARY_BUTTON)
             return Clutter.EVENT_STOP;
+        this._active?.extend(event.get_coords());
+        this._finishDrag();
+        if (!this._tool)
+            this._setReactive(false);
+        return Clutter.EVENT_STOP;
+    }
+
+    // Ends a drag: a stroke is reported as finished, an erase just stops.
+    _finishDrag() {
         const stroke = this._active;
         this._active = null;
         this._erasingFrom = null;
         if (stroke) {
-            stroke.extend(event.get_coords());
             if (stroke.isEmpty()) {
                 stroke.actor.destroy();
             } else {
@@ -147,9 +159,6 @@ export class Overlay {
                 });
             }
         }
-        if (!this._tool)
-            this._setReactive(false);
-        return Clutter.EVENT_STOP;
     }
 
     _erase(from, to) {

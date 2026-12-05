@@ -8,7 +8,8 @@ use tokio::sync::mpsc;
 
 use crate::drawing::FinishedDrawing;
 use crate::keys::KeyTracker;
-use crate::platform::{Desktop, DesktopEvents, Toggle};
+use crate::keys::Toggle;
+use crate::platform::{Desktop, DesktopEvents};
 use crate::recording::{ActiveRecording, StoppedRecording};
 use crate::transcribe::Transcriber;
 

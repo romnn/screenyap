@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 
 use crate::drawing::FinishedDrawing;
 use crate::geometry::Rect;
-use crate::keys::RecordingKind;
+use crate::keys::Toggle;
 
 mod placement;
 mod timing;
@@ -64,15 +64,6 @@ pub struct DesktopEvents {
     /// [`Desktop::end_drawing`] is a barrier: when it returns, every drawing finished before it
     /// has been sent here.
     pub drawings: mpsc::UnboundedSender<FinishedDrawing>,
-}
-
-/// What a chord asks the daemon to toggle.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Toggle {
-    /// Start a recording of this kind, or stop the running one.
-    Recording(RecordingKind),
-    /// Hide everything screenyap draws during the recording, or show it again.
-    Hidden,
 }
 
 /// The window, or the area standing in for it, that a window recording records.
