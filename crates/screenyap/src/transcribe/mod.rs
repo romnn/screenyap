@@ -18,11 +18,12 @@ cfg_select! {
 }
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use color_eyre::eyre;
 
 use crate::config::TranscriptionConfig;
+use audio::Speech;
 use endpoint::Endpoint;
 
 /// How transcription ended.
@@ -72,8 +73,26 @@ impl Transcriber {
         })
     }
 
-    /// Transcribes the microphone track of `video`.
+    /// Transcribes the microphone track of `video`, and logs which engine did it and how it went.
     pub async fn transcribe(&self, video: &Path) -> TranscriptOutcome {
+        let started = Instant::now();
+        let outcome = self.transcribe_untimed(video).await;
+        let took = started.elapsed();
+        match &outcome {
+            TranscriptOutcome::Transcribed(transcript) => tracing::info!(
+                engine = transcript.engine,
+                segments = transcript.segments.len(),
+                ?took,
+                "transcribed the recording"
+            ),
+            TranscriptOutcome::Failed { reason } => {
+                tracing::warn!(reason, ?took, "transcription failed");
+            }
+        }
+        outcome
+    }
+
+    async fn transcribe_untimed(&self, video: &Path) -> TranscriptOutcome {
         let decoded = tokio::task::spawn_blocking({
             let video = video.to_owned();
             move || audio::decode(&video)
@@ -85,6 +104,7 @@ impl Transcriber {
             Err(err) => return failed(&err),
         };
 
+        let speech_length = Speech::duration_of(speech.samples.len());
         if !self.endpoint.is_reachable().await {
             tracing::info!(
                 endpoint = %self.endpoint.describe(),
@@ -92,6 +112,11 @@ impl Transcriber {
             );
             return local::transcribe(speech, &self.local_model).await;
         }
+        tracing::info!(
+            endpoint = %self.endpoint.describe(),
+            speech = ?speech_length,
+            "transcribing at the endpoint"
+        );
         match self.endpoint.transcribe(&speech).await {
             Ok(segments) => TranscriptOutcome::Transcribed(Transcript {
                 engine: self.endpoint.describe(),

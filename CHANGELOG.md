@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **The log names the configuration and shortcuts in effect, the transcription engine that ran and how long it took, and each recording's length, drawings and stills.**
 - **Breaking: a double tap of Alt (Option on macOS) starts and stops a screen recording, Ctrl+Super+W a window recording, and Ctrl+Super+H hides the drawings.** A shortcut can be one modifier tapped twice, such as `record_screen = "Alt Alt"`; the log names each shortcut screenyap recognizes.
 - **Drawing on GNOME keeps working over Wayland windows after an update, before the next login, and says when it cannot.** A notification names the cause when a take has to draw through XWayland.
 - **Choosing an area for a window recording says how, and a plain click no longer cancels it.** Drag out the area; right-click cancels.
