@@ -16,7 +16,7 @@ A chime would, but with speakers the microphone hears whatever plays while it re
 - Linux plays through `pulsesink`, whose end of stream comes once the sound server has played the last sample; `autoaudiosink` could fall back to a sink that ends at once.
   macOS plays through `NSSound` and waits for its delegate's report that the sound finished.
 - A sound that cannot play, or does not finish within two seconds of its length, is stopped and logged, and the recording goes on.
-  Playing always waits until the sound is stopped, so nothing plays once the microphone opens; a sound server that does not answer holds the start up until libpulse gives up connecting, about four seconds.
+  An audio output that takes more than a second to open is given up, and a lock between the player and the caller makes sure a sound given up on never starts; one that started is waited for until it has stopped, so nothing plays once the microphone opens.
 - `sounds = false` in `config.toml` turns both off.
 
 ## Consequences
