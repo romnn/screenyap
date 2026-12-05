@@ -68,8 +68,12 @@ enum Command {
     Tick,
     /// Removes the recording pill and leaves the drawings.
     HidePill,
-    /// Hides the ink window, drawings and pill included, without forgetting them, or shows it.
-    SetHidden(bool),
+    /// Hides the ink window, drawings and pill included, without forgetting them, or shows it;
+    /// `done` is answered once the X server has it, painted when shown.
+    SetHidden {
+        hidden: bool,
+        done: oneshot::Sender<()>,
+    },
     /// Hides the ink window and forgets every drawing.
     End,
     /// Activates `tool`, or returns the pointer to the apps with `None`.
@@ -166,8 +170,10 @@ impl Overlay {
     }
 
     /// Hides the drawings and the pill without forgetting them, or shows them again.
-    pub fn set_hidden(&self, hidden: bool) -> eyre::Result<()> {
-        self.send(Command::SetHidden(hidden))
+    pub async fn set_hidden(&self, hidden: bool) -> eyre::Result<()> {
+        let (done, reply) = oneshot::channel();
+        self.send(Command::SetHidden { hidden, done })?;
+        reply.await.wrap_err("the drawing overlay stopped")
     }
 
     /// Removes the overlay and every drawing on it.

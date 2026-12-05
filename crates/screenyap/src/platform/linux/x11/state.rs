@@ -14,6 +14,7 @@ use x11rb::protocol::xproto::{
     ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt as _, StackMode, Window,
 };
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
 
 use super::Command;
 use super::desktop;
@@ -217,15 +218,10 @@ impl State {
                     self.damage.push(changed);
                 }
             }
-            Command::SetHidden(hidden) => {
-                // Only a take's ink window hides; its expose repaints it when it shows again.
-                if matches!(self.mode, Mode::Drawing { .. }) {
-                    if hidden {
-                        self.connection.unmap_window(windows.ink)?;
-                    } else {
-                        self.connection.map_window(windows.ink)?;
-                        self.raise(windows.ink)?;
-                    }
+            Command::SetHidden { hidden, done } => {
+                self.set_hidden(hidden)?;
+                if done.send(()).is_err() {
+                    tracing::debug!("nobody waited for the overlay to hide or show");
                 }
             }
             Command::HidePill => {
@@ -488,6 +484,36 @@ impl State {
             window,
             &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
         )?;
+        Ok(())
+    }
+
+    /// Hides a take's ink window, drawings and pill included, without forgetting them, or shows
+    /// it; once this returns the X server has it, painted when shown.
+    fn set_hidden(&mut self, hidden: bool) -> eyre::Result<()> {
+        // The pill's clock stands still while hidden, as the cut video does.
+        if let Some(pill) = &mut self.pill {
+            pill.set_paused(hidden);
+        }
+        if !matches!(self.mode, Mode::Drawing { .. }) {
+            return Ok(());
+        }
+        let ink = self.setup.windows.ink;
+        if hidden {
+            self.connection.unmap_window(ink)?;
+        } else {
+            self.connection.map_window(ink)?;
+            self.raise(ink)?;
+            // Painted at once rather than at its expose, so the ink is back when this returns.
+            let (width, height) = self.setup.size;
+            self.damage.push(Rect {
+                x: 0.0,
+                y: 0.0,
+                width: f64::from(width),
+                height: f64::from(height),
+            });
+            self.repaint()?;
+        }
+        self.connection.sync()?;
         Ok(())
     }
 

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use color_eyre::eyre::{self, WrapErr as _};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::arec::{self, DrawMoment, Recording, Source, Still, VideoInfo};
@@ -18,6 +19,10 @@ use stills::FRAMES_DIR;
 
 mod stills;
 
+/// How long the ink takes to reach the capture once the overlay shows it again, which the cut
+/// waits out so that the frames after it show the ink: a few frames at 60 per second.
+const SHOW_SETTLE: Duration = Duration::from_millis(80);
+
 /// A recording in progress.
 #[derive(Debug)]
 pub struct ActiveRecording {
@@ -30,8 +35,11 @@ pub struct ActiveRecording {
     sounds: bool,
     /// Whether the overlay shows the recording pill, which the capture records.
     recording_pill: bool,
-    /// Whether everything screenyap draws is hidden.
+    /// Whether everything screenyap draws is hidden, which also cuts the stretch out of the
+    /// video.
     hidden: bool,
+    /// Where in the video each cut is, in order, which bounds the still searches before it.
+    cuts: watch::Sender<Vec<Duration>>,
 }
 
 /// A drawing whose still image may still be searched for.
@@ -110,16 +118,44 @@ impl ActiveRecording {
             sounds,
             recording_pill,
             hidden: false,
+            cuts: watch::Sender::new(Vec::new()),
         }))
     }
 
     /// Hides everything screenyap draws, the ink and the recording pill, or shows it again.
+    ///
+    /// The hidden stretch is cut out of the video and the audio. The cut starts once the ink is
+    /// gone, so a drawing finished by hiding keeps its moment and a failed hide cuts nothing, and
+    /// it ends shortly after the ink is back, once the capture can see it. Recording on while
+    /// hidden instead means leaving out the two calls on the capture.
     pub async fn toggle_hidden(&mut self, desktop: &Desktop) {
         let hidden = !self.hidden;
-        // The state changes only once the overlay did, so the next press asks for the opposite.
-        match desktop.set_overlay_hidden(hidden).await {
-            Ok(()) => self.hidden = hidden,
-            Err(err) => tracing::warn!(?err, hidden, "failed to hide or show the overlay"),
+        // The state changes only once the overlay did, so the next press asks for the same.
+        if let Err(err) = desktop.set_overlay_hidden(hidden).await {
+            tracing::warn!(?err, hidden, "failed to hide or show the overlay");
+            let what = if hidden { "hide" } else { "show" };
+            let body = format!("The recording goes on as it was: {err:#}");
+            if let Err(err) = desktop
+                .notify(&format!("Could not {what} the drawings"), &body, None)
+                .await
+            {
+                tracing::debug!(?err, "failed to notify");
+            }
+            return;
+        }
+        self.hidden = hidden;
+        if hidden {
+            if let Some(at) = self.capture.pause() {
+                self.cuts.send_modify(|cuts| cuts.push(at));
+            }
+        } else {
+            // The compositor shows the ink again and the capture takes a frame of it first.
+            tokio::time::sleep(SHOW_SETTLE).await;
+            self.capture.resume();
+            // Drawing goes on only now, so no stroke starts inside the cut.
+            if let Err(err) = desktop.resume_drawing().await {
+                tracing::warn!(?err, "failed to let drawing go on");
+            }
         }
     }
 
@@ -144,6 +180,7 @@ impl ActiveRecording {
             .collect();
         let still = tokio::spawn(stills::find_still(
             self.capture.frames(),
+            self.cuts.subscribe(),
             samples,
             finished,
             self.folder.join(FRAMES_DIR),

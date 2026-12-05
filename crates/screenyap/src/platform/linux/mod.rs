@@ -99,7 +99,7 @@ impl Overlays {
     async fn set_hidden(&self, hidden: bool) -> eyre::Result<()> {
         match self.drawing_extension() {
             Some(extension) => extension.set_hidden(hidden).await,
-            None => self.x11.set_hidden(hidden),
+            None => self.x11.set_hidden(hidden).await,
         }
     }
 
@@ -126,11 +126,14 @@ enum Drawing {
     /// away, and `done` is answered once the drawing that finished, if any, has been sent.
     Disarm { done: oneshot::Sender<()> },
     /// The overlay hides everything it draws, with the tool in use put away and tool chords
-    /// ignored, or shows it again; `done` is answered with whether it did.
+    /// ignored, or shows it again with the tools still put away; `done` is answered with
+    /// whether it did.
     Hide {
         hidden: bool,
         done: oneshot::Sender<eyre::Result<()>>,
     },
+    /// Tool chords reach the shown overlay again, starting with one held now.
+    Resume { done: oneshot::Sender<()> },
 }
 
 /// Turns key events into recording toggles for the daemon and, while a take is armed, tool
@@ -193,10 +196,7 @@ async fn route_keys(
                         clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         clock
                     });
-                    let delivered = match held {
-                        Some(tool) => switch_tool(&overlays, Some(tool), &events.drawings).await,
-                        None => true,
-                    };
+                    let delivered = take_held(&overlays, held, &events.drawings).await;
                     if done.send(()).is_err() {
                         tracing::debug!("nobody waited for the drawing to start");
                     }
@@ -225,16 +225,22 @@ async fn route_keys(
                         delivered = switch_tool(&overlays, None, &events.drawings).await;
                     }
                     let applied = overlays.set_hidden(hide).await;
-                    if applied.is_ok() {
-                        hidden = hide;
-                        // A chord held through the show takes the pointer again.
-                        if let (true, false, Some(tool)) = (armed, hide, held) {
-                            delivered &=
-                                switch_tool(&overlays, Some(tool), &events.drawings).await;
-                        }
+                    // Showing leaves the tools put away until `Resume`, once the recording
+                    // goes on, so no drawing starts inside the cut.
+                    if applied.is_ok() && hide {
+                        hidden = true;
                     }
                     if done.send(applied).is_err() {
                         tracing::debug!("nobody waited for the overlay to hide or show");
+                    }
+                    delivered
+                }
+                Some(Drawing::Resume { done }) => {
+                    hidden = false;
+                    // A chord held through the show takes the pointer again.
+                    let delivered = !armed || take_held(&overlays, held, &events.drawings).await;
+                    if done.send(()).is_err() {
+                        tracing::debug!("nobody waited for drawing to resume");
                     }
                     delivered
                 }
@@ -244,6 +250,18 @@ async fn route_keys(
         if !delivered {
             return;
         }
+    }
+}
+
+/// Hands the tool of a chord held now, if any, to whoever draws; false once the daemon is gone.
+async fn take_held(
+    overlays: &Overlays,
+    held: Option<Tool>,
+    drawings: &mpsc::UnboundedSender<FinishedDrawing>,
+) -> bool {
+    match held {
+        Some(tool) => switch_tool(overlays, Some(tool), drawings).await,
+        None => true,
     }
 }
 
@@ -389,6 +407,22 @@ impl Desktop {
         applied
             .await
             .map_err(|_| eyre::eyre!("the task that routes keys stopped"))?
+    }
+
+    /// Lets tool chords reach the overlay again after [`Desktop::set_overlay_hidden`] showed it,
+    /// starting with one held now; called once the recording goes on.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the task that routes keys has stopped.
+    pub async fn resume_drawing(&self) -> eyre::Result<()> {
+        let (done, resumed) = oneshot::channel();
+        self.drawing
+            .send(Drawing::Resume { done })
+            .map_err(|_| eyre::eyre!("the task that routes keys stopped"))?;
+        resumed
+            .await
+            .map_err(|_| eyre::eyre!("the task that routes keys stopped"))
     }
 
     /// Puts the drawing tool away for good in this take and sends the drawing this finished.

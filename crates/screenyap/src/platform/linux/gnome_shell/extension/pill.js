@@ -48,14 +48,29 @@ export class Pill {
             this.actor.destroy();
             return;
         }
-        const started = GLib.get_monotonic_time();
+        this._started = GLib.get_monotonic_time();
+        this._pausedSince = null;
         this._show(label(0));
         this._timeout = GLib.timeout_add(GLib.PRIORITY_DEFAULT, TICK_MS, () => {
-            const shown = label(GLib.get_monotonic_time() - started);
+            if (this._pausedSince !== null)
+                return GLib.SOURCE_CONTINUE;
+            const shown = label(GLib.get_monotonic_time() - this._started);
             if (shown !== this._label.text)
                 this._show(shown);
             return GLib.SOURCE_CONTINUE;
         });
+    }
+
+    // Stops the clock while the recording is cut, or starts it again where it stopped, so the
+    // pill shows the video's time.
+    setPaused(paused) {
+        const now = GLib.get_monotonic_time();
+        if (paused && this._pausedSince === null) {
+            this._pausedSince = now;
+        } else if (!paused && this._pausedSince !== null) {
+            this._started += now - this._pausedSince;
+            this._pausedSince = null;
+        }
     }
 
     destroy() {

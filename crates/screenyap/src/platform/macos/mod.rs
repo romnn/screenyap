@@ -112,10 +112,22 @@ impl Desktop {
             if hidden {
                 routing.lock().disarm();
             }
-            // The panel's display, which a shown overlay arms again.
-            if let Some(display) = overlay::set_hidden(hidden)
-                && !hidden
-            {
+            // Showing leaves drawing disarmed until `resume_drawing`.
+            overlay::set_hidden(hidden);
+        })
+        .await
+    }
+
+    /// Lets tool chords reach the overlay again after [`Desktop::set_overlay_hidden`] showed
+    /// it; called once the recording goes on.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when AppKit's loop has stopped.
+    pub async fn resume_drawing(&self) -> eyre::Result<()> {
+        let routing = Arc::clone(&self.routing);
+        app::on_main(move |_| {
+            if let Some(display) = overlay::shown_display() {
                 routing.lock().arm(display);
             }
         })

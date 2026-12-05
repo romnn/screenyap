@@ -45,6 +45,8 @@ pub(super) struct Pill {
     /// Overlay pixels per logical pixel.
     scale: f64,
     started: Instant,
+    /// Since when the clock stands still, while the recording is cut.
+    paused: Option<Instant>,
     /// The time shown now, as `M:SS`.
     label: String,
 }
@@ -58,6 +60,7 @@ impl Pill {
             recorded,
             scale,
             started: Instant::now(),
+            paused: None,
             label: label(Duration::ZERO),
         };
         let widest = pill.width("0:00:00");
@@ -65,9 +68,25 @@ impl Pill {
         fits.then_some(pill)
     }
 
+    /// Stops the clock while the recording is cut, or starts it again where it stopped, so the
+    /// pill shows the video's time.
+    pub(super) fn set_paused(&mut self, paused: bool) {
+        match (paused, self.paused) {
+            (true, None) => self.paused = Some(Instant::now()),
+            (false, Some(since)) => {
+                self.started += since.elapsed();
+                self.paused = None;
+            }
+            _ => {}
+        }
+    }
+
     /// Updates the time shown and returns the area to repaint when it changed: the old and the
     /// new bounds, which differ when the time gains a digit.
     pub(super) fn tick(&mut self) -> Option<Rect> {
+        if self.paused.is_some() {
+            return None;
+        }
         let shown = label(self.started.elapsed());
         if shown == self.label {
             return None;
