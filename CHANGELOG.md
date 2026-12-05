@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Choosing an area for a window recording says how, and a plain click no longer cancels it.** Drag out the area; right-click cancels.
 - **Clicking the "Recording ready" notification on Linux opens the recording's folder.**
 - **A key hides the drawings and the recording pill during a recording and pauses it, and shows them again.** On Linux the hidden stretch is cut out of the video and the audio; macOS keeps recording for now. `keys.hide`, <kbd>Super</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>H</kbd> by default.
 - **A small pill at the bottom of the recorded area shows that a recording runs and for how long.** On Linux it is in the video, and `recording.arec` tells the agent so.

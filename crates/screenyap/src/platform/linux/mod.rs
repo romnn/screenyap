@@ -459,6 +459,17 @@ impl Desktop {
         {
             return Ok(Some(window));
         }
+        // The dimmed screen alone does not say that it waits for a drag.
+        if let Err(err) = self
+            .notify(
+                "Drag out the area to record",
+                "Right-click to cancel.",
+                None,
+            )
+            .await
+        {
+            tracing::debug!(?err, "failed to say how to choose the area");
+        }
         let area = self.overlays.x11.select_area().await?;
         Ok(area.map(|frame| WindowInfo { frame, title: None }))
     }
