@@ -21,11 +21,11 @@ static FONT: &[u8] = include_bytes!("../../../../assets/Inter-SemiBold-digits.tt
 static FACE: LazyLock<Option<Face<'static>>> = LazyLock::new(|| Face::parse(FONT, 0).ok());
 
 /// The capsule's size and spacing, in logical pixels.
-const HEIGHT: f64 = 30.0;
-const PADDING: f64 = 12.0;
-const DOT: f64 = 10.0;
-const GAP: f64 = 8.0;
-const TEXT_SIZE: f64 = 15.0;
+const HEIGHT: f64 = 40.0;
+const PADDING: f64 = 16.0;
+const DOT: f64 = 14.0;
+const GAP: f64 = 10.0;
+const TEXT_SIZE: f64 = 20.0;
 /// How far the capsule sits above the recorded area's bottom edge.
 const MARGIN: f64 = 24.0;
 

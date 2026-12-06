@@ -27,16 +27,16 @@ export class Pill {
         this.actor = new St.BoxLayout({
             reactive: false,
             style: 'background-color: rgba(28, 28, 30, 0.9); border: 1px solid rgba(255, 255, 255, 0.14);'
-                + ' border-radius: 15px; height: 30px; padding: 0 12px; spacing: 8px;',
+                + ' border-radius: 20px; height: 40px; padding: 0 16px; spacing: 10px;',
         });
         // A warm red with no blue, which the still search does not take for the ink's pink.
         this.actor.add_child(new St.Widget({
-            style: 'background-color: #ff3800; border-radius: 5px; width: 10px; height: 10px;',
+            style: 'background-color: #ff3800; border-radius: 7px; width: 14px; height: 14px;',
             y_align: Clutter.ActorAlign.CENTER,
         }));
         this._label = new St.Label({
             text: '0:00:00',
-            style: 'color: #f2f2f7; font-size: 15px; font-weight: 600; font-feature-settings: "tnum";',
+            style: 'color: #f2f2f7; font-size: 20px; font-weight: 600; font-feature-settings: "tnum";',
             y_align: Clutter.ActorAlign.CENTER,
         });
         this.actor.add_child(this._label);

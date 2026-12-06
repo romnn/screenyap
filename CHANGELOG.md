@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **The recording pill is a third larger, so its time reads at a glance.**
+
 ## v0.1.0
 
 - **The log names the configuration and shortcuts in effect, the transcription engine that ran and how long it took, and each recording's length, drawings and stills.**
