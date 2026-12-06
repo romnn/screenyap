@@ -24,7 +24,7 @@ pub use sound::play;
 
 use crate::drawing::{FinishedDrawing, Tool};
 use crate::keys::{Action, KeyTracker};
-use crate::platform::{CaptureRequest, DesktopEvents, WindowInfo};
+use crate::platform::{CaptureRequest, DesktopEvents, TakeId, WindowInfo};
 use x11::Overlay;
 
 /// Runs `future` on `runtime` to its end.
@@ -311,7 +311,10 @@ impl Desktop {
         let on_gnome = std::env::var("XDG_CURRENT_DESKTOP")
             .is_ok_and(|desktops| desktops.split(':').any(|desktop| desktop == "GNOME"));
         let extension = if session == Session::Wayland && on_gnome {
-            Some(gnome_shell::Extension::connect(&connection, drawings).await?)
+            Some(
+                gnome_shell::Extension::connect(&connection, drawings, events.stops.clone())
+                    .await?,
+            )
         } else {
             None
         };
@@ -423,6 +426,21 @@ impl Desktop {
             .await
             .map_err(|_| eyre::eyre!("the task that routes keys stopped"))?;
         Ok(pill)
+    }
+
+    /// Shows the recording icon for `take` in the top bar, which only the GNOME Shell extension
+    /// draws; a click on it sends `take` to [`DesktopEvents::stops`].
+    pub async fn show_indicator(&self, take: TakeId) {
+        if let Some(extension) = self.overlays.drawing_extension() {
+            extension.show_indicator(take).await;
+        }
+    }
+
+    /// Removes the recording icon, if one shows.
+    pub async fn hide_indicator(&self) {
+        if let Some(extension) = self.overlays.drawing_extension() {
+            extension.hide_indicator().await;
+        }
     }
 
     /// Removes the overlay and every drawing on it.

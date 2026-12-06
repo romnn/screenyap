@@ -4,10 +4,11 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import St from 'gi://St';
 
+import {Indicator} from './indicator.js';
 import {Overlay} from './overlay.js';
 
 // Bumped whenever the D-Bus interface changes, so screenyap never drives an older extension.
-const PROTOCOL_VERSION = 3;
+const PROTOCOL_VERSION = 4;
 
 const BUS_NAME = 'io.github.romnn.Screenyap.Overlay';
 const OBJECT_PATH = '/io/github/romnn/Screenyap/Overlay';
@@ -24,6 +25,10 @@ const INTERFACE = `
     <method name="SetHidden">
       <arg name="hidden" type="b" direction="in"/>
     </method>
+    <method name="ShowIndicator">
+      <arg name="take" type="t" direction="in"/>
+    </method>
+    <method name="HideIndicator"/>
     <method name="End"/>
     <method name="SetTool">
       <arg name="tool" type="s" direction="in"/>
@@ -37,12 +42,16 @@ const INTERFACE = `
     <signal name="DrawingFinished">
       <arg name="drawing" type="s"/>
     </signal>
+    <signal name="StopRequested">
+      <arg name="take" type="t"/>
+    </signal>
   </interface>
 </node>`;
 
 export class Service {
     constructor() {
         this._overlay = null;
+        this._indicator = null;
         this._ownerWatch = 0;
         this._dbus = Gio.DBusExportedObject.wrapJSObject(INTERFACE, this);
         this._dbus.export(Gio.DBus.session, OBJECT_PATH);
@@ -83,6 +92,23 @@ export class Service {
         this._overlay?.setHidden(hidden);
     }
 
+    // Shows the recording icon in the top bar for the recording `take`, whose number a click
+    // sends back so it can never stop a later recording.
+    ShowIndicator(take) {
+        this.HideIndicator();
+        // Only alongside an overlay, whose owner watch removes the icon if screenyap goes away.
+        if (!this._overlay)
+            return;
+        this._indicator = new Indicator(() => {
+            this._dbus.emit_signal('StopRequested', new GLib.Variant('(t)', [take]));
+        });
+    }
+
+    HideIndicator() {
+        this._indicator?.destroy();
+        this._indicator = null;
+    }
+
     End() {
         this._end();
     }
@@ -116,5 +142,6 @@ export class Service {
         }
         this._overlay?.destroy();
         this._overlay = null;
+        this.HideIndicator();
     }
 }

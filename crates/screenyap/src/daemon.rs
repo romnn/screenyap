@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 use crate::drawing::FinishedDrawing;
 use crate::keys::KeyTracker;
 use crate::keys::Toggle;
-use crate::platform::{Desktop, DesktopEvents};
+use crate::platform::{Desktop, DesktopEvents, TakeId};
 use crate::recording::{ActiveRecording, StoppedRecording};
 use crate::transcribe::Transcriber;
 
@@ -42,12 +42,14 @@ pub async fn run(options: Options) -> eyre::Result<()> {
     let _instance = lock_instance()?;
     let (toggle_sender, mut toggles) = mpsc::unbounded_channel();
     let (drawing_sender, mut drawings) = mpsc::unbounded_channel();
+    let (stop_sender, mut stops) = mpsc::unbounded_channel();
     let desktop = Arc::new(
         Desktop::connect(
             keys,
             DesktopEvents {
                 toggles: toggle_sender,
                 drawings: drawing_sender,
+                stops: stop_sender,
             },
         )
         .await?,
@@ -55,6 +57,7 @@ pub async fn run(options: Options) -> eyre::Result<()> {
     let (deliveries, queue) = mpsc::unbounded_channel();
     let delivery = tokio::spawn(deliver_in_order(queue, Arc::clone(&desktop), transcriber));
     let mut recording: Option<ActiveRecording> = None;
+    let mut takes = 0;
     tracing::info!("screenyap is ready");
 
     let outcome = loop {
@@ -63,8 +66,15 @@ pub async fn run(options: Options) -> eyre::Result<()> {
                 let Some(toggle) = toggle else { break Ok(()) };
                 match (toggle, recording.take()) {
                     (Toggle::Recording(kind), None) => {
-                        match ActiveRecording::start(&desktop, kind, &output_dir, sounds).await {
-                            Ok(started) => recording = started,
+                        takes += 1;
+                        let take = TakeId(takes);
+                        match ActiveRecording::start(&desktop, take, kind, &output_dir, sounds).await {
+                            Ok(started) => {
+                                if let Some(active) = &started {
+                                    desktop.show_indicator(active.take()).await;
+                                }
+                                recording = started;
+                            }
                             Err(err) => report_start_failure(&desktop, &err).await,
                         }
                     }
@@ -77,6 +87,16 @@ pub async fn run(options: Options) -> eyre::Result<()> {
                     }
                     // Outside a recording nothing shows, so there is nothing to hide.
                     (Toggle::Hidden, None) => {}
+                }
+            }
+            // A click on an earlier take's indicator, still on its way, stops nothing.
+            Some(take) = stops.recv() => {
+                match recording.take() {
+                    Some(active) if active.take() == take => {
+                        tracing::info!("the recording indicator asked to stop the recording");
+                        stop(active, &desktop, &mut drawings, &deliveries).await;
+                    }
+                    other => recording = other,
                 }
             }
             drawing = drawings.recv() => {
@@ -148,6 +168,8 @@ async fn stop(
     drawings: &mut mpsc::UnboundedReceiver<FinishedDrawing>,
     deliveries: &mpsc::UnboundedSender<StoppedRecording>,
 ) {
+    // The indicator goes first, so it never offers to stop a take that is already stopping.
+    desktop.hide_indicator().await;
     // Ending the drawing is the desktop's barrier: once it returns, every drawing finished
     // before the stop is queued, and no new one starts.
     if let Err(err) = desktop.end_drawing().await {
