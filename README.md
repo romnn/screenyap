@@ -57,20 +57,37 @@ Press a key, say what is wrong, and draw on the screen to point at it.
 
 ## Install
 
-There is no release yet, so build it from source, which takes a few minutes:
+Pick one:
 
 ```bash
+# With Homebrew, on macOS and Linux
+brew install --cask romnn/tap/screenyap
+
+# From source, which compiles it and takes a few minutes
 cargo install --locked --git https://github.com/romnn/screenyap screenyap
 ```
 
-It needs Rust 1.95 or newer, CMake and Clang, and on Linux GStreamer.
+On Linux it needs Ubuntu 24.04 or newer, or another system with glibc 2.39, and records through the system's GStreamer.
 On Debian and Ubuntu:
 
 ```bash
-sudo apt install build-essential cmake clang pkg-config \
-    libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-pipewire \
-    gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
+sudo apt install gstreamer1.0-pipewire gstreamer1.0-plugins-good \
+    gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
 ```
+
+<details>
+<summary><strong>Building from source</strong>, with the packages the build needs<br /></summary>
+<br />
+
+It needs Rust 1.95 or newer, CMake and Clang, and on Linux GStreamer's development packages.
+On Debian and Ubuntu, besides the packages above:
+
+```bash
+sudo apt install build-essential cmake clang pkg-config \
+    libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+```
+
+</details>
 
 It runs on:
 
