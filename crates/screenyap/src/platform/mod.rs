@@ -64,7 +64,13 @@ pub struct DesktopEvents {
     /// [`Desktop::end_drawing`] is a barrier: when it returns, every drawing finished before it
     /// has been sent here.
     pub drawings: mpsc::UnboundedSender<FinishedDrawing>,
+    /// A click on the recording indicator asked to stop the take it was shown for.
+    pub stops: mpsc::UnboundedSender<TakeId>,
 }
+
+/// Names one recording, so a click on its indicator can never stop a later one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TakeId(pub u64);
 
 /// The window, or the area standing in for it, that a window recording records.
 #[derive(Clone, Debug)]

@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **The recording pill is a third larger, so its time reads at a glance.**
+- **A red record icon shows in the GNOME top bar and the macOS menu bar while a recording runs, and a click on it stops the recording.** On GNOME it needs the extension's update, which loads at the next login.
 
 ## v0.1.0
 

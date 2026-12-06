@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 use crate::clock::MonotonicTime;
 use crate::drawing::{FinishedDrawing, INK, Shape, Tool};
 use crate::geometry::{Point, Rect};
-use crate::platform::WindowInfo;
+use crate::platform::{TakeId, WindowInfo};
 
 /// The oldest version of the extension's interface, `PROTOCOL_VERSION` in
 /// `extension/service.js`, that can draw a take: 3 only added `SetHidden`, so until the next
@@ -39,6 +39,8 @@ trait Overlay {
     fn begin(&self, style: &str, area: &str) -> zbus::Result<bool>;
     fn hide_pill(&self) -> zbus::Result<()>;
     fn set_hidden(&self, hidden: bool) -> zbus::Result<()>;
+    fn show_indicator(&self, take: u64) -> zbus::Result<()>;
+    fn hide_indicator(&self) -> zbus::Result<()>;
     fn end(&self) -> zbus::Result<()>;
     fn set_tool(&self, tool: &str) -> zbus::Result<()>;
     fn focused_window(&self) -> zbus::Result<String>;
@@ -48,6 +50,9 @@ trait Overlay {
 
     #[zbus(signal)]
     fn drawing_finished(&self, drawing: String) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    fn stop_requested(&self, take: u64) -> zbus::Result<()>;
 }
 
 /// Whether a call failed because the running extension's interface lacks the method, as an
@@ -92,6 +97,7 @@ impl Extension {
     pub async fn connect(
         connection: &zbus::Connection,
         drawings: mpsc::UnboundedSender<FinishedDrawing>,
+        stops: mpsc::UnboundedSender<TakeId>,
     ) -> eyre::Result<Self> {
         if let Err(err) = install::prepare_for_next_login().await {
             tracing::warn!(?err, "failed to install the GNOME Shell extension");
@@ -118,6 +124,19 @@ impl Extension {
                     Err(err) => {
                         tracing::warn!(?err, "ignored a malformed drawing from the extension");
                     }
+                }
+            }
+        });
+        let mut stop_requests = overlay.receive_stop_requested().await?;
+        tokio::spawn(async move {
+            while let Some(signal) = stop_requests.next().await {
+                match signal.args() {
+                    Ok(args) => {
+                        if stops.send(TakeId(args.take)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => tracing::warn!(?err, "ignored a malformed stop request"),
                 }
             }
         });
@@ -179,6 +198,27 @@ impl Extension {
                  and back in to load its update"
             ),
             hidden => Ok(hidden?),
+        }
+    }
+
+    /// Shows the recording icon in the top bar for `take`; an extension older than protocol 4
+    /// has none, and the take goes without it.
+    pub async fn show_indicator(&self, take: TakeId) {
+        match self.overlay.show_indicator(take.0).await {
+            Ok(()) => {}
+            Err(err) if is_unknown_method(&err) => tracing::debug!(
+                "the GNOME Shell extension running now shows no recording icon before the next login"
+            ),
+            Err(err) => tracing::warn!(?err, "failed to show the recording icon"),
+        }
+    }
+
+    /// Removes the recording icon from the top bar.
+    pub async fn hide_indicator(&self) {
+        match self.overlay.hide_indicator().await {
+            Ok(()) => {}
+            Err(err) if is_unknown_method(&err) => {}
+            Err(err) => tracing::warn!(?err, "failed to remove the recording icon"),
         }
     }
 

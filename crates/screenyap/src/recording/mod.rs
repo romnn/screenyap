@@ -12,7 +12,9 @@ use crate::chime::{self, Chime};
 use crate::drawing::{FinishedDrawing, Shape};
 use crate::geometry::{Point, Rect};
 use crate::keys::RecordingKind;
-use crate::platform::{Capture, CaptureRequest, CaptureSummary, Desktop, FRAMES_PER_SECOND};
+use crate::platform::{
+    Capture, CaptureRequest, CaptureSummary, Desktop, FRAMES_PER_SECOND, TakeId,
+};
 use crate::transcribe::Transcriber;
 use crate::video::VideoSize;
 use stills::FRAMES_DIR;
@@ -26,6 +28,8 @@ const SHOW_SETTLE: Duration = Duration::from_millis(80);
 /// A recording in progress.
 #[derive(Debug)]
 pub struct ActiveRecording {
+    /// Which take this is, which its indicator's stop click names.
+    take: TakeId,
     folder: PathBuf,
     created: jiff::Timestamp,
     source: Source,
@@ -53,8 +57,8 @@ struct PendingDrawing {
 }
 
 impl ActiveRecording {
-    /// Creates the recording's folder, starts the capture and shows the overlay; `None` when the
-    /// user cancels choosing the window to record.
+    /// Creates the recording's folder, starts the capture, shows the overlay and the indicator
+    /// for `take`; `None` when the user cancels choosing the window to record.
     ///
     /// With `sounds`, the capture plays a chime once the screen to record is settled, while the
     /// microphone is still off, and the stop plays another once it is off again.
@@ -65,6 +69,7 @@ impl ActiveRecording {
     /// start.
     pub async fn start(
         desktop: &Desktop,
+        take: TakeId,
         kind: RecordingKind,
         output_dir: &Path,
         sounds: bool,
@@ -109,7 +114,9 @@ impl ActiveRecording {
             }
         };
         tracing::info!(folder = %folder.display(), ?kind, "recording started");
+        desktop.show_indicator(take).await;
         Ok(Some(Self {
+            take,
             folder,
             created: local.timestamp(),
             source,
@@ -120,6 +127,11 @@ impl ActiveRecording {
             hidden: false,
             cuts: watch::Sender::new(Vec::new()),
         }))
+    }
+
+    /// Which take this is.
+    pub fn take(&self) -> TakeId {
+        self.take
     }
 
     /// Hides everything screenyap draws, the ink and the recording pill, or shows it again.
@@ -210,6 +222,8 @@ impl ActiveRecording {
     ///
     /// The caller adds every drawing finished before the stop first.
     pub async fn stop(self, desktop: &Desktop) -> StoppedRecording {
+        // The indicator goes first, so it cannot offer to stop a take that is already stopping.
+        desktop.hide_indicator().await;
         let Self {
             folder,
             created,

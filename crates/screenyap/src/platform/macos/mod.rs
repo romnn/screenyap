@@ -5,6 +5,7 @@ mod app;
 mod capture;
 mod clock;
 mod displays;
+mod indicator;
 mod input;
 mod overlay;
 mod setup;
@@ -27,7 +28,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::drawing::FinishedDrawing;
 use crate::geometry::Point;
 use crate::keys::KeyTracker;
-use crate::platform::{CaptureRequest, DesktopEvents, WindowInfo};
+use crate::platform::{CaptureRequest, DesktopEvents, TakeId, WindowInfo};
 use input::Routing;
 
 /// The desktop session screenyap runs in.
@@ -36,6 +37,8 @@ pub struct Desktop {
     /// Where the event tap sends the pointer, shared with the tap's thread.
     routing: Arc<Mutex<Routing>>,
     drawings: mpsc::UnboundedSender<FinishedDrawing>,
+    /// Where a click on the recording icon asks to stop its take.
+    stops: mpsc::UnboundedSender<TakeId>,
 }
 
 impl Desktop {
@@ -50,11 +53,16 @@ impl Desktop {
         events: DesktopEvents,
     ) -> impl Future<Output = eyre::Result<Self>> {
         let routing = Arc::new(Mutex::new(Routing::default()));
-        let connected =
-            input::spawn(tracker, Arc::clone(&routing), events.toggles).map(|()| Self {
-                routing,
-                drawings: events.drawings,
-            });
+        let DesktopEvents {
+            toggles,
+            drawings,
+            stops,
+        } = events;
+        let connected = input::spawn(tracker, Arc::clone(&routing), toggles).map(|()| Self {
+            routing,
+            drawings,
+            stops,
+        });
         std::future::ready(connected)
     }
 
@@ -89,6 +97,22 @@ impl Desktop {
         eyre::ensure!(shown, "the overlay could not be shown");
         // No recording pill yet on macOS.
         Ok(false)
+    }
+
+    /// Shows the recording icon for `take` in the menu bar; a click on it sends `take` to
+    /// [`DesktopEvents::stops`].
+    pub async fn show_indicator(&self, take: TakeId) {
+        let stops = self.stops.clone();
+        if let Err(err) = app::on_main(move |main| indicator::show(main, take, stops)).await {
+            tracing::warn!(?err, "failed to show the recording icon");
+        }
+    }
+
+    /// Removes the recording icon, if one shows.
+    pub async fn hide_indicator(&self) {
+        if let Err(err) = app::on_main(|_| indicator::hide()).await {
+            tracing::warn!(?err, "failed to remove the recording icon");
+        }
     }
 
     /// Removes the overlay and every drawing on it.

@@ -151,6 +151,7 @@ Each drawing is a moment with its time, its place on the screen, its still, and 
 | Hold <kbd>Ctrl</kbd>+<kbd>Shift</kbd> and drag | Draw a rectangle |
 | Hold <kbd>Ctrl</kbd>+<kbd>Alt</kbd> and drag | Erase |
 | Hold <kbd>Ctrl</kbd> and right-click | Clear every drawing |
+| Click the red icon in the top bar | Stop recording |
 
 </div>
 
