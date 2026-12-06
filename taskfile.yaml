@@ -33,6 +33,11 @@ tasks:
     cmds:
       - ./scripts/release.sh
 
+  release:dry-run:
+    desc: "check dist/ and write the checksums and the cask as a release would, publishing nothing"
+    cmds:
+      - ./scripts/release.sh --dry-run
+
   install:linux-deps:
     desc: "install the system packages the Linux build links (CI)"
     platforms: [linux]

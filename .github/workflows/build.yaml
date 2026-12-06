@@ -13,3 +13,27 @@ concurrency:
 jobs:
     binaries:
         uses: ./.github/workflows/binaries.yaml
+
+    # Runs the release script on the archives above without publishing, so a tag's release
+    # cannot fail on something a pull request could have caught.
+    release:
+        name: release (dry-run)
+        runs-on: ubuntu-24.04
+        needs: [binaries]
+        timeout-minutes: 15
+        steps:
+            - uses: actions/checkout@v7
+            - uses: jdx/mise-action@v5
+              with:
+                  auto_update: true
+                  install: false
+                  cache: true
+                  env: false
+            - run: mise install task
+            - uses: actions/download-artifact@v8
+              with:
+                  pattern: screenyap-*
+                  path: dist
+                  merge-multiple: true
+            - name: Release (dry-run)
+              run: task release:dry-run
