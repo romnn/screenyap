@@ -57,8 +57,8 @@ struct PendingDrawing {
 }
 
 impl ActiveRecording {
-    /// Creates the recording's folder, starts the capture, shows the overlay and the indicator
-    /// for `take`; `None` when the user cancels choosing the window to record.
+    /// Creates the recording's folder for `take`, starts the capture and shows the overlay;
+    /// `None` when the user cancels choosing the window to record.
     ///
     /// With `sounds`, the capture plays a chime once the screen to record is settled, while the
     /// microphone is still off, and the stop plays another once it is off again.
@@ -114,7 +114,6 @@ impl ActiveRecording {
             }
         };
         tracing::info!(folder = %folder.display(), ?kind, "recording started");
-        desktop.show_indicator(take).await;
         Ok(Some(Self {
             take,
             folder,
@@ -222,8 +221,6 @@ impl ActiveRecording {
     ///
     /// The caller adds every drawing finished before the stop first.
     pub async fn stop(self, desktop: &Desktop) -> StoppedRecording {
-        // The indicator goes first, so it cannot offer to stop a take that is already stopping.
-        desktop.hide_indicator().await;
         let Self {
             folder,
             created,

@@ -96,6 +96,9 @@ export class Service {
     // sends back so it can never stop a later recording.
     ShowIndicator(take) {
         this.HideIndicator();
+        // Only alongside an overlay, whose owner watch removes the icon if screenyap goes away.
+        if (!this._overlay)
+            return;
         this._indicator = new Indicator(() => {
             this._dbus.emit_signal('StopRequested', new GLib.Variant('(t)', [take]));
         });

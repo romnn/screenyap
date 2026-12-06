@@ -28,11 +28,15 @@ pub fn show(main: MainThreadMarker, take: TakeId, stops: mpsc::UnboundedSender<T
         tracing::warn!("the menu bar item has no button; this recording shows no icon");
         return;
     };
-    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+    let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
         ns_string!("record.circle"),
         Some(ns_string!("screenyap is recording")),
-    );
-    button.setImage(image.as_deref());
+    ) else {
+        bar.removeStatusItem(&item);
+        tracing::warn!("macOS has no record symbol; this recording shows no icon");
+        return;
+    };
+    button.setImage(Some(&image));
     button.setContentTintColor(Some(&NSColor::systemRedColor()));
     button.setToolTip(Some(ns_string!("Stop the screenyap recording")));
     let click = StopClick::new(main, take, stops);

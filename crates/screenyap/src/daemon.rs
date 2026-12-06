@@ -69,7 +69,12 @@ pub async fn run(options: Options) -> eyre::Result<()> {
                         takes += 1;
                         let take = TakeId(takes);
                         match ActiveRecording::start(&desktop, take, kind, &output_dir, sounds).await {
-                            Ok(started) => recording = started,
+                            Ok(started) => {
+                                if let Some(active) = &started {
+                                    desktop.show_indicator(active.take()).await;
+                                }
+                                recording = started;
+                            }
                             Err(err) => report_start_failure(&desktop, &err).await,
                         }
                     }
@@ -163,6 +168,8 @@ async fn stop(
     drawings: &mut mpsc::UnboundedReceiver<FinishedDrawing>,
     deliveries: &mpsc::UnboundedSender<StoppedRecording>,
 ) {
+    // The indicator goes first, so it never offers to stop a take that is already stopping.
+    desktop.hide_indicator().await;
     // Ending the drawing is the desktop's barrier: once it returns, every drawing finished
     // before the stop is queued, and no new one starts.
     if let Err(err) = desktop.end_drawing().await {
