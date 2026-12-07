@@ -33,11 +33,22 @@ pub struct Recording {
     pub created: jiff::Timestamp,
     pub duration: Duration,
     pub video: VideoInfo,
-    pub source: Source,
     pub transcript: TranscriptOutcome,
-    pub moments: Vec<DrawMoment>,
-    /// Whether screenyap's recording pill shows in the video and the stills.
-    pub shows_pill: bool,
+    pub evidence: Evidence,
+}
+
+/// What is known about the take besides its video.
+#[derive(Clone, Debug)]
+pub enum Evidence {
+    /// The daemon saw the take through.
+    Captured {
+        source: Source,
+        moments: Vec<DrawMoment>,
+        /// Whether screenyap's recording pill shows in the video and the stills.
+        shows_pill: bool,
+    },
+    /// Only the video is left, so what was recorded, the drawings and the pill are not known.
+    VideoOnly,
 }
 
 /// The video file's format.
@@ -57,9 +68,6 @@ pub enum Source {
     Part {
         window_title: Option<String>,
     },
-    /// Not known: the take did not finish, and its folder was recovered from the video alone, so
-    /// what was recorded and the drawings are lost, although the video shows the drawings.
-    Unknown,
 }
 
 /// One finished drawing, placed on the video.
@@ -108,9 +116,19 @@ impl Recording {
     /// Whether everything was captured and processed.
     /// Whether every piece of evidence is there: the transcript and each drawing's frame.
     fn is_complete(&self) -> bool {
-        !matches!(self.source, Source::Unknown)
-            && matches!(self.transcript, TranscriptOutcome::Transcribed(_))
-            && self.moments.iter().all(|moment| moment.still.is_some())
+        let Evidence::Captured { moments, .. } = &self.evidence else {
+            return false;
+        };
+        matches!(self.transcript, TranscriptOutcome::Transcribed(_))
+            && moments.iter().all(|moment| moment.still.is_some())
+    }
+
+    /// The drawings' moments, none when only the video is left.
+    fn moments(&self) -> &[DrawMoment] {
+        match &self.evidence {
+            Evidence::Captured { moments, .. } => moments,
+            Evidence::VideoOnly => &[],
+        }
     }
 
     /// Renders the document.
@@ -140,15 +158,33 @@ impl Recording {
         } else {
             "Partial"
         };
-        let source = match &self.source {
-            Source::Screen => "full screen capture".to_owned(),
-            Source::Part {
-                window_title: Some(title),
-            } => format!("capture of one window, {title:?}, cropped from the screen"),
-            Source::Part { window_title: None } => {
-                "capture of an area the speaker chose, cropped from the screen".to_owned()
+        let (source, summary) = match &self.evidence {
+            Evidence::Captured {
+                source, moments, ..
+            } => {
+                let source = match source {
+                    Source::Screen => "full screen capture".to_owned(),
+                    Source::Part {
+                        window_title: Some(title),
+                    } => format!("capture of one window, {title:?}, cropped from the screen"),
+                    Source::Part { window_title: None } => {
+                        "capture of an area the speaker chose, cropped from the screen".to_owned()
+                    }
+                };
+                let summary = format!(
+                    "{} drawings over {}. Read the moments with the transcript around them.",
+                    moments.len(),
+                    clock(self.duration)
+                );
+                (source, summary)
             }
-            Source::Unknown => "not known; see Capture gaps".to_owned(),
+            Evidence::VideoOnly => (
+                "not known; see Capture gaps".to_owned(),
+                format!(
+                    "No drawing moments were recovered from this {} recording; the drawings show in the video.",
+                    clock(self.duration)
+                ),
+            ),
         };
         let transcript = match &self.transcript {
             TranscriptOutcome::Transcribed(transcript) => format!(
@@ -186,14 +222,13 @@ impl Recording {
 
                 ## Summary
 
-                - {moments} drawings over {duration}. Read the moments with the transcript around them.
+                - {summary}
 
             ",
                 version = env!("CARGO_PKG_VERSION"),
                 created = self.created.round(jiff::Unit::Millisecond).unwrap_or(self.created),
                 duration_ms = self.duration.as_millis(),
                 duration = clock(self.duration),
-                moments = self.moments.len(),
             }
         ));
     }
@@ -201,7 +236,7 @@ impl Recording {
     fn write_guidance(&self, document: &mut String) {
         let fps = self.video.frames_per_second;
         let example = self
-            .moments
+            .moments()
             .first()
             .map_or(Duration::from_secs(12), |moment| moment.finished);
         document.write_fmt(format_args!(
@@ -225,7 +260,12 @@ impl Recording {
 
             ",
                 at = seconds(example),
-                pill = if self.shows_pill { PILL_NOTE } else { "" },
+                pill = match self.evidence {
+                    Evidence::Captured {
+                        shows_pill: true, ..
+                    } => PILL_NOTE,
+                    _ => "",
+                },
             }
         ));
     }
@@ -238,9 +278,9 @@ impl Recording {
             - Clicks, scrolling and typing are not logged; they show only in the video.
             - Erasing and clearing drawings are not moments; the video shows their effect.
         "});
-        if matches!(self.source, Source::Unknown) {
+        if matches!(self.evidence, Evidence::VideoOnly) {
             document.write_fmt(format_args!(
-                "- The take did not finish, and screenyap recovered this folder from {VIDEO_FILE} alone: the drawings were not kept, so there are no moments, and whether it shows the full screen or one window is not known. The drawings are burned into the video; look for them there.\n"
+                "- The take did not finish, and screenyap recovered this folder from {VIDEO_FILE} alone: the drawings were not kept, so there are no moments, and whether it shows the full screen or one window is not known. The drawings are burned into the video; look for them there. A red dot and timer in a dark pill at the bottom center, if the video shows one, is screenyap's recording indicator, not part of the interface.\n"
             ));
         }
         if let TranscriptOutcome::Failed { reason } = &self.transcript {
@@ -248,7 +288,11 @@ impl Recording {
                 "- No transcript: transcription failed ({reason}). Listen to the audio of {VIDEO_FILE} instead.\n"
             ));
         }
-        for moment in self.moments.iter().filter(|moment| moment.still.is_none()) {
+        for moment in self
+            .moments()
+            .iter()
+            .filter(|moment| moment.still.is_none())
+        {
             document.write_fmt(format_args!(
                 "- The drawing finished at {} has no frame: no captured frame in the next 1.5 seconds clearly showed it. Extract frames from {VIDEO_FILE} around that time instead.\n",
                 clock(moment.finished)
@@ -259,7 +303,7 @@ impl Recording {
 
     fn write_moments(&self, document: &mut String) {
         let moments: Vec<MomentJson<'_>> = self
-            .moments
+            .moments()
             .iter()
             .map(|moment| {
                 let Point { x, y } = moment.bounds.center();
@@ -286,7 +330,7 @@ impl Recording {
         let json = serde_json::to_string_pretty(&moments).unwrap_or_else(|_| "[]".to_owned());
         document.write_fmt(format_args!("## Key moments\n\n```json\n{json}\n```\n\n"));
 
-        for (moment, json) in self.moments.iter().zip(&moments) {
+        for (moment, json) in self.moments().iter().zip(&moments) {
             document.write_fmt(format_args!(
                 "### {}, {}\n\n- Caption: {}\n",
                 clock(moment.finished),
@@ -383,41 +427,51 @@ mod tests {
                 height: 1440,
                 frames_per_second: 60,
             },
-            source: Source::Part {
-                window_title: Some("Settings — Firefox".to_owned()),
-            },
-            shows_pill: false,
             transcript,
-            moments: vec![
-                DrawMoment {
-                    shape: Shape::Rectangle,
-                    started: Duration::from_millis(8_120),
-                    finished: Duration::from_millis(8_410),
-                    still: Some(Still {
-                        file: "frames/000000008433.png".to_owned(),
-                        at: Duration::from_millis(8_433),
-                    }),
-                    bounds: Rect {
-                        x: 0.004_68,
-                        y: 0.002_77,
-                        width: 0.9921,
-                        height: 0.1222,
-                    },
+            evidence: Evidence::Captured {
+                source: Source::Part {
+                    window_title: Some("Settings — Firefox".to_owned()),
                 },
-                DrawMoment {
-                    shape: Shape::Pen,
-                    started: Duration::from_secs(20),
-                    finished: Duration::from_secs(21),
-                    still: None,
-                    bounds: Rect {
-                        x: 0.5,
-                        y: 0.5,
-                        width: 0.1,
-                        height: 0.1,
+                shows_pill: false,
+                moments: vec![
+                    DrawMoment {
+                        shape: Shape::Rectangle,
+                        started: Duration::from_millis(8_120),
+                        finished: Duration::from_millis(8_410),
+                        still: Some(Still {
+                            file: "frames/000000008433.png".to_owned(),
+                            at: Duration::from_millis(8_433),
+                        }),
+                        bounds: Rect {
+                            x: 0.004_68,
+                            y: 0.002_77,
+                            width: 0.9921,
+                            height: 0.1222,
+                        },
                     },
-                },
-            ],
+                    DrawMoment {
+                        shape: Shape::Pen,
+                        started: Duration::from_secs(20),
+                        finished: Duration::from_secs(21),
+                        still: None,
+                        bounds: Rect {
+                            x: 0.5,
+                            y: 0.5,
+                            width: 0.1,
+                            height: 0.1,
+                        },
+                    },
+                ],
+            },
         }
+    }
+
+    /// The fixture's drawings.
+    fn moments(recording: &mut Recording) -> &mut Vec<DrawMoment> {
+        let Evidence::Captured { moments, .. } = &mut recording.evidence else {
+            panic!("the fixture has captured evidence");
+        };
+        moments
     }
 
     fn transcribed() -> TranscriptOutcome {
@@ -442,7 +496,7 @@ mod tests {
     fn a_complete_recording_has_every_required_section() {
         // Complete means a transcript and a frame for every drawing.
         let mut complete = recording(transcribed());
-        complete.moments.retain(|moment| moment.still.is_some());
+        moments(&mut complete).retain(|moment| moment.still.is_some());
         let document = complete.render();
 
         // The identity comment opens the document, as AREC requires.
@@ -503,7 +557,9 @@ mod tests {
     fn the_guidance_names_the_recording_pill_only_when_it_shows() {
         let mut shown = recording(transcribed());
         assert!(!shown.render().contains("recording indicator"));
-        shown.shows_pill = true;
+        if let Evidence::Captured { shows_pill, .. } = &mut shown.evidence {
+            *shows_pill = true;
+        }
         assert!(shown.render().contains(
             "The red dot and timer in a dark pill at the bottom center are screenyap's recording \
              indicator"
@@ -514,14 +570,21 @@ mod tests {
     #[test]
     fn a_recovered_recording_is_partial_and_says_the_drawings_are_lost() {
         let mut recovered = recording(transcribed());
-        recovered.source = Source::Unknown;
-        recovered.moments.clear();
+        recovered.evidence = Evidence::VideoOnly;
         let document = recovered.render();
         assert!(document.contains("- Status: Partial"));
         assert!(document.contains("- Source: not known; see Capture gaps"));
+        assert!(
+            document
+                .contains("- No drawing moments were recovered from this 00:00:30.500 recording")
+        );
         assert!(document.contains(
-            "- The take did not finish, and screenyap recovered this folder from recording.mp4 alone"
+            "- The take did not finish, and screenyap recovered this folder from recording.mp4 \
+             alone: the drawings were not kept, so there are no moments"
         ));
+        assert!(document.contains("## Key moments\n\n```json\n[]\n```"));
+        // Whether the pill shows is not known, so the guidance does not claim it does.
+        assert!(!document.contains("are screenyap's recording indicator"));
     }
 
     #[test]

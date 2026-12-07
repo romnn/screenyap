@@ -128,7 +128,7 @@ fn run(options: Options) -> eyre::Result<()> {
         }
         Some(Command::Recover { folder }) => {
             let transcriber = Transcriber::new(&config.transcription, api_key)?;
-            let folder = runtime.block_on(recording::recover(&folder, &transcriber))?;
+            runtime.block_on(recording::recover(&folder, &transcriber))?;
             // The folder's path on stdout lets scripts pick it up, as the daemon prints it.
             println!("{}", folder.display());
             return Ok(());
