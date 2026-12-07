@@ -46,6 +46,8 @@ pub enum Evidence {
         moments: Vec<DrawMoment>,
         /// Whether screenyap's recording pill shows in the video and the stills.
         shows_pill: bool,
+        /// Why the capture ended badly, when it did; the video then holds what reached the disk.
+        capture_failure: Option<String>,
     },
     /// Only the video is left, so what was recorded, the drawings and the pill are not known.
     VideoOnly,
@@ -116,7 +118,12 @@ impl Recording {
     /// Whether everything was captured and processed.
     /// Whether every piece of evidence is there: the transcript and each drawing's frame.
     fn is_complete(&self) -> bool {
-        let Evidence::Captured { moments, .. } = &self.evidence else {
+        let Evidence::Captured {
+            moments,
+            capture_failure: None,
+            ..
+        } = &self.evidence
+        else {
             return false;
         };
         matches!(self.transcript, TranscriptOutcome::Transcribed(_))
@@ -283,6 +290,15 @@ impl Recording {
                 "- The take did not finish, and screenyap recovered this folder from {VIDEO_FILE} alone: the drawings were not kept, so there are no moments, and whether it shows the full screen or one window is not known. The drawings are burned into the video; look for them there. A red dot and timer in a dark pill at the bottom center, if the video shows one, is screenyap's recording indicator, not part of the interface.\n"
             ));
         }
+        if let Evidence::Captured {
+            capture_failure: Some(reason),
+            ..
+        } = &self.evidence
+        {
+            document.write_fmt(format_args!(
+                "- The capture ended with an error ({reason}); {VIDEO_FILE} holds what reached the disk and may end early.\n"
+            ));
+        }
         if let TranscriptOutcome::Failed { reason } = &self.transcript {
             document.write_fmt(format_args!(
                 "- No transcript: transcription failed ({reason}). Listen to the audio of {VIDEO_FILE} instead.\n"
@@ -433,6 +449,7 @@ mod tests {
                     window_title: Some("Settings — Firefox".to_owned()),
                 },
                 shows_pill: false,
+                capture_failure: None,
                 moments: vec![
                     DrawMoment {
                         shape: Shape::Rectangle,
@@ -585,6 +602,25 @@ mod tests {
         assert!(document.contains("## Key moments\n\n```json\n[]\n```"));
         // Whether the pill shows is not known, so the guidance does not claim it does.
         assert!(!document.contains("are screenyap's recording indicator"));
+    }
+
+    /// A capture that failed still yields a document, which says so.
+    #[test]
+    fn a_failed_capture_makes_the_recording_partial() {
+        let mut failed = recording(transcribed());
+        if let Evidence::Captured {
+            capture_failure, ..
+        } = &mut failed.evidence
+        {
+            *capture_failure = Some("the screen sharing ended".to_owned());
+        }
+        moments(&mut failed).retain(|moment| moment.still.is_some());
+        let document = failed.render();
+        assert!(document.contains("- Status: Partial"));
+        assert!(document.contains(
+            "- The capture ended with an error (the screen sharing ended); recording.mp4 holds \
+             what reached the disk and may end early."
+        ));
     }
 
     #[test]

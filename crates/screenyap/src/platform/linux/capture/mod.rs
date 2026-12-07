@@ -43,9 +43,6 @@ use portal::PortalSession;
 /// How long the pipeline may take to deliver its first frame.
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// How long finalizing the MP4 may take after the end of the stream is sent.
-const STOP_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// A running capture; [`Capture::stop`] finalizes the video.
 #[derive(Debug)]
 pub struct Capture {
@@ -288,9 +285,12 @@ impl Capture {
 
     /// Ends the stream, waits for the MP4 to be finalized, and closes the portal session.
     ///
+    /// The wait has no deadline: a busy machine finishes the file however long that takes, and
+    /// shutting the pipeline down early would discard what its queues still hold.
+    ///
     /// # Errors
     ///
-    /// Returns an error when the pipeline failed or does not finalize the file in time.
+    /// Returns an error when the pipeline failed.
     pub async fn stop(self) -> eyre::Result<CaptureSummary> {
         let Self {
             pipeline,
@@ -299,25 +299,27 @@ impl Capture {
             portal,
             ..
         } = self;
-        if !pipeline.send_event(gst::event::Eos::new()) {
-            tracing::debug!("the pipeline was already ending");
+        // Sending the event can block while the sources are busy, so it runs off the runtime.
+        let sent = tokio::task::spawn_blocking({
+            let pipeline = pipeline.clone();
+            move || pipeline.send_event(gst::event::Eos::new())
+        })
+        .await;
+        if !matches!(sent, Ok(true)) {
+            tracing::debug!(?sent, "the pipeline was already ending");
         }
-        let finished = tokio::time::timeout(
-            STOP_TIMEOUT,
-            progress
-                .wait_for(|progress| matches!(progress, Progress::Finished | Progress::Failed(_))),
-        )
-        .await
-        .map(|progress| progress.map(|progress| progress.clone()));
+        let finished = progress
+            .wait_for(|progress| matches!(progress, Progress::Finished | Progress::Failed(_)))
+            .await
+            .map(|progress| progress.clone());
         pipeline::shut_down(&pipeline);
         if let Some(portal) = portal {
             portal::close_portal(portal).await;
         }
         match finished {
-            Ok(Ok(Progress::Finished)) => {}
-            Ok(Ok(Progress::Failed(err))) => eyre::bail!("the capture failed: {err}"),
-            Ok(_) => eyre::bail!("the capture pipeline went away before finalizing the video"),
-            Err(_) => eyre::bail!("the video was not finalized within {STOP_TIMEOUT:?}"),
+            Ok(Progress::Finished) => {}
+            Ok(Progress::Failed(err)) => eyre::bail!("the capture failed: {err}"),
+            _ => eyre::bail!("the capture pipeline went away before finalizing the video"),
         }
         Ok(CaptureSummary {
             duration: timing.duration(),

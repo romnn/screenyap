@@ -234,11 +234,11 @@ impl ActiveRecording {
         self.capture.ended().await;
     }
 
-    /// Ends the recording: lets the still searches finish while the capture still runs,
-    /// finalizes the video and removes the overlay.
+    /// Ends the take now: nothing captured from here on reaches the video, the overlay goes, and
+    /// the stop chime plays; what is left to save is returned.
     ///
     /// The caller adds every drawing finished before the stop first.
-    pub async fn stop(self, desktop: &Desktop) -> StoppedRecording {
+    pub async fn stop(self, desktop: &Desktop) -> SavingRecording {
         let Self {
             folder,
             claim,
@@ -250,8 +250,53 @@ impl ActiveRecording {
             recording_pill,
             ..
         } = self;
-        // Each search gives up STILL_TIMEOUT after its drawing, so this wait is bounded, and the
-        // last drawing's frame is recorded before the capture stops.
+        // The cut ends the video and the audio here, so the chime after it is never recorded.
+        capture.pause();
+        if let Err(err) = desktop.end_overlay().await {
+            tracing::warn!(?err, "failed to remove the drawing overlay");
+        }
+        if sounds {
+            tokio::spawn(chime::announce(Chime::Stop));
+        }
+        SavingRecording {
+            folder,
+            claim,
+            created,
+            source,
+            capture,
+            drawings,
+            recording_pill,
+        }
+    }
+}
+
+/// A take that has ended and whose video is still being finished.
+#[derive(Debug)]
+pub struct SavingRecording {
+    folder: PathBuf,
+    claim: Claim,
+    created: jiff::Timestamp,
+    source: Source,
+    capture: Capture,
+    drawings: Vec<PendingDrawing>,
+    recording_pill: bool,
+}
+
+impl SavingRecording {
+    /// Lets the still searches finish and the video be finalized, however long the machine
+    /// takes; nothing here gives up on a timer.
+    pub async fn finish(self) -> StoppedRecording {
+        let Self {
+            folder,
+            claim,
+            created,
+            source,
+            capture,
+            drawings,
+            recording_pill,
+        } = self;
+        // Each search gives up STILL_TIMEOUT after its drawing, and the frames it can use came
+        // before the cut.
         let mut moments = Vec::with_capacity(drawings.len());
         for drawing in drawings {
             let still = drawing.still.await.unwrap_or_else(|err| {
@@ -267,21 +312,19 @@ impl ActiveRecording {
             });
         }
         let summary = capture.stop().await;
-        if let Ok(CaptureSummary { duration }) = &summary {
-            tracing::info!(
+        match &summary {
+            Ok(CaptureSummary { duration }) => tracing::info!(
                 folder = %folder.display(),
                 ?duration,
                 drawings = moments.len(),
                 stills = moments.iter().filter(|moment| moment.still.is_some()).count(),
-                "recording stopped; transcribing"
-            );
-        }
-        // The capture has stopped, so the chime plays while the microphone is off.
-        if sounds {
-            chime::announce(Chime::Stop).await;
-        }
-        if let Err(err) = desktop.end_overlay().await {
-            tracing::warn!(?err, "failed to remove the drawing overlay");
+                "recording saved; transcribing"
+            ),
+            Err(err) => tracing::warn!(
+                ?err,
+                folder = %folder.display(),
+                "the capture ended with an error; delivering what is on disk"
+            ),
         }
         StoppedRecording {
             folder,
@@ -310,9 +353,12 @@ pub struct StoppedRecording {
 impl StoppedRecording {
     /// Transcribes the audio and writes the AREC document, and returns the folder.
     ///
+    /// A capture that ended with an error still delivers what reached the disk, as a partial
+    /// recording that names the error.
+    ///
     /// # Errors
     ///
-    /// Returns an error when the video was not finalized or the document cannot be written.
+    /// Returns an error when the video cannot be read or the document cannot be written.
     pub async fn deliver(self, transcriber: &Transcriber) -> eyre::Result<PathBuf> {
         let Self {
             folder,
@@ -323,11 +369,11 @@ impl StoppedRecording {
             moments,
             recording_pill,
         } = self;
-        summary.wrap_err_with(|| format!("the video in {} is not usable", folder.display()))?;
         let evidence = Evidence::Captured {
             source,
             moments,
             shows_pill: recording_pill,
+            capture_failure: summary.err().map(|err| format!("{err:#}")),
         };
         document::publish(&folder, &claim, created, evidence, transcriber).await?;
         Ok(folder)

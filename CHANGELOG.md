@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Stopping a recording answers at once with the chime and a notification, and the recording is saved in the background however busy the machine is.** A press while it saves starts nothing; a recording whose capture failed is still delivered, marked partial.
 - **A recording is written to disk as it goes, so it plays up to its last second even when screenyap crashes or a stop never finishes.** `recording.mp4` is now a fragmented MP4.
 - **The microphone keeps every word while the machine is busy, and the transcript stays aligned with the video where audio was lost.**
 - **`screenyap recover <FOLDER>` finishes the folder of a take that did not finish: it transcribes the video and writes `recording.arec`.** The document is Partial and says the drawings were lost.

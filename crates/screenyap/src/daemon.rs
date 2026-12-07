@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use color_eyre::eyre::{self, WrapErr as _};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 use crate::drawing::FinishedDrawing;
 use crate::keys::KeyTracker;
@@ -57,6 +58,8 @@ pub async fn run(options: Options) -> eyre::Result<()> {
     let (deliveries, queue) = mpsc::unbounded_channel();
     let delivery = tokio::spawn(deliver_in_order(queue, Arc::clone(&desktop), transcriber));
     let mut recording: Option<ActiveRecording> = None;
+    // The take whose video is still being finished, which holds the desktop until it is.
+    let mut saving: Option<JoinHandle<()>> = None;
     let mut takes = 0;
     tracing::info!("screenyap is ready");
 
@@ -65,6 +68,9 @@ pub async fn run(options: Options) -> eyre::Result<()> {
             toggle = toggles.recv() => {
                 let Some(toggle) = toggle else { break Ok(()) };
                 match (toggle, recording.take()) {
+                    (Toggle::Recording(_), None) if saving.as_ref().is_some_and(|task| !task.is_finished()) => {
+                        report_still_saving(&desktop).await;
+                    }
                     (Toggle::Recording(kind), None) => {
                         takes += 1;
                         let take = TakeId(takes);
@@ -79,7 +85,7 @@ pub async fn run(options: Options) -> eyre::Result<()> {
                         }
                     }
                     (Toggle::Recording(_), Some(active)) => {
-                        stop(active, &desktop, &mut drawings, &deliveries).await;
+                        saving = Some(stop(active, &desktop, &mut drawings, &deliveries).await);
                     }
                     (Toggle::Hidden, Some(mut active)) => {
                         active.toggle_hidden(&desktop).await;
@@ -94,7 +100,7 @@ pub async fn run(options: Options) -> eyre::Result<()> {
                 match recording.take() {
                     Some(active) if active.take() == take => {
                         tracing::info!("the recording indicator asked to stop the recording");
-                        stop(active, &desktop, &mut drawings, &deliveries).await;
+                        saving = Some(stop(active, &desktop, &mut drawings, &deliveries).await);
                     }
                     other => recording = other,
                 }
@@ -107,7 +113,7 @@ pub async fn run(options: Options) -> eyre::Result<()> {
             () = capture_ended(recording.as_ref()) => {
                 if let Some(active) = recording.take() {
                     tracing::warn!("the capture ended on its own; finishing the recording");
-                    stop(active, &desktop, &mut drawings, &deliveries).await;
+                    saving = Some(stop(active, &desktop, &mut drawings, &deliveries).await);
                 }
             }
             reason = desktop.overlay_stopped() => {
@@ -122,7 +128,11 @@ pub async fn run(options: Options) -> eyre::Result<()> {
 
     tracing::info!("stopping");
     if let Some(active) = recording.take() {
-        stop(active, &desktop, &mut drawings, &deliveries).await;
+        saving = Some(stop(active, &desktop, &mut drawings, &deliveries).await);
+    }
+    if let Some(task) = saving {
+        tracing::info!("waiting for the last recording to be saved");
+        task.await?;
     }
     drop(deliveries);
     delivery.await?;
@@ -161,13 +171,14 @@ async fn capture_ended(recording: Option<&ActiveRecording>) {
     }
 }
 
-/// Stops a recording with every drawing finished before the stop, and queues it for delivery.
+/// Ends a take at once, with every drawing finished before the stop, and finishes saving it in
+/// the background, which then queues it for delivery.
 async fn stop(
     mut active: ActiveRecording,
     desktop: &Desktop,
     drawings: &mut mpsc::UnboundedReceiver<FinishedDrawing>,
     deliveries: &mpsc::UnboundedSender<StoppedRecording>,
-) {
+) -> JoinHandle<()> {
     // The indicator goes first, so it never offers to stop a take that is already stopping.
     desktop.hide_indicator().await;
     // Ending the drawing is the desktop's barrier: once it returns, every drawing finished
@@ -178,10 +189,25 @@ async fn stop(
     while let Ok(drawing) = drawings.try_recv() {
         active.add_drawing(&drawing);
     }
-    let stopped = active.stop(desktop).await;
-    if deliveries.send(stopped).is_err() {
-        tracing::error!("the delivery of recordings stopped; this recording is not transcribed");
-    }
+    let saving = active.stop(desktop).await;
+    notify(
+        desktop,
+        "Recording stopped",
+        "Saving it; the folder goes on the clipboard when it is ready.",
+        None,
+    )
+    .await;
+    tokio::spawn({
+        let deliveries = deliveries.clone();
+        async move {
+            let stopped = saving.finish().await;
+            if deliveries.send(stopped).is_err() {
+                tracing::error!(
+                    "the delivery of recordings stopped; this recording is not transcribed"
+                );
+            }
+        }
+    })
 }
 
 /// Transcribes and hands over each stopped recording, in the order they stopped.
@@ -191,13 +217,6 @@ async fn deliver_in_order(
     transcriber: Transcriber,
 ) {
     while let Some(stopped) = queue.recv().await {
-        notify(
-            &desktop,
-            "Finishing the recording",
-            "Transcribing, then the folder goes on the clipboard.",
-            None,
-        )
-        .await;
         match stopped.deliver(&transcriber).await {
             Ok(folder) => hand_over(&desktop, &folder).await,
             Err(err) => {
@@ -222,6 +241,17 @@ async fn hand_over(desktop: &Desktop, folder: &Path) {
     };
     notify(desktop, "Recording ready", &body, Some(folder)).await;
     tracing::info!(folder = %path, "recording ready");
+}
+
+/// Says why a press started no recording while the last one is still being saved.
+async fn report_still_saving(desktop: &Desktop) {
+    notify(
+        desktop,
+        "Still saving the last recording",
+        "A new recording can start once it is saved.",
+        None,
+    )
+    .await;
 }
 
 async fn report_start_failure(desktop: &Desktop, err: &eyre::Report) {
