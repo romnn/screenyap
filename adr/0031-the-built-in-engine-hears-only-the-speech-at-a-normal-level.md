@@ -15,10 +15,10 @@ Before the built-in engine runs, each piece of audio is prepared in two steps.
 
 1. Silero finds the speech, through the whisper.cpp that Clipy already links (`whisper-rs-sys`, pinned to Clipy's version), with a lower threshold than whisper.cpp's default and 200 ms kept around each stretch.
    Everything else is muted.
-2. Each stretch of speech is scaled on its own so its level reaches -18 dBFS RMS, by at most 40 dB up or 20 dB down, and samples pushed past full scale are clipped.
-   Every stretch Silero found then clears the engine's silence gate, which skips only what was muted.
+2. Each stretch of speech quieter than -18 dBFS RMS is raised on its own to that level, by at most 40 dB, and samples pushed past full scale are clipped.
+   Louder stretches are left as they are, since turning one down could take a quiet word in it under the engine's silence gate.
 
-When Silero finds no speech in a piece, or cannot run, nothing is muted: the whole piece is scaled to that level and reaches Whisper, as it would reach the endpoint.
+When Silero finds no speech in a piece, or cannot run, nothing is muted: the whole piece is raised to that level and reaches Whisper, as it would reach the endpoint.
 
 The Silero model, v6.2.0 from `ggml-org/whisper-vad` at a pinned commit, is downloaded with a pinned checksum the first time it is needed, to the same folder as the Whisper model, and checked again before each use.
 

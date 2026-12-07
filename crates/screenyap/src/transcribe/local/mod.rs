@@ -185,8 +185,8 @@ mod tests {
         }
     }
 
-    /// When Silero finds no speech, nothing is muted: all of the piece is raised and reaches
-    /// Whisper, so a reply Silero missed is not lost.
+    /// When Silero finds no speech, nothing is muted and all of the piece is raised, so a
+    /// reply Silero missed is not lost.
     #[test]
     fn a_piece_without_detected_speech_is_kept_whole() {
         let mut samples = vec![0.004; 10];

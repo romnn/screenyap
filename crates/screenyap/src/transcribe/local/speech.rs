@@ -24,9 +24,9 @@ const MODEL_SHA256: &str = "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391a
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Samples whisper.cpp may round the audio up by, one Silero window, which the length it is
-/// given must leave room for in a C `int`.
-const WINDOW: usize = 512;
+/// Samples whisper.cpp may add to the audio's length, rounding it to Silero's windows and
+/// padding the speech it finds, which the length it is given must leave room for in a C `int`.
+const HEADROOM: usize = 16_000;
 
 /// Samples in one centisecond of 16 kHz audio, the unit whisper.cpp gives speech times in.
 const SAMPLES_PER_CENTISECOND: f32 = 160.0;
@@ -134,7 +134,7 @@ impl Detector {
         }
         let count = c_int::try_from(samples.len())
             .ok()
-            .filter(|_| c_int::try_from(samples.len() + WINDOW).is_ok())
+            .filter(|_| c_int::try_from(samples.len() + HEADROOM).is_ok())
             .ok_or_eyre("the audio is too long for speech detection")?;
         // SAFETY: the default parameters take no input.
         let mut params = unsafe { whisper::whisper_vad_default_params() };
