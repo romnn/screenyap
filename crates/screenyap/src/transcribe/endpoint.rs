@@ -56,6 +56,14 @@ pub enum EndpointError {
     NoTimestamps { url: String },
 }
 
+impl EndpointError {
+    /// Whether the request ran out of time, either connecting or waiting for the answer.
+    #[must_use]
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Request { source, .. } if source.is_timeout())
+    }
+}
+
 /// The `verbose_json` response.
 #[derive(serde::Deserialize)]
 struct Verbose {
@@ -125,7 +133,7 @@ impl Endpoint {
         for (index, chunk) in speech.samples.chunks(chunk_samples.max(1)).enumerate() {
             let offset = speech.offset + Speech::duration_of(index * chunk_samples);
             let response = self.request(chunk).await?;
-            match response.segments {
+            match response.segments.filter(|found| !found.is_empty()) {
                 Some(found) => segments.extend(found.into_iter().map(|segment| Segment {
                     start: offset + seconds(segment.start),
                     end: offset + seconds(segment.end),
@@ -266,6 +274,14 @@ mod tests {
         };
         let port = serve_once(
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 22\r\n\r\n{\"text\":\"hello there\"}",
+        );
+        let endpoint =
+            Endpoint::new(&format!("http://127.0.0.1:{port}/v1"), "whisper-1", None).unwrap();
+        let err = endpoint.transcribe(&speech).await.err().unwrap();
+        assert!(matches!(err, EndpointError::NoTimestamps { .. }), "{err:?}");
+
+        let port = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 36\r\n\r\n{\"text\":\"hello there\",\"segments\":[]}",
         );
         let endpoint =
             Endpoint::new(&format!("http://127.0.0.1:{port}/v1"), "whisper-1", None).unwrap();

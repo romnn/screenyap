@@ -11,15 +11,21 @@ use clipy_local_stt::{CancelToken, LocalModelId, SttError};
 use super::audio::{SAMPLE_RATE, Speech};
 use super::{Segment, Transcript, TranscriptOutcome};
 
-/// The peak the engine gets the audio at, about -3 dBFS.
+/// The level the engine gets the loudest speech at, about -10 dBFS.
 ///
-/// The engine takes everything under -30 dBFS for silence and skips it, and a quiet microphone
-/// records whole takes under that.
-const PEAK: f32 = 0.7;
+/// The engine takes every 0.4 s in which no sample reaches -30 dBFS for silence and skips it,
+/// and a quiet microphone records whole takes under that.
+const LOUD: f32 = 0.3;
 
-/// The most the audio is raised, 40 dB, so a take of near silence stays silent rather than
-/// becoming loud noise the model hears words in.
-const MAX_GAIN: f32 = 100.0;
+/// The built-in engine did not transcribe all of the speech.
+#[derive(Debug, thiserror::Error)]
+enum LocalError {
+    #[error(transparent)]
+    Engine(#[from] SttError),
+    /// The engine transcribed some stretches and failed on others, which it reports as gaps.
+    #[error("it could not transcribe {0} stretches of the speech")]
+    Gaps(usize),
+}
 
 /// Transcribes `speech` on this machine with the configured model.
 pub async fn transcribe(mut pieces: Vec<Speech>, model: &str) -> TranscriptOutcome {
@@ -43,7 +49,7 @@ pub async fn transcribe(mut pieces: Vec<Speech>, model: &str) -> TranscriptOutco
     }
 }
 
-fn transcribe_blocking(pieces: &[Speech], model: LocalModelId) -> Result<Transcript, SttError> {
+fn transcribe_blocking(pieces: &[Speech], model: LocalModelId) -> Result<Transcript, LocalError> {
     let models = model_dir();
     let cancel = CancelToken::new();
     let mut progress = |_| {};
@@ -69,6 +75,9 @@ fn transcribe_blocking(pieces: &[Speech], model: LocalModelId) -> Result<Transcr
             }
             transcribed => transcribed?,
         };
+        if !transcript.gaps.is_empty() {
+            return Err(LocalError::Gaps(transcript.gaps.len()));
+        }
         segments.extend(transcript.segments.into_iter().map(|segment| Segment {
             start: speech.offset + Duration::from_millis(segment.start_ms),
             end: speech.offset + Duration::from_millis(segment.end_ms),
@@ -81,18 +90,41 @@ fn transcribe_blocking(pieces: &[Speech], model: LocalModelId) -> Result<Transcr
     })
 }
 
-/// Raises quiet audio to [`PEAK`], by at most [`MAX_GAIN`], so the engine hears it.
+/// Raises quiet audio so its loudest speech reaches [`LOUD`], so the engine hears it.
+///
+/// The level of the loudest speech is the one a thousandth of the samples exceed, so a click
+/// does not set it; louder samples are clipped.
+/// A take with no sample over -60 dBFS there is left as it is.
 fn raise(pieces: &mut [Speech]) {
-    let peak = pieces
-        .iter()
-        .flat_map(|piece| &piece.samples)
-        .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
-    if peak == 0.0 || peak >= PEAK {
+    // A histogram of levels in steps of 1/1000 of full scale, the lowest step being silence.
+    let mut counts = [0_usize; 1001];
+    for sample in pieces.iter().flat_map(|piece| &piece.samples) {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "the level is clamped to 0..=1000 first"
+        )]
+        let step = (sample.abs().min(1.0) * 1000.0) as usize;
+        if let Some(count) = counts.get_mut(step) {
+            *count += 1;
+        }
+    }
+    let louder_allowed = counts.iter().sum::<usize>() / 1000;
+    let mut louder = 0;
+    let Some((step, _)) = counts.iter().enumerate().skip(1).rev().find(|(_, count)| {
+        louder += *count;
+        louder > louder_allowed
+    }) else {
+        return;
+    };
+    #[expect(clippy::cast_precision_loss, reason = "the step is at most 1000")]
+    let loudest_speech = step as f32 / 1000.0;
+    if loudest_speech >= LOUD {
         return;
     }
-    let gain = (PEAK / peak).min(MAX_GAIN);
+    let gain = LOUD / loudest_speech;
     for sample in pieces.iter_mut().flat_map(|piece| &mut piece.samples) {
-        *sample *= gain;
+        *sample = (*sample * gain).clamp(-1.0, 1.0);
     }
 }
 
@@ -112,28 +144,28 @@ mod tests {
         }
     }
 
-    /// A microphone that peaks under the engine's silence level is raised to [`PEAK`] across
-    /// all pieces alike.
+    /// Quiet speech is raised to [`LOUD`] across all pieces alike, and a click louder than
+    /// the speech neither sets the level nor stays unclipped.
     #[test]
-    fn quiet_audio_is_raised_to_the_peak() {
-        let mut pieces = [piece(vec![0.02, -0.01]), piece(vec![0.007])];
-        raise(&mut pieces);
-        let samples: Vec<f32> = pieces
-            .iter()
-            .flat_map(|piece| piece.samples.clone())
+    fn quiet_speech_is_raised_past_a_click() {
+        let mut speech: Vec<f32> = (0..4000)
+            .map(|index| if index % 2 == 0 { 0.02 } else { -0.01 })
             .collect();
-        let expected = [0.7, -0.35, 0.245];
-        for (sample, expected) in samples.iter().zip(expected) {
-            assert!((sample - expected).abs() < 1e-6, "{samples:?}");
-        }
+        speech[100] = 0.5;
+        let mut pieces = [piece(speech), piece(vec![0.005; 1000])];
+        raise(&mut pieces);
+        assert!((pieces[0].samples[0] - LOUD).abs() < 1e-6);
+        assert!((pieces[0].samples[1] + LOUD / 2.0).abs() < 1e-6);
+        assert!((pieces[0].samples[100] - 1.0).abs() < f32::EPSILON);
+        assert!((pieces[1].samples[0] - LOUD / 4.0).abs() < 1e-6);
     }
 
-    /// Near silence is raised by at most [`MAX_GAIN`], and loud audio is left alone.
+    /// A take under -60 dBFS throughout, and a loud one, are left as they are.
     #[test]
-    fn near_silence_stays_quiet_and_loud_audio_is_untouched() {
-        let mut quiet = [piece(vec![0.000_01])];
-        raise(&mut quiet);
-        assert!((quiet[0].samples[0] - 0.001).abs() < 1e-9);
+    fn silence_and_loud_audio_are_left_alone() {
+        let mut silent = [piece(vec![0.000_5; 100])];
+        raise(&mut silent);
+        assert_eq!(silent[0].samples, [0.000_5; 100]);
 
         let mut loud = [piece(vec![0.9, -0.5])];
         raise(&mut loud);
