@@ -71,6 +71,12 @@ enum Command {
         #[arg(long, value_enum)]
         keyboard_access: Option<KeyboardAccess>,
     },
+    /// Finishes the folder of a take that did not finish: transcribes its recording.mp4 and
+    /// writes its recording.arec, which says what was lost, then prints the folder.
+    Recover {
+        /// The recording folder, such as ~/Videos/screenyap/2026-12-07_18-24-33.
+        folder: PathBuf,
+    },
 }
 
 fn main() -> eyre::Result<()> {
@@ -110,15 +116,25 @@ fn run(options: Options) -> eyre::Result<()> {
         "read the configuration"
     );
     let runtime = tokio::runtime::Runtime::new()?;
-    if let Some(Command::Setup { keyboard_access }) = options.command {
-        let access = keyboard_access.unwrap_or(config.linux.keyboard_access);
-        return platform::block_on(&runtime, platform::setup(access));
-    }
     let api_key = config
         .transcription
         .api_key_env
         .as_deref()
         .and_then(|name| std::env::var(name).ok());
+    match options.command {
+        Some(Command::Setup { keyboard_access }) => {
+            let access = keyboard_access.unwrap_or(config.linux.keyboard_access);
+            return platform::block_on(&runtime, platform::setup(access));
+        }
+        Some(Command::Recover { folder }) => {
+            let transcriber = Transcriber::new(&config.transcription, api_key)?;
+            runtime.block_on(recording::recover(&folder, &transcriber))?;
+            // The folder's path on stdout lets scripts pick it up, as the daemon prints it.
+            println!("{}", folder.display());
+            return Ok(());
+        }
+        None => {}
+    }
 
     let options = daemon::Options {
         keys: KeyTracker::new(config.bindings()?),

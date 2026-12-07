@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **`screenyap recover <FOLDER>` finishes the folder of a take that did not finish: it transcribes the video and writes `recording.arec`.** The document is Partial and says the drawings were lost.
 - **The recording pill is a third larger, so its time reads at a glance.**
 - **A red record icon shows in the GNOME top bar and the macOS menu bar while a recording runs, and a click on it stops the recording.** On GNOME it needs the extension's update, which loads at the next login.
 

@@ -7,23 +7,27 @@ use color_eyre::eyre::{self, WrapErr as _};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::arec::{self, DrawMoment, Recording, Source, Still, VideoInfo};
+use crate::arec::{self, DrawMoment, Evidence, Source, Still};
 use crate::chime::{self, Chime};
 use crate::drawing::{FinishedDrawing, Shape};
 use crate::geometry::{Point, Rect};
 use crate::keys::RecordingKind;
-use crate::platform::{
-    Capture, CaptureRequest, CaptureSummary, Desktop, FRAMES_PER_SECOND, TakeId,
-};
+use crate::platform::{Capture, CaptureRequest, CaptureSummary, Desktop, TakeId};
 use crate::transcribe::Transcriber;
-use crate::video::VideoSize;
 use stills::FRAMES_DIR;
 
+mod document;
 mod stills;
+
+use document::Claim;
+pub use document::recover;
 
 /// How long the ink takes to reach the capture once the overlay shows it again, which the cut
 /// waits out so that the frames after it show the ink: a few frames at 60 per second.
 const SHOW_SETTLE: Duration = Duration::from_millis(80);
+
+/// A recording folder's name: the local time its take started, to the second.
+const FOLDER_NAME: &str = "%Y-%m-%d_%H-%M-%S";
 
 /// A recording in progress.
 #[derive(Debug)]
@@ -31,6 +35,8 @@ pub struct ActiveRecording {
     /// Which take this is, which its indicator's stop click names.
     take: TakeId,
     folder: PathBuf,
+    /// Keeps `screenyap recover` out of the folder until the take is delivered.
+    claim: Claim,
     created: jiff::Timestamp,
     source: Source,
     capture: Capture,
@@ -88,7 +94,7 @@ impl ActiveRecording {
             },
         };
         let local = jiff::ZonedDateTime::now();
-        let folder = create_folder(output_dir, &local.strftime("%Y-%m-%d_%H-%M-%S").to_string())?;
+        let folder = create_folder(output_dir, &local.strftime(FOLDER_NAME).to_string())?;
         let capture = match desktop
             .start_capture(CaptureRequest {
                 video: folder.join(arec::VIDEO_FILE),
@@ -100,6 +106,17 @@ impl ActiveRecording {
             Ok(capture) => capture,
             Err(err) => {
                 remove_empty_folder(&folder);
+                return Err(err);
+            }
+        };
+        // The capture has created the video, which the claim locks.
+        let claim = match Claim::take(&folder) {
+            Ok(claim) => claim,
+            Err(err) => {
+                capture
+                    .stop()
+                    .await
+                    .inspect_err(|err| tracing::warn!(?err, "failed to stop the capture"))?;
                 return Err(err);
             }
         };
@@ -117,6 +134,7 @@ impl ActiveRecording {
         Ok(Some(Self {
             take,
             folder,
+            claim,
             created: local.timestamp(),
             source,
             capture,
@@ -223,6 +241,7 @@ impl ActiveRecording {
     pub async fn stop(self, desktop: &Desktop) -> StoppedRecording {
         let Self {
             folder,
+            claim,
             created,
             source,
             capture,
@@ -247,7 +266,6 @@ impl ActiveRecording {
                 bounds: drawing.bounds,
             });
         }
-        let video = capture.mapping().video;
         let summary = capture.stop().await;
         if let Ok(CaptureSummary { duration }) = &summary {
             tracing::info!(
@@ -267,9 +285,9 @@ impl ActiveRecording {
         }
         StoppedRecording {
             folder,
+            claim,
             created,
             source,
-            video,
             summary,
             moments,
             recording_pill,
@@ -281,9 +299,9 @@ impl ActiveRecording {
 #[derive(Debug)]
 pub struct StoppedRecording {
     folder: PathBuf,
+    claim: Claim,
     created: jiff::Timestamp,
     source: Source,
-    video: VideoSize,
     summary: eyre::Result<CaptureSummary>,
     moments: Vec<DrawMoment>,
     recording_pill: bool,
@@ -298,33 +316,20 @@ impl StoppedRecording {
     pub async fn deliver(self, transcriber: &Transcriber) -> eyre::Result<PathBuf> {
         let Self {
             folder,
+            claim,
             created,
             source,
-            video,
             summary,
             moments,
             recording_pill,
         } = self;
-        let summary =
-            summary.wrap_err_with(|| format!("the video in {} is not usable", folder.display()))?;
-        let transcript = transcriber.transcribe(&folder.join(arec::VIDEO_FILE)).await;
-        let document = Recording {
-            created,
-            duration: summary.duration,
-            video: VideoInfo {
-                width: video.width,
-                height: video.height,
-                frames_per_second: FRAMES_PER_SECOND,
-            },
+        summary.wrap_err_with(|| format!("the video in {} is not usable", folder.display()))?;
+        let evidence = Evidence::Captured {
             source,
-            transcript,
             moments,
             shows_pill: recording_pill,
-        }
-        .render();
-        let path = folder.join(arec::DOCUMENT_FILE);
-        std::fs::write(&path, document)
-            .wrap_err_with(|| format!("failed to write {}", path.display()))?;
+        };
+        document::publish(&folder, &claim, created, evidence, transcriber).await?;
         Ok(folder)
     }
 }
