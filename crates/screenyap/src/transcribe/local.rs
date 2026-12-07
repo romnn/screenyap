@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use clipy_local_stt::{CancelToken, LocalModelId, SttError};
 
-use super::audio::Speech;
+use super::audio::{SAMPLE_RATE, Speech};
 use super::{Segment, Transcript, TranscriptOutcome};
 
 /// Transcribes `speech` on this machine with the configured model.
@@ -38,14 +38,14 @@ fn transcribe_blocking(pieces: &[Speech], model: LocalModelId) -> Result<Transcr
     let mut progress = |_| {};
     let mut segments = Vec::new();
     for speech in pieces {
+        // The engine skips audio shorter than 300 ms, so a short piece gets silence after it.
+        let mut samples = speech.samples.clone();
+        let shortest = usize::try_from(SAMPLE_RATE / 2).unwrap_or(usize::MAX);
+        if samples.len() < shortest {
+            samples.resize(shortest, 0.0);
+        }
         let transcribe = |progress: &mut dyn FnMut(f64)| {
-            clipy_local_stt::transcribe_local(
-                &speech.samples,
-                model,
-                models.as_deref(),
-                progress,
-                &cancel,
-            )
+            clipy_local_stt::transcribe_local(&samples, model, models.as_deref(), progress, &cancel)
         };
         let transcript = match transcribe(&mut progress) {
             Err(SttError::ModelNotInstalled { .. }) => {
