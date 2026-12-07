@@ -9,11 +9,12 @@ On a busy machine that took from 12 s to over 30 s. Then a 30 s timer tore the c
 
 ## Decision
 
-- The press ends the take at once: the capture's timeline is cut there, so nothing captured afterwards reaches the video, the overlay goes, the stop chime plays and a notification says the recording is being saved.
+- The press ends the take at once: the capture's timeline is cut there, before anything waits on the desktop, so nothing captured afterwards reaches the video; then the overlay goes, the stop chime plays and a notification says the recording is being saved.
   The chime follows the cut, so the microphone does not record it.
 - The still searches, finalizing the video and the transcript run in the background, with no deadline: a busy machine takes as long as it needs, and nothing is torn down on a timer ([ADR 28](0028-a-recording-is-never-lost.md)).
 - Until the video is finalized, a press of the recording key starts nothing and says the last recording is still being saved.
-- A capture that ends with an error is still delivered: its document is Partial and names the error.
+- Only stopping the capture ends its stream; a source that ends or fails on its own is reported, and the take stops as if the key were pressed.
+- A capture that ends with an error, its own or a source's, is still delivered: its document is Partial and names the error.
 
 ## Consequences
 

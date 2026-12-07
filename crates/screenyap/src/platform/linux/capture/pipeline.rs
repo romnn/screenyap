@@ -31,7 +31,7 @@ const SOURCE_ENDED: &str = "screenyap-source-ended";
 #[derive(Clone, Debug)]
 pub(super) enum Progress {
     Running,
-    /// A source stopped on its own; the video is being finalized.
+    /// A source stopped on its own; the capture ends.
     SourceEnded,
     /// The video is finalized.
     Finished,
@@ -416,7 +416,7 @@ fn cut_audio(buffer: Option<&gst::Buffer>, layout: &gst_audio::AudioInfo, timing
 /// Posts a message when the screen or the microphone ends its stream on its own.
 ///
 /// A source's end of stream reaches only its own branch, and the muxer finalizes the file only
-/// once every branch has ended, so the bus watcher then ends the others.
+/// once every branch has ended, so the capture's owner then stops it, which ends the others.
 pub(super) fn report_sources_ending(pipeline: &gst::Pipeline) -> eyre::Result<()> {
     for name in ["src", "mic"] {
         let source = element(pipeline, name)?;
@@ -439,27 +439,40 @@ pub(super) fn report_sources_ending(pipeline: &gst::Pipeline) -> eyre::Result<()
 
 /// Reads the bus for the whole capture and reports its progress.
 ///
-/// A source that stops, by ending its stream or failing, ends the whole pipeline so the video is
-/// finalized with what was recorded; any other error fails the capture.
+/// A source that stops, by ending its stream or failing, is reported, and the capture's owner
+/// stops the capture, which finalizes the video with what was recorded.
+/// A source that failed makes the finished capture a failed one, with its reason, so the
+/// recording says what is missing; any other error fails the capture.
 pub(super) fn watch_bus(pipeline: &gst::Pipeline) -> eyre::Result<watch::Receiver<Progress>> {
     let bus = pipeline
         .bus()
         .ok_or_eyre("the capture pipeline has no bus")?;
     let (progress, receiver) = watch::channel(Progress::Running);
-    let pipeline = pipeline.downgrade();
     let mut messages = bus.stream();
     tokio::spawn(async move {
+        let mut source_failure = None;
         while let Some(message) = messages.next().await {
             let from_source = message
                 .src()
                 .is_some_and(|source| source.name() == "src" || source.name() == "mic");
             let next = match message.view() {
-                gst::MessageView::Eos(_) => Progress::Finished,
+                gst::MessageView::Eos(_) => match source_failure.take() {
+                    Some(reason) => Progress::Failed(reason),
+                    None => Progress::Finished,
+                },
                 gst::MessageView::Error(err) if !from_source => {
                     Progress::Failed(format!("{} ({:?})", err.error(), err.debug()))
                 }
                 gst::MessageView::Error(err) => {
                     tracing::warn!(error = %err.error(), "a capture source failed; finishing the video");
+                    let reason = format!(
+                        "{} failed: {}",
+                        message
+                            .src()
+                            .map_or_else(Default::default, |source| source.name().to_string()),
+                        err.error()
+                    );
+                    source_failure = Some(reason);
                     Progress::SourceEnded
                 }
                 gst::MessageView::Application(application)
@@ -471,13 +484,12 @@ pub(super) fn watch_bus(pipeline: &gst::Pipeline) -> eyre::Result<watch::Receive
                 }
                 _ => continue,
             };
-            if matches!(next, Progress::SourceEnded) {
-                if !matches!(*progress.borrow(), Progress::Running) {
-                    continue;
-                }
-                if let Some(pipeline) = pipeline.upgrade() {
-                    pipeline.send_event(gst::event::Eos::new());
-                }
+            // Only the first sign of the capture ending counts; the stop's own end of stream
+            // reaches the sources too.
+            if matches!(next, Progress::SourceEnded)
+                && !matches!(*progress.borrow(), Progress::Running)
+            {
+                continue;
             }
             let done = matches!(next, Progress::Finished | Progress::Failed(_));
             progress.send_replace(next);

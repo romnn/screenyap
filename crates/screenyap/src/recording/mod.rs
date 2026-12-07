@@ -234,10 +234,16 @@ impl ActiveRecording {
         self.capture.ended().await;
     }
 
-    /// Ends the take now: nothing captured from here on reaches the video, the overlay goes, and
-    /// the stop chime plays; what is left to save is returned.
+    /// Ends the take's timeline now: nothing captured from here on reaches the video or the
+    /// audio, while drawings finished before it still count.
+    pub fn cut(&self) {
+        self.capture.pause();
+    }
+
+    /// Puts the take away after [`ActiveRecording::cut`]: the overlay goes and the stop chime
+    /// plays, which the cut keeps out of the recording; what is left to save is returned.
     ///
-    /// The caller adds every drawing finished before the stop first.
+    /// The caller adds every drawing finished before the cut first.
     pub async fn stop(self, desktop: &Desktop) -> SavingRecording {
         let Self {
             folder,
@@ -250,8 +256,6 @@ impl ActiveRecording {
             recording_pill,
             ..
         } = self;
-        // The cut ends the video and the audio here, so the chime after it is never recorded.
-        capture.pause();
         if let Err(err) = desktop.end_overlay().await {
             tracing::warn!(?err, "failed to remove the drawing overlay");
         }
@@ -295,23 +299,27 @@ impl SavingRecording {
             drawings,
             recording_pill,
         } = self;
-        // Each search gives up STILL_TIMEOUT after its drawing, and the frames it can use came
-        // before the cut.
-        let mut moments = Vec::with_capacity(drawings.len());
-        for drawing in drawings {
-            let still = drawing.still.await.unwrap_or_else(|err| {
-                tracing::warn!(?err, "the still image search failed");
-                None
-            });
-            moments.push(DrawMoment {
-                shape: drawing.shape,
-                started: drawing.started,
-                finished: drawing.finished,
-                still,
-                bounds: drawing.bounds,
-            });
-        }
-        let summary = capture.stop().await;
+        // The video is finalized while the still searches run, since ending the stream releases
+        // the last frames before the cut that the frame rate converter still holds.
+        // Each search gives up STILL_TIMEOUT after its drawing.
+        let stills = async {
+            let mut moments = Vec::with_capacity(drawings.len());
+            for drawing in drawings {
+                let still = drawing.still.await.unwrap_or_else(|err| {
+                    tracing::warn!(?err, "the still image search failed");
+                    None
+                });
+                moments.push(DrawMoment {
+                    shape: drawing.shape,
+                    started: drawing.started,
+                    finished: drawing.finished,
+                    still,
+                    bounds: drawing.bounds,
+                });
+            }
+            moments
+        };
+        let (summary, moments) = tokio::join!(capture.stop(), stills);
         match &summary {
             Ok(CaptureSummary { duration }) => tracing::info!(
                 folder = %folder.display(),

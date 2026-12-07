@@ -9,7 +9,7 @@ use tokio::task::JoinHandle;
 
 use crate::drawing::FinishedDrawing;
 use crate::keys::KeyTracker;
-use crate::keys::Toggle;
+use crate::keys::{RecordingKind, Toggle};
 use crate::platform::{Desktop, DesktopEvents, TakeId};
 use crate::recording::{ActiveRecording, StoppedRecording};
 use crate::transcribe::Transcriber;
@@ -68,21 +68,13 @@ pub async fn run(options: Options) -> eyre::Result<()> {
             toggle = toggles.recv() => {
                 let Some(toggle) = toggle else { break Ok(()) };
                 match (toggle, recording.take()) {
-                    (Toggle::Recording(_), None) if saving.as_ref().is_some_and(|task| !task.is_finished()) => {
+                    (Toggle::Recording(_), None) if saving.is_some() => {
                         report_still_saving(&desktop).await;
                     }
                     (Toggle::Recording(kind), None) => {
                         takes += 1;
                         let take = TakeId(takes);
-                        match ActiveRecording::start(&desktop, take, kind, &output_dir, sounds).await {
-                            Ok(started) => {
-                                if let Some(active) = &started {
-                                    desktop.show_indicator(active.take()).await;
-                                }
-                                recording = started;
-                            }
-                            Err(err) => report_start_failure(&desktop, &err).await,
-                        }
+                        recording = start(&desktop, take, kind, &output_dir, sounds).await;
                     }
                     (Toggle::Recording(_), Some(active)) => {
                         saving = Some(stop(active, &desktop, &mut drawings, &deliveries).await);
@@ -104,6 +96,9 @@ pub async fn run(options: Options) -> eyre::Result<()> {
                     }
                     other => recording = other,
                 }
+            }
+            () = saved(&mut saving) => {
+                saving = None;
             }
             drawing = drawings.recv() => {
                 if let (Some(drawing), Some(active)) = (drawing, &mut recording) {
@@ -131,8 +126,7 @@ pub async fn run(options: Options) -> eyre::Result<()> {
         saving = Some(stop(active, &desktop, &mut drawings, &deliveries).await);
     }
     if let Some(task) = saving {
-        tracing::info!("waiting for the last recording to be saved");
-        task.await?;
+        finish_saving(task).await?;
     }
     drop(deliveries);
     delivery.await?;
@@ -164,6 +158,56 @@ fn lock_instance() -> eyre::Result<std::fs::File> {
     }
 }
 
+/// Starts take `take` and shows its indicator; `None` when it did not start.
+async fn start(
+    desktop: &Desktop,
+    take: TakeId,
+    kind: RecordingKind,
+    output_dir: &Path,
+    sounds: bool,
+) -> Option<ActiveRecording> {
+    match ActiveRecording::start(desktop, take, kind, output_dir, sounds).await {
+        Ok(started) => {
+            if let Some(active) = &started {
+                desktop.show_indicator(active.take()).await;
+            }
+            started
+        }
+        Err(err) => {
+            report_start_failure(desktop, &err).await;
+            None
+        }
+    }
+}
+
+/// Waits for the last take to be saved before quitting, unless Ctrl-C is pressed again.
+async fn finish_saving(task: JoinHandle<()>) -> eyre::Result<()> {
+    tracing::info!("waiting for the last recording to be saved; press Ctrl-C again to quit now");
+    tokio::select! {
+        saved = task => saved?,
+        interrupt = tokio::signal::ctrl_c() => {
+            interrupt?;
+            tracing::warn!(
+                "quitting before the last recording is saved; its video plays up to its last \
+                 second, and `screenyap recover` finishes it"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Resolves when the take being saved is saved.
+async fn saved(saving: &mut Option<JoinHandle<()>>) {
+    match saving {
+        Some(task) => {
+            if let Err(err) = task.await {
+                tracing::error!(?err, "saving the recording stopped unexpectedly");
+            }
+        }
+        None => std::future::pending().await,
+    }
+}
+
 async fn capture_ended(recording: Option<&ActiveRecording>) {
     match recording {
         Some(active) => active.ended().await,
@@ -179,7 +223,9 @@ async fn stop(
     drawings: &mut mpsc::UnboundedReceiver<FinishedDrawing>,
     deliveries: &mpsc::UnboundedSender<StoppedRecording>,
 ) -> JoinHandle<()> {
-    // The indicator goes first, so it never offers to stop a take that is already stopping.
+    // The cut comes before anything that waits on the desktop, so the take ends at the press.
+    active.cut();
+    // The indicator goes next, so it never offers to stop a take that is already stopping.
     desktop.hide_indicator().await;
     // Ending the drawing is the desktop's barrier: once it returns, every drawing finished
     // before the stop is queued, and no new one starts.
@@ -190,14 +236,7 @@ async fn stop(
         active.add_drawing(&drawing);
     }
     let saving = active.stop(desktop).await;
-    notify(
-        desktop,
-        "Recording stopped",
-        "Saving it; the folder goes on the clipboard when it is ready.",
-        None,
-    )
-    .await;
-    tokio::spawn({
+    let task = tokio::spawn({
         let deliveries = deliveries.clone();
         async move {
             let stopped = saving.finish().await;
@@ -207,7 +246,15 @@ async fn stop(
                 );
             }
         }
-    })
+    });
+    notify(
+        desktop,
+        "Recording stopped",
+        "Saving it; the folder goes on the clipboard when it is ready.",
+        None,
+    )
+    .await;
+    task
 }
 
 /// Transcribes and hands over each stopped recording, in the order they stopped.
