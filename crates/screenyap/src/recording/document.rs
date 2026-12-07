@@ -147,8 +147,14 @@ fn write_new(path: &Path, contents: &str) -> eyre::Result<()> {
             return Err(err).wrap_err_with(|| format!("failed to create {}", path.display()));
         }
     };
-    file.write_all(contents.as_bytes())
-        .wrap_err_with(|| format!("failed to write {}", path.display()))
+    if let Err(err) = file.write_all(contents.as_bytes()) {
+        // A document cut short, by a full disk say, would keep the next attempt from writing one.
+        if let Err(err) = std::fs::remove_file(path) {
+            tracing::warn!(?err, path = %path.display(), "failed to remove a partial document");
+        }
+        return Err(err).wrap_err_with(|| format!("failed to write {}", path.display()));
+    }
+    Ok(())
 }
 
 /// Where the last whole packet of any track ends.
