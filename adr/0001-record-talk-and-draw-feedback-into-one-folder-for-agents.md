@@ -1,6 +1,6 @@
 # 1. screenyap records talk-and-draw feedback into one folder an agent can read
 
-**Status:** accepted; item 7 amended by [ADR 12](0012-window-recordings-record-the-focused-window-or-a-dragged-area.md); the feedback amended by [ADR 21](0021-a-chime-marks-a-recordings-start-and-stop.md), which adds a chime, [ADR 22](0022-a-recording-pill-shows-the-elapsed-time.md), which adds a recording pill, and [ADR 23](0023-a-key-hides-everything-screenyap-draws.md), which adds a key to hide them · **Date:** 2026-12-04
+**Status:** accepted; item 7 amended by [ADR 12](0012-window-recordings-record-the-focused-window-or-a-dragged-area.md); the feedback amended by [ADR 21](0021-a-chime-marks-a-recordings-start-and-stop.md), which adds a chime, [ADR 22](0022-a-recording-pill-shows-the-elapsed-time.md), which adds a recording pill, and [ADR 23](0023-a-key-hides-everything-screenyap-draws.md), which adds a key to hide them; the requirements amended by [ADR 27](0027-screenyap-recover-finishes-a-folder-whose-take-did-not-finish.md), which finishes a folder whose take did not finish · **Date:** 2026-12-04
 
 ## Context
 

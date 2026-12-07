@@ -19,7 +19,10 @@ use crate::transcribe::Transcriber;
 use crate::video::VideoSize;
 use stills::FRAMES_DIR;
 
+mod recover;
 mod stills;
+
+pub use recover::recover;
 
 /// How long the ink takes to reach the capture once the overlay shows it again, which the cut
 /// waits out so that the frames after it show the ink: a few frames at 60 per second.

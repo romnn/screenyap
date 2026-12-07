@@ -57,6 +57,9 @@ pub enum Source {
     Part {
         window_title: Option<String>,
     },
+    /// Not known: the take did not finish, and its folder was recovered from the video alone, so
+    /// what was recorded and the drawings are lost, although the video shows the drawings.
+    Unknown,
 }
 
 /// One finished drawing, placed on the video.
@@ -105,7 +108,8 @@ impl Recording {
     /// Whether everything was captured and processed.
     /// Whether every piece of evidence is there: the transcript and each drawing's frame.
     fn is_complete(&self) -> bool {
-        matches!(self.transcript, TranscriptOutcome::Transcribed(_))
+        !matches!(self.source, Source::Unknown)
+            && matches!(self.transcript, TranscriptOutcome::Transcribed(_))
             && self.moments.iter().all(|moment| moment.still.is_some())
     }
 
@@ -144,6 +148,7 @@ impl Recording {
             Source::Part { window_title: None } => {
                 "capture of an area the speaker chose, cropped from the screen".to_owned()
             }
+            Source::Unknown => "not known; see Capture gaps".to_owned(),
         };
         let transcript = match &self.transcript {
             TranscriptOutcome::Transcribed(transcript) => format!(
@@ -233,6 +238,11 @@ impl Recording {
             - Clicks, scrolling and typing are not logged; they show only in the video.
             - Erasing and clearing drawings are not moments; the video shows their effect.
         "});
+        if matches!(self.source, Source::Unknown) {
+            document.write_fmt(format_args!(
+                "- The take did not finish, and screenyap recovered this folder from {VIDEO_FILE} alone: the drawings were not kept, so there are no moments, and whether it shows the full screen or one window is not known. The drawings are burned into the video; look for them there.\n"
+            ));
+        }
         if let TranscriptOutcome::Failed { reason } = &self.transcript {
             document.write_fmt(format_args!(
                 "- No transcript: transcription failed ({reason}). Listen to the audio of {VIDEO_FILE} instead.\n"
@@ -497,6 +507,20 @@ mod tests {
         assert!(shown.render().contains(
             "The red dot and timer in a dark pill at the bottom center are screenyap's recording \
              indicator"
+        ));
+    }
+
+    /// A folder recovered from its video alone is partial and says what was lost.
+    #[test]
+    fn a_recovered_recording_is_partial_and_says_the_drawings_are_lost() {
+        let mut recovered = recording(transcribed());
+        recovered.source = Source::Unknown;
+        recovered.moments.clear();
+        let document = recovered.render();
+        assert!(document.contains("- Status: Partial"));
+        assert!(document.contains("- Source: not known; see Capture gaps"));
+        assert!(document.contains(
+            "- The take did not finish, and screenyap recovered this folder from recording.mp4 alone"
         ));
     }
 

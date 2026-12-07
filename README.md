@@ -138,6 +138,8 @@ It runs on:
 `recording.arec` is a Markdown file that tells the agent how to read the folder.
 Each drawing is a moment with its time, its place on the screen, its still, and what you said while you drew it.
 
+If a take fails while it stops and its folder has no `recording.arec`, `screenyap recover <FOLDER>` transcribes its video and writes one.
+
 ## Keys
 
 <div align="center">
