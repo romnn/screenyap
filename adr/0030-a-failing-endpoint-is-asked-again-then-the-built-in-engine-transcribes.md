@@ -20,10 +20,6 @@ When the endpoint has failed, the built-in engine transcribes the audio.
 A result in which it skipped stretches it could not transcribe counts as a failure.
 Only when the built-in engine fails too does the document say there is no transcript, giving both reasons.
 
-The built-in engine skips every 0.4 s in which no sample reaches -30 dBFS as silence, and a quiet microphone records whole takes under that.
-So screenyap raises the audio first, until the level that a thousandth of the samples above -60 dBFS exceed reaches -10 dBFS, and clips the few samples above it.
-A take that stays under -60 dBFS there is left as it is.
-
 screenyap no longer checks whether the endpoint is reachable before uploading.
 
 ## Consequences
@@ -31,8 +27,6 @@ screenyap no longer checks whether the endpoint is reachable before uploading.
 The built-in engine can now run next to a live but failing endpoint and share its GPU.
 A request that timed out may still be running on the endpoint while the built-in engine works.
 
-A quiet microphone's room noise is raised along with its speech, so the built-in engine hears the whole take, as the endpoint does.
-
 When no endpoint runs, transcription starts about 6 s later than before, after the two waits.
 
-A build without the `local-whisper` feature still reports the transcript as failed once the endpoint has failed three times.
+A build without the `local-whisper` feature still reports the transcript as failed once the endpoint has failed.
