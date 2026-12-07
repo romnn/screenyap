@@ -4,6 +4,7 @@
 //! take through or the folder is recovered afterwards, so both go through [`publish`].
 
 use std::fs::{File, TryLockError};
+use std::io::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
@@ -22,28 +23,32 @@ use crate::transcribe::Transcriber;
 /// The sole right to finish a recording folder, held by the daemon from a take's start until its
 /// document is written, or by `recover`.
 ///
-/// It is a lock on the folder, which the system lets go of when the process ends, so a folder
-/// whose daemon crashed can be recovered.
+/// It is a lock on the folder's video, which the system lets go of when the process ends, so a
+/// folder whose daemon crashed can be recovered.
 #[derive(Debug)]
 pub(super) struct Claim {
     #[expect(
         dead_code,
-        reason = "held only so that the lock on the folder lasts as long as the claim"
+        reason = "held only so that the lock on the video lasts as long as the claim"
     )]
-    folder: File,
+    video: File,
 }
 
 impl Claim {
-    /// Takes the claim on `folder`.
+    /// Takes the claim on `folder`, whose video exists.
     ///
     /// # Errors
     ///
-    /// Returns an error when another process holds it or the folder cannot be opened.
+    /// Returns an error when another process holds it or the video cannot be opened.
     pub(super) fn take(folder: &Path) -> eyre::Result<Self> {
-        let handle =
-            File::open(folder).wrap_err_with(|| format!("failed to open {}", folder.display()))?;
-        match handle.try_lock() {
-            Ok(()) => Ok(Self { folder: handle }),
+        let path = folder.join(arec::VIDEO_FILE);
+        // Opened for writing, without changing it, since an NFS mount locks only such a file.
+        let video = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .wrap_err_with(|| format!("failed to open {}", path.display()))?;
+        match video.try_lock() {
+            Ok(()) => Ok(Self { video }),
             Err(TryLockError::WouldBlock) => eyre::bail!(
                 "screenyap is still finishing {}; wait until it says the recording is ready",
                 folder.display()
@@ -131,18 +136,19 @@ fn started(folder: &Path) -> eyre::Result<jiff::Timestamp> {
     jiff::Timestamp::try_from(made).wrap_err("the folder's time is out of range")
 }
 
-/// Writes `contents` to `path` all at once, and fails rather than replace an existing file.
-///
-/// Only the holder of the folder's [`Claim`] writes there, so nothing can appear at `path`
-/// between the check and the rename.
+/// Creates `path` with `contents`, and fails rather than replace an existing file.
 fn write_new(path: &Path, contents: &str) -> eyre::Result<()> {
-    if path.exists() {
-        eyre::bail!("{} already exists; it was left as it is", path.display());
-    }
-    let partial = path.with_extension("arec.partial");
-    std::fs::write(&partial, contents)
-        .wrap_err_with(|| format!("failed to write {}", partial.display()))?;
-    std::fs::rename(&partial, path).wrap_err_with(|| format!("failed to write {}", path.display()))
+    let mut file = match File::create_new(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            eyre::bail!("{} already exists; it was left as it is", path.display())
+        }
+        Err(err) => {
+            return Err(err).wrap_err_with(|| format!("failed to create {}", path.display()));
+        }
+    };
+    file.write_all(contents.as_bytes())
+        .wrap_err_with(|| format!("failed to write {}", path.display()))
 }
 
 /// Where the last whole packet of any track ends.
@@ -205,7 +211,13 @@ fn probe(video: &Path) -> eyre::Result<VideoFile> {
     let stated = format
         .media_info()
         .time_base
-        .zip(format.media_info().duration)
+        // An MP4 states an unknown length as all ones.
+        .zip(
+            format
+                .media_info()
+                .duration
+                .filter(|duration| duration.get() != u64::MAX),
+        )
         .and_then(|(base, duration)| base.calc_duration(duration))
         .map(|time| Duration::from_secs_f64(time.as_secs_f64()))
         .filter(|duration| !duration.is_zero());
@@ -243,6 +255,7 @@ mod tests {
     fn a_claimed_folder_cannot_be_claimed_again() -> eyre::Result<()> {
         let folder = std::env::temp_dir().join(format!("screenyap-claim-{}", std::process::id()));
         std::fs::create_dir_all(&folder)?;
+        std::fs::write(folder.join(arec::VIDEO_FILE), "")?;
         let held = Claim::take(&folder)?;
         assert!(Claim::take(&folder).is_err());
         drop(held);

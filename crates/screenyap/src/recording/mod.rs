@@ -95,13 +95,6 @@ impl ActiveRecording {
         };
         let local = jiff::ZonedDateTime::now();
         let folder = create_folder(output_dir, &local.strftime(FOLDER_NAME).to_string())?;
-        let claim = match Claim::take(&folder) {
-            Ok(claim) => claim,
-            Err(err) => {
-                remove_empty_folder(&folder);
-                return Err(err);
-            }
-        };
         let capture = match desktop
             .start_capture(CaptureRequest {
                 video: folder.join(arec::VIDEO_FILE),
@@ -113,6 +106,17 @@ impl ActiveRecording {
             Ok(capture) => capture,
             Err(err) => {
                 remove_empty_folder(&folder);
+                return Err(err);
+            }
+        };
+        // The capture has created the video, which the claim locks.
+        let claim = match Claim::take(&folder) {
+            Ok(claim) => claim,
+            Err(err) => {
+                capture
+                    .stop()
+                    .await
+                    .inspect_err(|err| tracing::warn!(?err, "failed to stop the capture"))?;
                 return Err(err);
             }
         };

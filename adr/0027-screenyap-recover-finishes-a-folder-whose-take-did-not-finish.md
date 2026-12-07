@@ -14,8 +14,8 @@ The recording is the user's work, and the folder is useless to an agent without 
 - The take's start comes from the folder's name, which is the local time it started, or else from when the folder was made.
 - What lived only in the daemon is not known: the drawings and whether the take recorded the screen or a window.
   The document says so under Capture gaps, gives the source as not known, makes no claim about the recording pill, and its status is Partial.
-- The daemon holds a lock on each take's folder from its start until its document is written, and `recover` takes the same lock, so only one of them writes a folder; a crash lets go of the lock.
-- The document appears whole or not at all, and never replaces an existing `recording.arec`.
+- The daemon holds a lock on each take's video from its start until its document is written, and `recover` takes the same lock, so only one of them writes a folder; a crash lets go of the lock.
+- The document is created exclusively, so it never replaces an existing `recording.arec`, whoever wrote that.
 
 ## Consequences
 
