@@ -193,7 +193,7 @@ model = "whisper-1"
 # The name of an environment variable holding the endpoint's API key, if it needs one.
 # api_key_env = "OPENAI_API_KEY"
 
-# The built-in engine, used only when nothing answers at the endpoint.
+# The built-in engine, used when the endpoint fails three times in a row.
 # It downloads its model once, about 180 MB, to ~/.cache/screenyap/models.
 local_model = "whisper-small"
 

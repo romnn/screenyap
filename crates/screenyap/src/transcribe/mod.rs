@@ -1,8 +1,8 @@
 //! Speech to text for a finished recording.
 //!
-//! The configured endpoint transcribes first; the built-in engine runs only when the endpoint
-//! cannot be reached at all, so a busy or failing endpoint never starts a second inference
-//! outside its own scheduler.
+//! The configured endpoint transcribes first, asked again a few times when it fails.
+//! When it never succeeds, the built-in engine transcribes instead, so one failed request does
+//! not cost a take its transcript.
 
 mod audio;
 mod endpoint;
@@ -25,6 +25,12 @@ use color_eyre::eyre;
 use crate::config::TranscriptionConfig;
 use audio::Speech;
 use endpoint::Endpoint;
+
+/// How often the endpoint is asked before the built-in engine takes over.
+const ENDPOINT_ATTEMPTS: u32 = 3;
+
+/// How long to wait before asking the endpoint again; it doubles after each failure.
+const FIRST_RETRY_WAIT: Duration = Duration::from_secs(2);
 
 /// How transcription ended.
 #[derive(Clone, Debug)]
@@ -104,38 +110,82 @@ impl Transcriber {
             Err(err) => return failed(&err),
         };
 
+        let endpoint_failure = match self.at_endpoint(&pieces).await {
+            Ok(segments) => {
+                return TranscriptOutcome::Transcribed(Transcript {
+                    engine: self.endpoint.describe(),
+                    segments,
+                });
+            }
+            Err(reason) => reason,
+        };
+        tracing::warn!(
+            reason = endpoint_failure,
+            "the transcription endpoint failed; transcribing with the built-in engine"
+        );
+        match local::transcribe(pieces, &self.local_model).await {
+            TranscriptOutcome::Failed { reason } => TranscriptOutcome::Failed {
+                reason: format!("{endpoint_failure}; then {reason}"),
+            },
+            transcribed @ TranscriptOutcome::Transcribed(_) => transcribed,
+        }
+    }
+
+    /// Transcribes every piece at the endpoint, asking it again while it fails, and returns
+    /// the last failure once it has been asked [`ENDPOINT_ATTEMPTS`] times.
+    async fn at_endpoint(&self, pieces: &[Speech]) -> Result<Vec<Segment>, String> {
         let speech_length: Duration = pieces
             .iter()
             .map(|piece| Speech::duration_of(piece.samples.len()))
             .sum();
-        if !self.endpoint.is_reachable().await {
+        let mut attempt = 1;
+        let mut wait = FIRST_RETRY_WAIT;
+        loop {
             tracing::info!(
                 endpoint = %self.endpoint.describe(),
-                "nothing answers at the transcription endpoint"
+                speech = ?speech_length,
+                attempt,
+                "transcribing at the endpoint"
             );
-            return local::transcribe(pieces, &self.local_model).await;
-        }
-        tracing::info!(
-            endpoint = %self.endpoint.describe(),
-            speech = ?speech_length,
-            "transcribing at the endpoint"
-        );
-        let mut segments = Vec::new();
-        for piece in &pieces {
-            match self.endpoint.transcribe(piece).await {
-                Ok(found) => segments.extend(found),
-                Err(err) => return failed(&err),
+            let failure = match self.all_pieces_at_endpoint(pieces).await {
+                Ok(segments) => return Ok(segments),
+                Err(err) => reason(&err),
+            };
+            if attempt == ENDPOINT_ATTEMPTS {
+                return Err(failure);
             }
+            tracing::warn!(
+                reason = failure,
+                ?wait,
+                "the transcription endpoint failed; asking it again"
+            );
+            tokio::time::sleep(wait).await;
+            attempt += 1;
+            wait *= 2;
         }
-        TranscriptOutcome::Transcribed(Transcript {
-            engine: self.endpoint.describe(),
-            segments,
-        })
+    }
+
+    async fn all_pieces_at_endpoint(
+        &self,
+        pieces: &[Speech],
+    ) -> Result<Vec<Segment>, endpoint::EndpointError> {
+        let mut segments = Vec::new();
+        for piece in pieces {
+            segments.extend(self.endpoint.transcribe(piece).await?);
+        }
+        Ok(segments)
     }
 }
 
 /// A failed transcription, with the whole error chain as the reason.
 fn failed(err: &(dyn std::error::Error + 'static)) -> TranscriptOutcome {
+    TranscriptOutcome::Failed {
+        reason: reason(err),
+    }
+}
+
+/// The whole error chain of `err`, as one line.
+fn reason(err: &(dyn std::error::Error + 'static)) -> String {
     let mut reason = err.to_string();
     let mut source = err.source();
     while let Some(cause) = source {
@@ -143,5 +193,79 @@ fn failed(err: &(dyn std::error::Error + 'static)) -> TranscriptOutcome {
         reason.push_str(&cause.to_string());
         source = cause.source();
     }
-    TranscriptOutcome::Failed { reason }
+    reason
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::net::TcpListener;
+
+    use super::*;
+
+    /// Serves one connection per response on a free local port, each answered once its whole
+    /// request has arrived, and returns the port.
+    fn serve(responses: Vec<&'static str>) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for response in responses {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                reader
+                    .by_ref()
+                    .take(length)
+                    .read_to_end(&mut Vec::new())
+                    .unwrap();
+                reader.get_mut().write_all(response.as_bytes()).unwrap();
+            }
+        });
+        port
+    }
+
+    /// An endpoint that fails once is asked again, and its second answer is the transcript.
+    #[tokio::test]
+    async fn a_failing_endpoint_is_asked_again() {
+        let body = r#"{"text":"hi","segments":[{"start":0.5,"end":1.0,"text":"hi"}]}"#;
+        let ok = format!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let port = serve(vec![
+            "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            ok.leak(),
+        ]);
+        let transcriber = Transcriber {
+            endpoint: Endpoint::new(&format!("http://127.0.0.1:{port}/v1"), "whisper-1", None)
+                .unwrap(),
+            local_model: String::new(),
+        };
+        let speech = Speech {
+            samples: vec![0.0; 1600],
+            offset: Duration::from_secs(10),
+        };
+
+        let segments = transcriber.at_endpoint(&[speech]).await.unwrap();
+
+        assert_eq!(
+            segments,
+            [Segment {
+                start: Duration::from_millis(10_500),
+                end: Duration::from_secs(11),
+                text: "hi".to_owned(),
+            }]
+        );
+    }
 }

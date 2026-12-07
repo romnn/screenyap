@@ -1,6 +1,6 @@
 # 8. Transcription goes to an endpoint and falls back to local Whisper only when it is unreachable
 
-**Status:** accepted · **Date:** 2026-12-04
+**Status:** accepted; the fallback superseded by [ADR 30](0030-a-failing-endpoint-is-asked-again-then-the-built-in-engine-transcribes.md), which also falls back when the endpoint fails · **Date:** 2026-12-04
 
 ## Context
 

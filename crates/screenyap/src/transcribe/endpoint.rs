@@ -14,7 +14,7 @@ use super::audio::{SAMPLE_RATE, Speech, wav};
 /// limit Airtype enforces.
 const CHUNK: Duration = Duration::from_mins(30);
 
-/// How long connecting may take before the endpoint counts as unreachable.
+/// How long connecting may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long one transcription may take once the upload was accepted.
@@ -24,9 +24,6 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_mins(20);
 #[derive(Clone, Debug)]
 pub struct Endpoint {
     base_url: String,
-    /// The host and port the reachability check connects to.
-    host: String,
-    port: u16,
     model: String,
     api_key: Option<String>,
     http: reqwest::Client,
@@ -87,13 +84,12 @@ impl Endpoint {
             matches!(url.scheme(), "http" | "https"),
             "the transcription endpoint {base_url:?} is not an http or https URL"
         );
-        let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
-            eyre::bail!("the transcription endpoint {base_url:?} names no host and port");
-        };
-        // A URL writes an IPv6 address in brackets, which a socket address does not take.
-        let host = host.trim_start_matches('[').trim_end_matches(']');
-        // A redirect would send the recording's audio to an address nobody configured, and a
-        // proxy would make the upload take another route than the reachability check.
+        eyre::ensure!(
+            url.has_host(),
+            "the transcription endpoint {base_url:?} names no host"
+        );
+        // The recording's audio goes only to the configured address: a redirect or a proxy
+        // would send it somewhere nobody configured.
         let http = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(RESPONSE_TIMEOUT)
@@ -102,34 +98,10 @@ impl Endpoint {
             .build()?;
         Ok(Self {
             base_url: base_url.trim_end_matches('/').to_owned(),
-            host: host.to_owned(),
-            port,
             model: model.to_owned(),
             api_key,
             http,
         })
-    }
-
-    /// Whether anything accepts a connection at the endpoint's host and port.
-    ///
-    /// This alone decides whether the built-in engine may run: it does when nothing is there,
-    /// and once a connection is made, any failure is the endpoint's own.
-    pub async fn is_reachable(&self) -> bool {
-        let connect = tokio::net::TcpStream::connect((self.host.as_str(), self.port));
-        match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
-            Ok(Ok(_)) => true,
-            Ok(Err(err)) => {
-                tracing::debug!(
-                    ?err,
-                    "nothing accepts connections at the transcription endpoint"
-                );
-                false
-            }
-            Err(_) => {
-                tracing::debug!("connecting to the transcription endpoint timed out");
-                false
-            }
-        }
     }
 
     /// Names the engine in the document, such as `whisper-1 at http://127.0.0.1:28282/v1`.
@@ -244,32 +216,6 @@ mod tests {
 
     fn silence() -> Vec<f32> {
         vec![0.0; 1600]
-    }
-
-    #[tokio::test]
-    async fn a_closed_port_is_unreachable_and_an_open_one_reachable() {
-        // Bind and drop a listener, so the port is free and refuses connections.
-        let closed = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let endpoint =
-            Endpoint::new(&format!("http://127.0.0.1:{closed}/v1"), "whisper-1", None).unwrap();
-        assert!(!endpoint.is_reachable().await);
-
-        let open = serve_once(b"");
-        let endpoint =
-            Endpoint::new(&format!("http://127.0.0.1:{open}/v1"), "whisper-1", None).unwrap();
-        assert!(endpoint.is_reachable().await);
-    }
-
-    #[test]
-    fn an_ipv6_endpoint_is_probed_without_brackets() -> eyre::Result<()> {
-        // A URL writes an IPv6 address in brackets, but a socket address takes it bare.
-        let endpoint = Endpoint::new("http://[::1]:28282/v1", "whisper-1", None)?;
-        assert_eq!((endpoint.host.as_str(), endpoint.port), ("::1", 28282));
-        Ok(())
     }
 
     #[test]
