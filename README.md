@@ -194,7 +194,8 @@ model = "whisper-1"
 # api_key_env = "OPENAI_API_KEY"
 
 # The built-in engine, used when the endpoint keeps failing.
-# It downloads its model once, about 180 MB, to ~/.cache/screenyap/models.
+# It downloads its model once, about 180 MB, and a 1 MB speech detection model, to
+# ~/.cache/screenyap/models.
 local_model = "whisper-small"
 
 [linux]
