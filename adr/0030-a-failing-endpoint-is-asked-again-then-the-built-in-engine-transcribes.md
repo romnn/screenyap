@@ -15,13 +15,13 @@ The transcript is atomic: the whole audio with correct times, or a failure.
 
 screenyap asks the endpoint up to three times, waiting 2 s and then 4 s between attempts.
 Each attempt sends every piece of audio, and any failure fails the attempt, including a connection that is refused and a reply with text but no timestamps.
-An attempt that ran out of time is not repeated: the endpoint already had the whole 20-minute response timeout.
+An attempt the endpoint left unanswered for the whole 20-minute response timeout is not repeated; one whose connection timed out is.
 When the endpoint has failed, the built-in engine transcribes the audio.
 A result in which it skipped stretches it could not transcribe counts as a failure.
 Only when the built-in engine fails too does the document say there is no transcript, giving both reasons.
 
 The built-in engine skips every 0.4 s in which no sample reaches -30 dBFS as silence, and a quiet microphone records whole takes under that.
-So screenyap raises the audio first, until the level that a thousandth of the samples exceed reaches -10 dBFS, and clips the few samples above it.
+So screenyap raises the audio first, until the level that a thousandth of the samples above -60 dBFS exceed reaches -10 dBFS, and clips the few samples above it.
 A take that stays under -60 dBFS there is left as it is.
 
 screenyap no longer checks whether the endpoint is reachable before uploading.

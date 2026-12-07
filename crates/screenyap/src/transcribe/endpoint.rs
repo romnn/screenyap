@@ -57,10 +57,12 @@ pub enum EndpointError {
 }
 
 impl EndpointError {
-    /// Whether the request ran out of time, either connecting or waiting for the answer.
+    /// Whether the endpoint took the whole response timeout without answering.
+    ///
+    /// A connection that timed out is not one: nothing was sent, and a retry may get through.
     #[must_use]
-    pub fn is_timeout(&self) -> bool {
-        matches!(self, Self::Request { source, .. } if source.is_timeout())
+    pub fn is_unanswered(&self) -> bool {
+        matches!(self, Self::Request { source, .. } if source.is_timeout() && !source.is_connect())
     }
 }
 

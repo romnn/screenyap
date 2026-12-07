@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clipy_local_stt::{CancelToken, LocalModelId, SttError};
+use color_eyre::eyre;
 
 use super::audio::{SAMPLE_RATE, Speech};
 use super::{Segment, Transcript, TranscriptOutcome};
@@ -16,16 +17,6 @@ use super::{Segment, Transcript, TranscriptOutcome};
 /// The engine takes every 0.4 s in which no sample reaches -30 dBFS for silence and skips it,
 /// and a quiet microphone records whole takes under that.
 const LOUD: f32 = 0.3;
-
-/// The built-in engine did not transcribe all of the speech.
-#[derive(Debug, thiserror::Error)]
-enum LocalError {
-    #[error(transparent)]
-    Engine(#[from] SttError),
-    /// The engine transcribed some stretches and failed on others, which it reports as gaps.
-    #[error("it could not transcribe {0} stretches of the speech")]
-    Gaps(usize),
-}
 
 /// Transcribes `speech` on this machine with the configured model.
 pub async fn transcribe(mut pieces: Vec<Speech>, model: &str) -> TranscriptOutcome {
@@ -41,7 +32,7 @@ pub async fn transcribe(mut pieces: Vec<Speech>, model: &str) -> TranscriptOutco
     match transcribed {
         Ok(Ok(transcript)) => TranscriptOutcome::Transcribed(transcript),
         Ok(Err(err)) => TranscriptOutcome::Failed {
-            reason: format!("the built-in engine failed: {err}"),
+            reason: format!("the built-in engine failed: {err:#}"),
         },
         Err(err) => TranscriptOutcome::Failed {
             reason: format!("the built-in engine stopped unexpectedly: {err}"),
@@ -49,7 +40,7 @@ pub async fn transcribe(mut pieces: Vec<Speech>, model: &str) -> TranscriptOutco
     }
 }
 
-fn transcribe_blocking(pieces: &[Speech], model: LocalModelId) -> Result<Transcript, LocalError> {
+fn transcribe_blocking(pieces: &[Speech], model: LocalModelId) -> eyre::Result<Transcript> {
     let models = model_dir();
     let cancel = CancelToken::new();
     let mut progress = |_| {};
@@ -75,9 +66,13 @@ fn transcribe_blocking(pieces: &[Speech], model: LocalModelId) -> Result<Transcr
             }
             transcribed => transcribed?,
         };
-        if !transcript.gaps.is_empty() {
-            return Err(LocalError::Gaps(transcript.gaps.len()));
-        }
+        // The engine reports the stretches it failed on as gaps, and a transcript missing
+        // some of the speech is no transcript.
+        eyre::ensure!(
+            transcript.gaps.is_empty(),
+            "it could not transcribe {} stretches of the speech",
+            transcript.gaps.len()
+        );
         segments.extend(transcript.segments.into_iter().map(|segment| Segment {
             start: speech.offset + Duration::from_millis(segment.start_ms),
             end: speech.offset + Duration::from_millis(segment.end_ms),
@@ -92,8 +87,9 @@ fn transcribe_blocking(pieces: &[Speech], model: LocalModelId) -> Result<Transcr
 
 /// Raises quiet audio so its loudest speech reaches [`LOUD`], so the engine hears it.
 ///
-/// The level of the loudest speech is the one a thousandth of the samples exceed, so a click
-/// does not set it; louder samples are clipped.
+/// The level of the loudest speech is the one a thousandth of the samples above -60 dBFS
+/// exceed, so a click does not set it, and silence, however long, does not lower it; louder
+/// samples are clipped.
 /// A take with no sample over -60 dBFS there is left as it is.
 fn raise(pieces: &mut [Speech]) {
     // A histogram of levels in steps of 1/1000 of full scale, the lowest step being silence.
@@ -109,7 +105,7 @@ fn raise(pieces: &mut [Speech]) {
             *count += 1;
         }
     }
-    let louder_allowed = counts.iter().sum::<usize>() / 1000;
+    let louder_allowed = counts.iter().skip(1).sum::<usize>() / 1000;
     let mut louder = 0;
     let Some((step, _)) = counts.iter().enumerate().skip(1).rev().find(|(_, count)| {
         louder += *count;
@@ -158,6 +154,17 @@ mod tests {
         assert!((pieces[0].samples[1] + LOUD / 2.0).abs() < 1e-6);
         assert!((pieces[0].samples[100] - 1.0).abs() < f32::EPSILON);
         assert!((pieces[1].samples[0] - LOUD / 4.0).abs() < 1e-6);
+    }
+
+    /// A short phrase in a long silence is raised, since silence does not count toward the
+    /// samples allowed above the level.
+    #[test]
+    fn a_short_phrase_in_long_silence_is_raised() {
+        let mut samples = vec![0.0; 1_000_000];
+        samples.extend([0.03; 100]);
+        let mut pieces = [piece(samples)];
+        raise(&mut pieces);
+        assert!((pieces[0].samples[1_000_000] - LOUD).abs() < 1e-6);
     }
 
     /// A take under -60 dBFS throughout, and a loud one, are left as they are.

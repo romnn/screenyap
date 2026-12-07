@@ -132,8 +132,8 @@ impl Transcriber {
     /// Transcribes every piece at the endpoint, asking it again after each wait in
     /// [`RETRY_WAITS`], and returns the last failure.
     ///
-    /// An attempt that timed out is not repeated: the endpoint already had the whole response
-    /// timeout, and asking again would hold up the take's delivery for as long once more.
+    /// An attempt the endpoint left unanswered is not repeated: it already had the whole
+    /// response timeout, and asking again would hold up the take's delivery as long once more.
     async fn at_endpoint(&self, pieces: &[Speech]) -> Result<Vec<Segment>, String> {
         let speech_length: Duration = pieces
             .iter()
@@ -150,7 +150,7 @@ impl Transcriber {
                 Ok(segments) => return Ok(segments),
                 Err(err) => err,
             };
-            let Some(wait) = waits.next().filter(|_| !err.is_timeout()) else {
+            let Some(wait) = waits.next().filter(|_| !err.is_unanswered()) else {
                 return Err(reason(&err));
             };
             tracing::warn!(
