@@ -840,9 +840,12 @@ impl Writing {
                 ),
             )
         };
+        // A fragment every second, so a file cut off at any point plays up to its last fragment.
+        let fragment = cm_time(1_000_000_000).ok_or_eyre("a second does not fit a CMTime")?;
         // SAFETY: the inputs are new, and the writer has not started.
         unsafe {
             writer.setMovieTimeScale(MILLISECONDS);
+            writer.setMovieFragmentInterval(fragment);
             video_input.setMediaTimeScale(MILLISECONDS);
             video_input.setExpectsMediaDataInRealTime(true);
             audio_input.setExpectsMediaDataInRealTime(true);
