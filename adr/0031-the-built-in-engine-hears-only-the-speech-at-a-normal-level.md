@@ -15,15 +15,16 @@ Before the built-in engine runs, each piece of audio is prepared in two steps.
 
 1. Silero finds the speech, through the whisper.cpp that Clipy already links (`whisper-rs-sys`, pinned to Clipy's version), with a lower threshold than whisper.cpp's default and 200 ms kept around each stretch.
    Everything else is muted.
-2. The piece is scaled so the speech's level reaches -18 dBFS RMS, by at most 40 dB up or 20 dB down.
-   Samples pushed past full scale are clipped.
+2. Each stretch of speech is scaled on its own so its level reaches -18 dBFS RMS, by at most 40 dB up or 20 dB down, and samples pushed past full scale are clipped.
+   Every stretch Silero found then clears the engine's silence gate, which skips only what was muted.
 
-The Silero model, v6.2.0 from `ggml-org/whisper-vad` at a pinned commit, is downloaded with a pinned checksum the first time it is needed, to the same folder as the Whisper model.
-Without it, all of the audio counts as speech: it is normalized as a whole and nothing is muted.
+When Silero finds no speech in a piece, or cannot run, nothing is muted: the whole piece is scaled to that level and reaches Whisper, as it would reach the endpoint.
+
+The Silero model, v6.2.0 from `ggml-org/whisper-vad` at a pinned commit, is downloaded with a pinned checksum the first time it is needed, to the same folder as the Whisper model, and checked again before each use.
 
 ## Consequences
 
 On the user's quiet takes, the fallback transcribes what the endpoint does.
-Whisper no longer hears the noise between stretches of speech, where it used to invent repeated phrases.
-Speech Silero misses is lost from the fallback's transcript; the generous threshold and padding make that rare.
+Whisper hears less of the noise between stretches of speech, where it invented repeated phrases on one of the user's takes.
+Speech Silero misses in a piece where it finds other speech is muted; the generous threshold and padding make that rare.
 The first fallback downloads about 1 MB more.

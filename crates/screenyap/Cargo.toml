@@ -32,7 +32,7 @@ serde_json = "1.0.154"
 sha2 = { version = "0.10.9", optional = true }
 symphonia = { version = "0.6.1", default-features = false, features = ["isomp4", "aac"] }
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "signal", "net"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "signal", "net", "fs"] }
 toml = "1.2.1"
 tracing = "0.1.44"
 tracing-perfetto = { git = "https://github.com/romnn/tracing-perfetto.git", rev = "727521ed52143cb26f638e52a787abdae6ec7210", optional = true }

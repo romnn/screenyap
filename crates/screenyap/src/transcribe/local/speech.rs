@@ -21,7 +21,12 @@ const MODEL_FILE: &str = "ggml-silero-v6.2.0.bin";
 const MODEL_SHA256: &str = "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987";
 
 /// How long fetching the model may take; without it, the take is transcribed unmuted.
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_mins(2);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Samples whisper.cpp may round the audio up by, one Silero window, which the length it is
+/// given must leave room for in a C `int`.
+const WINDOW: usize = 512;
 
 /// Samples in one centisecond of 16 kHz audio, the unit whisper.cpp gives speech times in.
 const SAMPLES_PER_CENTISECOND: f32 = 160.0;
@@ -34,11 +39,15 @@ const SAMPLES_PER_CENTISECOND: f32 = 160.0;
 /// checksum.
 pub async fn model(models: &Path) -> eyre::Result<PathBuf> {
     let path = models.join(MODEL_FILE);
-    if tokio::fs::try_exists(&path).await? {
-        return Ok(path);
+    if let Ok(bytes) = tokio::fs::read(&path).await {
+        if checksum(&bytes) == MODEL_SHA256 {
+            return Ok(path);
+        }
+        tracing::warn!(path = %path.display(), "the speech detection model is damaged");
     }
     tracing::info!("downloading the speech detection model once");
     let http = reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
         .timeout(DOWNLOAD_TIMEOUT)
         .build()?;
     let bytes = http
@@ -50,14 +59,15 @@ pub async fn model(models: &Path) -> eyre::Result<PathBuf> {
         .bytes()
         .await
         .wrap_err_with(|| format!("failed to download {MODEL_URL}"))?;
-    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let digest = checksum(&bytes);
     eyre::ensure!(
         digest == MODEL_SHA256,
         "{MODEL_URL} has the checksum {digest}, not {MODEL_SHA256}"
     );
-    // Written beside the model and renamed, so a model file is always whole.
+    // Written beside the model under a name of this process's own and renamed, so the model
+    // file is always whole, even while another recovery downloads it too.
     tokio::fs::create_dir_all(models).await?;
-    let partial = models.join(format!("{MODEL_FILE}.partial"));
+    let partial = models.join(format!("{MODEL_FILE}.{}.partial", std::process::id()));
     tokio::fs::write(&partial, &bytes)
         .await
         .wrap_err_with(|| format!("failed to write {}", partial.display()))?;
@@ -65,6 +75,11 @@ pub async fn model(models: &Path) -> eyre::Result<PathBuf> {
         .await
         .wrap_err_with(|| format!("failed to move the model to {}", path.display()))?;
     Ok(path)
+}
+
+/// The SHA-256 of `bytes`, in lowercase hex.
+fn checksum(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 /// Silero on whisper.cpp's CPU backend.
@@ -118,11 +133,13 @@ impl Detector {
             return Ok(Vec::new());
         }
         let count = c_int::try_from(samples.len())
-            .wrap_err("the audio is too long for speech detection")?;
+            .ok()
+            .filter(|_| c_int::try_from(samples.len() + WINDOW).is_ok())
+            .ok_or_eyre("the audio is too long for speech detection")?;
         // SAFETY: the default parameters take no input.
         let mut params = unsafe { whisper::whisper_vad_default_params() };
-        // Generous, since speech it misses is muted: a lower threshold than whisper.cpp's 0.5
-        // and a fifth of a second kept around each stretch so no word loses its edges.
+        // Generous, since what it misses is muted: a lower threshold than whisper.cpp's 0.5,
+        // and a fifth of a second kept around each stretch.
         params.threshold = 0.35;
         params.min_speech_duration_ms = 100;
         params.speech_pad_ms = 200;
@@ -180,14 +197,17 @@ fn sample_at(centiseconds: f32, len: usize) -> usize {
     sample.min(len)
 }
 
-/// Mutes everything in `samples` outside the stretches of `speech`.
+/// Mutes everything in `samples` outside the stretches of `speech`, which are in order.
 pub fn mute_all_but(samples: &mut [f32], speech: &[Range<usize>]) {
-    let mut kept = speech.iter().peekable();
-    for (index, sample) in samples.iter_mut().enumerate() {
-        while kept.next_if(|stretch| stretch.end <= index).is_some() {}
-        if !kept.peek().is_some_and(|stretch| stretch.contains(&index)) {
-            *sample = 0.0;
+    let mut start = 0;
+    for stretch in speech {
+        if let Some(gap) = samples.get_mut(start..stretch.start.max(start)) {
+            gap.fill(0.0);
         }
+        start = start.max(stretch.end);
+    }
+    if let Some(rest) = samples.get_mut(start..) {
+        rest.fill(0.0);
     }
 }
 
