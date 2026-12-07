@@ -19,6 +19,7 @@ use stills::FRAMES_DIR;
 mod document;
 mod stills;
 
+use document::Claim;
 pub use document::recover;
 
 /// How long the ink takes to reach the capture once the overlay shows it again, which the cut
@@ -34,6 +35,8 @@ pub struct ActiveRecording {
     /// Which take this is, which its indicator's stop click names.
     take: TakeId,
     folder: PathBuf,
+    /// Keeps `screenyap recover` out of the folder until the take is delivered.
+    claim: Claim,
     created: jiff::Timestamp,
     source: Source,
     capture: Capture,
@@ -92,6 +95,13 @@ impl ActiveRecording {
         };
         let local = jiff::ZonedDateTime::now();
         let folder = create_folder(output_dir, &local.strftime(FOLDER_NAME).to_string())?;
+        let claim = match Claim::take(&folder) {
+            Ok(claim) => claim,
+            Err(err) => {
+                remove_empty_folder(&folder);
+                return Err(err);
+            }
+        };
         let capture = match desktop
             .start_capture(CaptureRequest {
                 video: folder.join(arec::VIDEO_FILE),
@@ -120,6 +130,7 @@ impl ActiveRecording {
         Ok(Some(Self {
             take,
             folder,
+            claim,
             created: local.timestamp(),
             source,
             capture,
@@ -226,6 +237,7 @@ impl ActiveRecording {
     pub async fn stop(self, desktop: &Desktop) -> StoppedRecording {
         let Self {
             folder,
+            claim,
             created,
             source,
             capture,
@@ -269,6 +281,7 @@ impl ActiveRecording {
         }
         StoppedRecording {
             folder,
+            claim,
             created,
             source,
             summary,
@@ -282,6 +295,7 @@ impl ActiveRecording {
 #[derive(Debug)]
 pub struct StoppedRecording {
     folder: PathBuf,
+    claim: Claim,
     created: jiff::Timestamp,
     source: Source,
     summary: eyre::Result<CaptureSummary>,
@@ -298,6 +312,7 @@ impl StoppedRecording {
     pub async fn deliver(self, transcriber: &Transcriber) -> eyre::Result<PathBuf> {
         let Self {
             folder,
+            claim,
             created,
             source,
             summary,
@@ -310,7 +325,7 @@ impl StoppedRecording {
             moments,
             shows_pill: recording_pill,
         };
-        document::publish(&folder, created, evidence, transcriber).await?;
+        document::publish(&folder, &claim, created, evidence, transcriber).await?;
         Ok(folder)
     }
 }

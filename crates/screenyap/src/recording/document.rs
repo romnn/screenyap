@@ -1,23 +1,59 @@
 //! Writes a folder's `recording.arec` from its video and what else is known about the take.
 //!
-//! The video file is the authority on the take's size, frame rate and length, whether the daemon
-//! saw the take through or the folder is recovered afterwards, so both go through [`publish`].
+//! The video file is the authority on the take's size and length, whether the daemon saw the
+//! take through or the folder is recovered afterwards, so both go through [`publish`].
 
-use std::collections::HashMap;
-use std::io::ErrorKind;
+use std::fs::{File, TryLockError};
 use std::path::Path;
 use std::time::Duration;
 
 use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
 use symphonia::core::codecs::CodecParameters;
-use symphonia::core::formats::FormatOptions;
 use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::{FormatOptions, FormatReader};
 use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 
 use super::FOLDER_NAME;
 use crate::arec::{self, Evidence, Recording, VideoInfo};
+use crate::platform::FRAMES_PER_SECOND;
 use crate::transcribe::Transcriber;
+
+/// The sole right to finish a recording folder, held by the daemon from a take's start until its
+/// document is written, or by `recover`.
+///
+/// It is a lock on the folder, which the system lets go of when the process ends, so a folder
+/// whose daemon crashed can be recovered.
+#[derive(Debug)]
+pub(super) struct Claim {
+    #[expect(
+        dead_code,
+        reason = "held only so that the lock on the folder lasts as long as the claim"
+    )]
+    folder: File,
+}
+
+impl Claim {
+    /// Takes the claim on `folder`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when another process holds it or the folder cannot be opened.
+    pub(super) fn take(folder: &Path) -> eyre::Result<Self> {
+        let handle =
+            File::open(folder).wrap_err_with(|| format!("failed to open {}", folder.display()))?;
+        match handle.try_lock() {
+            Ok(()) => Ok(Self { folder: handle }),
+            Err(TryLockError::WouldBlock) => eyre::bail!(
+                "screenyap is still finishing {}; wait until it says the recording is ready",
+                folder.display()
+            ),
+            Err(TryLockError::Error(err)) => {
+                Err(err).wrap_err_with(|| format!("failed to lock {}", folder.display()))
+            }
+        }
+    }
+}
 
 /// Transcribes the folder's video and writes its `recording.arec`, never replacing one.
 ///
@@ -27,6 +63,7 @@ use crate::transcribe::Transcriber;
 /// exists.
 pub(super) async fn publish(
     folder: &Path,
+    _claim: &Claim,
     created: jiff::Timestamp,
     evidence: Evidence,
     transcriber: &Transcriber,
@@ -41,7 +78,11 @@ pub(super) async fn publish(
     let document = Recording {
         created,
         duration: video.duration,
-        video: video.info,
+        video: VideoInfo {
+            width: video.width,
+            height: video.height,
+            frames_per_second: FRAMES_PER_SECOND,
+        },
         transcript,
         evidence,
     }
@@ -53,9 +94,10 @@ pub(super) async fn publish(
 ///
 /// # Errors
 ///
-/// Returns an error when the folder already has a document, which this never replaces, or when
-/// its video cannot be read.
+/// Returns an error when the daemon is still finishing the folder, the folder already has a
+/// document, which this never replaces, or its video cannot be read.
 pub async fn recover(folder: &Path, transcriber: &Transcriber) -> eyre::Result<()> {
+    let claim = Claim::take(folder)?;
     let document = folder.join(arec::DOCUMENT_FILE);
     // Checked first so that a finished folder is not transcribed again for nothing.
     if document.exists() {
@@ -65,7 +107,7 @@ pub async fn recover(folder: &Path, transcriber: &Transcriber) -> eyre::Result<(
         );
     }
     let created = started(folder)?;
-    publish(folder, created, Evidence::VideoOnly, transcriber).await
+    publish(folder, &claim, created, Evidence::VideoOnly, transcriber).await
 }
 
 /// When the take in `folder` started: the time its name gives, or else when the folder was made.
@@ -90,38 +132,55 @@ fn started(folder: &Path) -> eyre::Result<jiff::Timestamp> {
 }
 
 /// Writes `contents` to `path` all at once, and fails rather than replace an existing file.
+///
+/// Only the holder of the folder's [`Claim`] writes there, so nothing can appear at `path`
+/// between the check and the rename.
 fn write_new(path: &Path, contents: &str) -> eyre::Result<()> {
-    let partial = path.with_extension(format!("partial-{}", std::process::id()));
+    if path.exists() {
+        eyre::bail!("{} already exists; it was left as it is", path.display());
+    }
+    let partial = path.with_extension("arec.partial");
     std::fs::write(&partial, contents)
         .wrap_err_with(|| format!("failed to write {}", partial.display()))?;
-    // A hard link appears whole and only where nothing is, unlike a rename, which replaces.
-    let linked = std::fs::hard_link(&partial, path);
-    if let Err(err) = std::fs::remove_file(&partial) {
-        tracing::warn!(?err, partial = %partial.display(), "failed to remove a partial document");
-    }
-    match linked {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-            eyre::bail!("{} already exists; it was left as it is", path.display())
+    std::fs::rename(&partial, path).wrap_err_with(|| format!("failed to write {}", path.display()))
+}
+
+/// Where the last whole packet of any track ends.
+fn last_packet_end(format: &mut dyn FormatReader) -> Duration {
+    let time_bases: Vec<_> = format
+        .tracks()
+        .iter()
+        .map(|track| (track.id, track.time_base))
+        .collect();
+    let mut end = Duration::ZERO;
+    // A packet cut off by the end of the file ends the scan with what came before it.
+    while let Ok(Some(packet)) = format.next_packet() {
+        let packet_end = time_bases
+            .iter()
+            .find(|(id, _)| *id == packet.track_id)
+            .and_then(|(_, base)| base.as_ref())
+            .zip(packet.pts.checked_add(packet.dur))
+            .and_then(|(base, ts)| base.calc_time(ts));
+        if let Some(packet_end) = packet_end {
+            end = end.max(Duration::from_secs_f64(packet_end.as_secs_f64().max(0.0)));
         }
-        Err(err) => Err(err).wrap_err_with(|| format!("failed to write {}", path.display())),
     }
+    end
 }
 
 /// What the video file says about the take.
 struct VideoFile {
-    info: VideoInfo,
-    /// Where the longest track ends.
+    width: u32,
+    height: u32,
     duration: Duration,
 }
 
-/// Reads the video's size from its container, and its length and frame rate from its packets.
+/// Reads the video's size and length.
 ///
-/// The packets count, not the container's header, because a fragmented MP4 cut off before its
-/// end states no length.
+/// The length is the container's when it states one, as a finished file does, and otherwise
+/// where the last packet ends, for a fragmented file cut off before its end.
 fn probe(video: &Path) -> eyre::Result<VideoFile> {
-    let file = std::fs::File::open(video)
-        .wrap_err_with(|| format!("failed to open {}", video.display()))?;
+    let file = File::open(video).wrap_err_with(|| format!("failed to open {}", video.display()))?;
     let stream = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
     let mut hint = Hint::new();
     hint.with_extension("mp4");
@@ -133,61 +192,27 @@ fn probe(video: &Path) -> eyre::Result<VideoFile> {
             MetadataOptions::default(),
         )
         .wrap_err_with(|| format!("{} is not a playable video", video.display()))?;
-    let (video_track, width, height) = format
+    let (width, height) = format
         .tracks()
         .iter()
         .find_map(|track| match &track.codec_params {
             Some(CodecParameters::Video(parameters)) => {
-                Some((track.id, parameters.width?, parameters.height?))
+                Some((parameters.width?, parameters.height?))
             }
             _ => None,
         })
         .ok_or_eyre("the recording has no video track with a size")?;
-    let time_bases: HashMap<u32, _> = format
-        .tracks()
-        .iter()
-        .filter_map(|track| Some((track.id, track.time_base?)))
-        .collect();
-
-    let mut ends = HashMap::new();
-    let mut frames = 0_u64;
-    while let Some(packet) = format
-        .next_packet()
-        .wrap_err_with(|| format!("failed to read {}", video.display()))?
-    {
-        let Some(end) = packet
-            .pts
-            .checked_add(packet.dur)
-            .and_then(|end| time_bases.get(&packet.track_id)?.calc_time(end))
-        else {
-            continue;
-        };
-        if packet.track_id == video_track {
-            frames += 1;
-        }
-        let end = Duration::from_secs_f64(end.as_secs_f64().max(0.0));
-        let latest = ends.entry(packet.track_id).or_insert(Duration::ZERO);
-        *latest = (*latest).max(end);
-    }
-    let duration = ends.values().copied().max().unwrap_or_default();
-    let video_length = ends.get(&video_track).copied().unwrap_or_default();
-    #[expect(
-        clippy::cast_precision_loss,
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "a frame count and a frame rate are far inside f64's and u32's exact range"
-    )]
-    let frames_per_second = if video_length.is_zero() {
-        0
-    } else {
-        (frames as f64 / video_length.as_secs_f64()).round() as u32
-    };
+    let stated = format
+        .media_info()
+        .time_base
+        .zip(format.media_info().duration)
+        .and_then(|(base, duration)| base.calc_duration(duration))
+        .map(|time| Duration::from_secs_f64(time.as_secs_f64()))
+        .filter(|duration| !duration.is_zero());
+    let duration = stated.unwrap_or_else(|| last_packet_end(format.as_mut()));
     Ok(VideoFile {
-        info: VideoInfo {
-            width: width.into(),
-            height: height.into(),
-            frames_per_second,
-        },
+        width: width.into(),
+        height: height.into(),
         duration,
     })
 }
@@ -210,6 +235,19 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(&parent)?;
+        Ok(())
+    }
+
+    /// While the daemon holds a folder, `recover` cannot take it.
+    #[test]
+    fn a_claimed_folder_cannot_be_claimed_again() -> eyre::Result<()> {
+        let folder = std::env::temp_dir().join(format!("screenyap-claim-{}", std::process::id()));
+        std::fs::create_dir_all(&folder)?;
+        let held = Claim::take(&folder)?;
+        assert!(Claim::take(&folder).is_err());
+        drop(held);
+        Claim::take(&folder)?;
+        std::fs::remove_dir_all(&folder)?;
         Ok(())
     }
 

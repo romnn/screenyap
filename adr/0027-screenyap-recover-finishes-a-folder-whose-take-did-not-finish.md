@@ -10,10 +10,11 @@ The recording is the user's work, and the folder is useless to an agent without 
 ## Decision
 
 - `screenyap recover <FOLDER>` transcribes the folder's `recording.mp4` as the daemon would, writes `recording.arec`, and prints the folder.
-- The daemon's own delivery and `recover` write the document through one path, which reads the video's size, frame rate and length from the file: the length from its packets, since a fragmented MP4 cut off early states none.
+- The daemon's own delivery and `recover` write the document through one path, which reads the video's size and length from the file: the length the container states, or for a fragmented MP4 cut off early, which states none, where its last whole packet ends.
 - The take's start comes from the folder's name, which is the local time it started, or else from when the folder was made.
 - What lived only in the daemon is not known: the drawings and whether the take recorded the screen or a window.
   The document says so under Capture gaps, gives the source as not known, makes no claim about the recording pill, and its status is Partial.
+- The daemon holds a lock on each take's folder from its start until its document is written, and `recover` takes the same lock, so only one of them writes a folder; a crash lets go of the lock.
 - The document appears whole or not at all, and never replaces an existing `recording.arec`.
 
 ## Consequences
