@@ -15,7 +15,7 @@ A crash, a kill, a stop that never finishes, lost audio or a missing still makes
 
 - The video is a fragmented MP4, still `recording.mp4` with H.264 and AAC, written as the take goes: a fragment every second, appended and never rewritten.
   A file cut off at any point plays up to its last fragment.
-  On Linux `mp4mux` writes it with `fragment-duration=1000 streamable=true` into an unbuffered `filesink`; on macOS `AVAssetWriter` writes it with a one-second `movieFragmentInterval`.
+  On Linux `mp4mux` writes it with `fragment-duration=1000` into an unbuffered `filesink`, and at the end rewrites only the header, in place at the same size; on macOS `AVAssetWriter` writes it with a one-second `movieFragmentInterval`.
 - No input waits on another: the microphone's backlog queues behind its encoder without a bound, so a slow video encoder never blocks it.
 - Nothing that holds recorded data is torn down on a timer.
   A machine that is busy but not deadlocked finishes the take however long that takes.
@@ -26,3 +26,4 @@ A crash, a kill, a stop that never finishes, lost audio or a missing still makes
 A take interrupted at any point can be finished with `screenyap recover` ([ADR 27](0027-screenyap-recover-finishes-a-folder-whose-take-did-not-finish.md)).
 A fragmented MP4 takes a few hundred bytes more per second than a plain one.
 A video encoder stalled for a long time holds the microphone's encoded audio in memory, about 10 KB a second, until it catches up.
+The two tracks still meet in one muxer: a microphone that stops delivering without ending holds back the video's fragments until it delivers again or the take stops ([#53](https://github.com/romnn/screenyap/issues/53)).

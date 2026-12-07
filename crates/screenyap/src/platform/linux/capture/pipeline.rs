@@ -169,9 +169,11 @@ pub(super) fn description(source: &str, video: &Path) -> String {
     // which `mp4mux` interleaves it with: a blocked `pulsesrc` overruns and loses speech.
     // The backlog waits after the AAC encoder, at about 10 KB a second, while the screen's raw
     // frames stay bounded at 3 s and are dropped at the source, which `videorate` fills.
-    // `mp4mux` appends a fragment every second and never goes back to rewrite the header, and
-    // `filesink` hands each one to the system as it comes, so a file cut off at any point, by a
-    // crash or a stop that never finishes, plays up to its last fragment.
+    // `mp4mux` appends a fragment every second and `filesink` hands each one to the system as it
+    // comes, so a file cut off at any point, by a crash or a stop that never finishes, plays up to
+    // its last fragment.
+    // At the end of the stream `mp4mux` rewrites the header in place to state the length, at the
+    // same size and in one write, so it never reaches the fragments.
     format!(
         "{source} \
          ! videocrop name=crop \
@@ -191,7 +193,7 @@ pub(super) fn description(source: &str, video: &Path) -> String {
              ! queue name=audio max-size-time=0 max-size-buffers=0 max-size-bytes=0 \
              ! {audio_encoder} name=audio_encoder \
              ! queue max-size-time=0 max-size-buffers=0 max-size-bytes=0 ! mux. \
-         mp4mux name=mux fragment-duration=1000 streamable=true \
+         mp4mux name=mux fragment-duration=1000 \
          ! filesink buffer-mode=unbuffered location=\"{video}\""
     )
 }

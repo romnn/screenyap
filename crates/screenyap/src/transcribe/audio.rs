@@ -150,6 +150,10 @@ pub fn decode(video: &Path) -> Result<Speech, AudioError> {
     })
 }
 
+/// The longest stretch of lost audio filled with silence; a longer one is taken for a damaged
+/// file, whose speech is kept unpadded rather than filling memory.
+const LONGEST_GAP: Duration = Duration::from_mins(10);
+
 /// Pads `samples` at `rate` with silence up to `at`, where the next block of audio belongs.
 ///
 /// Audio the capture lost leaves a gap in the packets' times, and the silence keeps the speech
@@ -162,9 +166,19 @@ fn pad_to(samples: &mut Vec<f32>, at: Duration, rate: u32) {
         reason = "a position in a recording, in samples, is non-negative and far below usize::MAX"
     )]
     let index = (at.as_secs_f64() * f64::from(rate)).round() as usize;
-    if index > samples.len() {
-        samples.resize(index, 0.0);
+    let gap = index.saturating_sub(samples.len());
+    if gap == 0 {
+        return;
     }
+    let longest = usize::try_from(LONGEST_GAP.as_secs() * u64::from(rate)).unwrap_or(usize::MAX);
+    if gap > longest {
+        tracing::warn!(
+            ?at,
+            "the audio jumps implausibly far ahead; not filling the gap"
+        );
+        return;
+    }
+    samples.resize(index, 0.0);
 }
 
 /// Resamples mono audio from `rate` to [`SAMPLE_RATE`].
@@ -329,6 +343,9 @@ mod tests {
         assert!(samples[48_000..].iter().all(|&sample| sample == 0.0));
         // A block that starts before the end, from rounding, is not moved either.
         pad_to(&mut samples, Duration::from_millis(1499), 48_000);
+        assert_eq!(samples.len(), 72_000);
+        // A jump of a day, from a damaged file, is not filled.
+        pad_to(&mut samples, Duration::from_hours(24), 48_000);
         assert_eq!(samples.len(), 72_000);
     }
 
