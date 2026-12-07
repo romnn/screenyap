@@ -53,12 +53,13 @@ pub enum AudioError {
     NoAudio { path: PathBuf },
 }
 
-/// Decodes the first audio track of `video` into 16 kHz mono.
+/// Decodes the first audio track of `video` into 16 kHz mono, in pieces split where the capture
+/// lost audio, each at its own place in the video.
 ///
 /// # Errors
 ///
 /// Returns [`AudioError`] when the file cannot be read or has no decodable audio track.
-pub fn decode(video: &Path) -> Result<Speech, AudioError> {
+pub fn decode(video: &Path) -> Result<Vec<Speech>, AudioError> {
     let decode_error = |source| AudioError::Decode {
         path: video.to_owned(),
         source,
@@ -95,19 +96,26 @@ pub fn decode(video: &Path) -> Result<Speech, AudioError> {
         .make_audio_decoder(parameters, &AudioDecoderOptions::default())
         .map_err(decode_error)?;
 
-    let mut mono = Vec::new();
+    let mut pieces: Vec<Piece> = Vec::new();
     let mut rate = None;
-    let mut offset = None;
     let mut interleaved: Vec<f32> = Vec::new();
-    while let Some(packet) = format.next_packet().map_err(decode_error)? {
+    loop {
+        let packet = match format.next_packet() {
+            Ok(Some(packet)) => packet,
+            Ok(None) => break,
+            // A file cut off while it was written still holds the speech before the cut.
+            Err(err) if !pieces.is_empty() => {
+                tracing::warn!(?err, "the audio ends early; keeping what came before");
+                break;
+            }
+            Err(err) => return Err(decode_error(err)),
+        };
         if packet.track_id != track_id {
             continue;
         }
-        if offset.is_none() {
-            offset = time_base
-                .and_then(|base| base.calc_time(packet.pts))
-                .map(|time| Duration::from_secs_f64(time.as_secs_f64().max(0.0)));
-        }
+        let start = time_base
+            .and_then(|base| base.calc_time(packet.pts))
+            .map(|time| Duration::from_secs_f64(time.as_secs_f64().max(0.0)));
         let block = match decoder.decode(&packet) {
             Ok(block) => block,
             // A corrupt packet loses a few milliseconds of audio, not the transcript.
@@ -118,24 +126,59 @@ pub fn decode(video: &Path) -> Result<Speech, AudioError> {
             Err(err) => return Err(decode_error(err)),
         };
         let channels = block.spec().channels().count().max(1);
-        rate.get_or_insert(block.spec().rate());
+        let rate = *rate.get_or_insert(block.spec().rate());
         block.copy_to_vec_interleaved(&mut interleaved);
         #[expect(
             clippy::cast_precision_loss,
             reason = "a channel count is tiny, far below f32's exact integer range"
         )]
         let scale = 1.0 / channels as f32;
-        mono.extend(
-            interleaved
-                .chunks_exact(channels)
-                .map(|frame| frame.iter().sum::<f32>() * scale),
-        );
+        if let Some(samples) = piece_at(&mut pieces, start, rate) {
+            samples.extend(
+                interleaved
+                    .chunks_exact(channels)
+                    .map(|frame| frame.iter().sum::<f32>() * scale),
+            );
+        }
     }
     let rate = rate.ok_or_else(no_audio)?;
-    Ok(Speech {
-        samples: resample(&mono, rate),
-        offset: offset.unwrap_or_default(),
-    })
+    Ok(pieces
+        .into_iter()
+        .map(|Piece { offset, samples }| Speech {
+            samples: resample(&samples, rate),
+            offset,
+        })
+        .collect())
+}
+
+/// Audio that starts this much after the previous audio ends was lost in between, and starts a
+/// new piece; less is rounding.
+const GAP: Duration = Duration::from_millis(50);
+
+/// Mono audio at the track's own rate, from `offset` in the video on.
+struct Piece {
+    offset: Duration,
+    samples: Vec<f32>,
+}
+
+/// The samples of the piece that a block starting at `start` belongs to, a new one when the
+/// capture lost audio before it, so that speech after a gap keeps its place in the video.
+fn piece_at(pieces: &mut Vec<Piece>, start: Option<Duration>, rate: u32) -> Option<&mut Vec<f32>> {
+    let continues = |piece: &Piece| {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a sample count stays far below 2^52"
+        )]
+        let length = Duration::from_secs_f64(piece.samples.len() as f64 / f64::from(rate));
+        start.is_none_or(|start| start <= piece.offset + length + GAP)
+    };
+    if !pieces.last().is_some_and(continues) {
+        pieces.push(Piece {
+            offset: start.unwrap_or_default(),
+            samples: Vec::new(),
+        });
+    }
+    pieces.last_mut().map(|piece| &mut piece.samples)
 }
 
 /// Resamples mono audio from `rate` to [`SAMPLE_RATE`].
@@ -286,6 +329,27 @@ mod tests {
         // A 12 kHz tone would alias at 16 kHz, so the low-pass removes it.
         let hiss = resample(&tone(12_000.0, 48_000, 1.0), 48_000);
         assert!(rms(&hiss[1000..15_000]) < 0.05);
+    }
+
+    #[test]
+    fn audio_after_a_gap_starts_a_new_piece_at_its_time() {
+        let mut pieces = Vec::new();
+        let add = |pieces: &mut Vec<Piece>, start| {
+            if let Some(samples) = piece_at(pieces, Some(start), 1000) {
+                samples.extend([1.0; 1000]);
+            }
+        };
+        add(&mut pieces, Duration::ZERO);
+        // A block right after the last one, or a little early from rounding, continues it.
+        add(&mut pieces, Duration::from_secs(1));
+        add(&mut pieces, Duration::from_millis(1990));
+        assert_eq!(pieces.len(), 1);
+        // A block ten minutes later starts a piece there, with nothing filled in between.
+        add(&mut pieces, Duration::from_mins(10));
+        assert_eq!(pieces.len(), 2);
+        assert_eq!(pieces[0].samples.len(), 3000);
+        assert_eq!(pieces[1].offset, Duration::from_mins(10));
+        assert_eq!(pieces[1].samples.len(), 1000);
     }
 
     #[test]

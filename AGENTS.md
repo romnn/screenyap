@@ -3,6 +3,11 @@
 screenyap records the screen, the microphone and on-screen drawings into one folder a coding agent can read.
 [PLAN.md](PLAN.md) gives the overview and the milestones.
 
+## The first rule
+
+Whatever the user recorded is on disk and plays, whatever else fails: a crash, a kill, a stop that never finishes, lost audio or a missing still makes a take partial, never lost ([ADR 28](adr/0028-a-recording-is-never-lost.md)).
+A design whose durability depends on a clean finish, that tears down recorded data on a timer, or that keeps part of a take only in memory breaks this rule.
+
 ## Architecture decisions
 
 Lasting design decisions are recorded in [`adr/`](adr/).

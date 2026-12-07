@@ -164,6 +164,16 @@ pub(super) fn description(source: &str, video: &Path) -> String {
     // Four threads: with `zerolatency`, the default wakes about two dozen slice threads every
     // frame at 2560×1440, which on a 48-core machine took 2.7 times the CPU of four threads and
     // encoded slower, starving XWayland and the compositor that draw the ink.
+    //
+    // The microphone's queues are unbounded, so the microphone never waits on the video encoder,
+    // which `mp4mux` interleaves it with: a blocked `pulsesrc` overruns and loses speech.
+    // The backlog waits after the AAC encoder, at about 10 KB a second, while the screen's raw
+    // frames stay bounded at 3 s and are dropped at the source, which `videorate` fills.
+    // `mp4mux` appends a fragment every second and `filesink` hands each one to the system as it
+    // comes, so a file cut off at any point, by a crash or a stop that never finishes, plays up to
+    // its last fragment.
+    // At the end of the stream `mp4mux` rewrites the header in place to state the length, at the
+    // same size and in one write, so it never reaches the fragments.
     format!(
         "{source} \
          ! videocrop name=crop \
@@ -180,9 +190,11 @@ pub(super) fn description(source: &str, video: &Path) -> String {
              ! video/x-h264,profile=high ! h264parse ! queue ! mux. \
          pulsesrc name=mic do-timestamp=true ! audioconvert ! audioresample \
              ! audio/x-raw,rate=48000,channels=1 \
-             ! queue name=audio max-size-time=3000000000 max-size-buffers=0 max-size-bytes=0 \
-             ! {audio_encoder} name=audio_encoder ! queue ! mux. \
-         mp4mux name=mux ! filesink location=\"{video}\""
+             ! queue name=audio max-size-time=0 max-size-buffers=0 max-size-bytes=0 \
+             ! {audio_encoder} name=audio_encoder \
+             ! queue max-size-time=0 max-size-buffers=0 max-size-bytes=0 ! mux. \
+         mp4mux name=mux fragment-duration=1000 \
+         ! filesink buffer-mode=unbuffered location=\"{video}\""
     )
 }
 

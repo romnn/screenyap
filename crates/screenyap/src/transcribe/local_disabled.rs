@@ -4,7 +4,7 @@
 use super::TranscriptOutcome;
 use super::audio::Speech;
 
-pub fn transcribe(_speech: Speech, _model: &str) -> impl Future<Output = TranscriptOutcome> {
+pub fn transcribe(_pieces: Vec<Speech>, _model: &str) -> impl Future<Output = TranscriptOutcome> {
     std::future::ready(TranscriptOutcome::Failed {
         reason: "the transcription endpoint is unreachable, and this build of screenyap has no \
                  built-in speech recognizer"

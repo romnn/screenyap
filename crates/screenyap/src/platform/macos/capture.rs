@@ -843,6 +843,8 @@ impl Writing {
         // SAFETY: the inputs are new, and the writer has not started.
         unsafe {
             writer.setMovieTimeScale(MILLISECONDS);
+            // A fragment every second, so a file cut off at any point plays up to its last one.
+            writer.setMovieFragmentInterval(CMTime::new(1, 1));
             video_input.setMediaTimeScale(MILLISECONDS);
             video_input.setExpectsMediaDataInRealTime(true);
             audio_input.setExpectsMediaDataInRealTime(true);
