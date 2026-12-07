@@ -1,4 +1,4 @@
-//! The built-in speech recognizer, used only when the endpoint cannot be reached.
+//! The built-in speech recognizer, used when the endpoint keeps failing.
 //!
 //! It runs whisper.cpp through Clipy's `clipy-local-stt`, which downloads the model once with a
 //! pinned checksum.
@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clipy_local_stt::{CancelToken, LocalModelId, SttError};
+use color_eyre::eyre;
 
 use super::audio::{SAMPLE_RATE, Speech};
 use super::{Segment, Transcript, TranscriptOutcome};
@@ -15,7 +16,7 @@ use super::{Segment, Transcript, TranscriptOutcome};
 pub async fn transcribe(pieces: Vec<Speech>, model: &str) -> TranscriptOutcome {
     let Some(model) = LocalModelId::parse(model) else {
         return TranscriptOutcome::Failed {
-            reason: format!("the endpoint cannot be reached and {model:?} is not a built-in model"),
+            reason: format!("{model:?} is not a built-in model"),
         };
     };
     tracing::info!(?model, "transcribing with the built-in engine");
@@ -24,7 +25,7 @@ pub async fn transcribe(pieces: Vec<Speech>, model: &str) -> TranscriptOutcome {
     match transcribed {
         Ok(Ok(transcript)) => TranscriptOutcome::Transcribed(transcript),
         Ok(Err(err)) => TranscriptOutcome::Failed {
-            reason: format!("the endpoint cannot be reached and the built-in engine failed: {err}"),
+            reason: format!("the built-in engine failed: {err:#}"),
         },
         Err(err) => TranscriptOutcome::Failed {
             reason: format!("the built-in engine stopped unexpectedly: {err}"),
@@ -32,7 +33,7 @@ pub async fn transcribe(pieces: Vec<Speech>, model: &str) -> TranscriptOutcome {
     }
 }
 
-fn transcribe_blocking(pieces: &[Speech], model: LocalModelId) -> Result<Transcript, SttError> {
+fn transcribe_blocking(pieces: &[Speech], model: LocalModelId) -> eyre::Result<Transcript> {
     let models = model_dir();
     let cancel = CancelToken::new();
     let mut progress = |_| {};
@@ -58,6 +59,13 @@ fn transcribe_blocking(pieces: &[Speech], model: LocalModelId) -> Result<Transcr
             }
             transcribed => transcribed?,
         };
+        // The engine reports the stretches it failed on as gaps, and a transcript missing
+        // some of the speech is no transcript.
+        eyre::ensure!(
+            transcript.gaps.is_empty(),
+            "it could not transcribe {} stretches of the speech",
+            transcript.gaps.len()
+        );
         segments.extend(transcript.segments.into_iter().map(|segment| Segment {
             start: speech.offset + Duration::from_millis(segment.start_ms),
             end: speech.offset + Duration::from_millis(segment.end_ms),

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **A transcription endpoint that fails is asked again, and if it keeps failing, the built-in Whisper transcribes the recording.** Before, only an endpoint that could not be reached at all fell back.
 - **Stopping a recording answers at once with the chime and a notification, and the recording is saved in the background however busy the machine is.** A press while it saves starts nothing; a recording whose capture failed is still delivered, marked partial.
 - **A recording is written to disk as it goes, so it plays up to its last second even when screenyap crashes or a stop never finishes.** `recording.mp4` is now a fragmented MP4.
 - **The microphone keeps every word while the machine is busy, and the transcript stays aligned with the video where audio was lost.**

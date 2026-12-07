@@ -63,7 +63,7 @@ pub struct TranscriptionConfig {
     pub model: String,
     /// The name of an environment variable holding the endpoint's API key, if it needs one.
     pub api_key_env: Option<String>,
-    /// The built-in engine's model, used only when the endpoint cannot be reached.
+    /// The built-in engine's model, used when the endpoint keeps failing.
     pub local_model: String,
 }
 
