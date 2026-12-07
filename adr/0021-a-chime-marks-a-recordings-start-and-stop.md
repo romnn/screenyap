@@ -1,6 +1,6 @@
 # 21. A chime marks a recording's start and stop
 
-**Status:** accepted · **Date:** 2026-12-05 · **Amends:** the feedback in [ADR 1](0001-record-talk-and-draw-feedback-into-one-folder-for-agents.md)
+**Status:** accepted; when the stop chime plays amended by [ADR 29](0029-a-take-ends-at-the-press-and-saves-in-the-background.md) · **Date:** 2026-12-05 · **Amends:** the feedback in [ADR 1](0001-record-talk-and-draw-feedback-into-one-folder-for-agents.md)
 
 ## Context
 
