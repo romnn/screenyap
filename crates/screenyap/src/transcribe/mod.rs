@@ -98,32 +98,39 @@ impl Transcriber {
             move || audio::decode(&video)
         })
         .await;
-        let speech = match decoded {
-            Ok(Ok(speech)) => speech,
+        let pieces = match decoded {
+            Ok(Ok(pieces)) => pieces,
             Ok(Err(err)) => return failed(&err),
             Err(err) => return failed(&err),
         };
 
-        let speech_length = Speech::duration_of(speech.samples.len());
+        let speech_length: Duration = pieces
+            .iter()
+            .map(|piece| Speech::duration_of(piece.samples.len()))
+            .sum();
         if !self.endpoint.is_reachable().await {
             tracing::info!(
                 endpoint = %self.endpoint.describe(),
                 "nothing answers at the transcription endpoint"
             );
-            return local::transcribe(speech, &self.local_model).await;
+            return local::transcribe(pieces, &self.local_model).await;
         }
         tracing::info!(
             endpoint = %self.endpoint.describe(),
             speech = ?speech_length,
             "transcribing at the endpoint"
         );
-        match self.endpoint.transcribe(&speech).await {
-            Ok(segments) => TranscriptOutcome::Transcribed(Transcript {
-                engine: self.endpoint.describe(),
-                segments,
-            }),
-            Err(err) => failed(&err),
+        let mut segments = Vec::new();
+        for piece in &pieces {
+            match self.endpoint.transcribe(piece).await {
+                Ok(found) => segments.extend(found),
+                Err(err) => return failed(&err),
+            }
         }
+        TranscriptOutcome::Transcribed(Transcript {
+            engine: self.endpoint.describe(),
+            segments,
+        })
     }
 }
 
