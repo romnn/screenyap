@@ -11,8 +11,8 @@ publish = false
 
 [features]
 default = ["local-whisper"]
-# The built-in speech recognizer, the fallback when the transcription endpoint is unreachable.
-local-whisper = ["dep:clipy-local-stt"]
+# The built-in speech recognizer, the fallback when the transcription endpoint keeps failing.
+local-whisper = ["dep:clipy-local-stt", "dep:sha2", "dep:whisper-rs-sys"]
 # `--trace-output`, a Perfetto trace of screenyap's spans, for profiling.
 trace = ["dep:tracing-perfetto"]
 
@@ -29,6 +29,7 @@ png = "0.18.1"
 reqwest = { version = "0.13.5", default-features = false, features = ["multipart", "rustls"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+sha2 = { version = "0.10.9", optional = true }
 symphonia = { version = "0.6.1", default-features = false, features = ["isomp4", "aac"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "signal", "net"] }
@@ -36,6 +37,9 @@ toml = "1.2.1"
 tracing = "0.1.44"
 tracing-perfetto = { git = "https://github.com/romnn/tracing-perfetto.git", rev = "727521ed52143cb26f638e52a787abdae6ec7210", optional = true }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+# The whisper.cpp Clipy links, for its Silero voice activity detection; pinned to Clipy's version so
+# there is one copy.
+whisper-rs-sys = { version = "=0.15.0", optional = true }
 
 [lints]
 workspace = true

@@ -2657,6 +2657,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha2",
  "symphonia",
  "thiserror",
  "tiny-skia",
@@ -2667,6 +2668,7 @@ dependencies = [
  "tracing-subscriber",
  "ttf-parser",
  "url",
+ "whisper-rs-sys",
  "x11rb",
  "zbus",
 ]

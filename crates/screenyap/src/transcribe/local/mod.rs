@@ -2,8 +2,13 @@
 //!
 //! It runs whisper.cpp through Clipy's `clipy-local-stt`, which downloads the model once with a
 //! pinned checksum.
+//! Each piece of audio is first brought to the level of normal speech, and everything Silero
+//! does not find speech in is muted.
 
-use std::path::PathBuf;
+mod loudness;
+mod speech;
+
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clipy_local_stt::{CancelToken, LocalModelId, SttError};
@@ -20,8 +25,22 @@ pub async fn transcribe(pieces: Vec<Speech>, model: &str) -> TranscriptOutcome {
         };
     };
     tracing::info!(?model, "transcribing with the built-in engine");
-    let transcribed =
-        tokio::task::spawn_blocking(move || transcribe_blocking(&pieces, model)).await;
+    let detector = match model_dir() {
+        Some(models) => speech::model(&models)
+            .await
+            .inspect_err(|err| {
+                tracing::warn!(
+                    ?err,
+                    "no speech detection model; transcribing all of the audio"
+                );
+            })
+            .ok(),
+        None => None,
+    };
+    let transcribed = tokio::task::spawn_blocking(move || {
+        transcribe_blocking(pieces, model, detector.as_deref())
+    })
+    .await;
     match transcribed {
         Ok(Ok(transcript)) => TranscriptOutcome::Transcribed(transcript),
         Ok(Err(err)) => TranscriptOutcome::Failed {
@@ -33,12 +52,27 @@ pub async fn transcribe(pieces: Vec<Speech>, model: &str) -> TranscriptOutcome {
     }
 }
 
-fn transcribe_blocking(pieces: &[Speech], model: LocalModelId) -> eyre::Result<Transcript> {
+fn transcribe_blocking(
+    mut pieces: Vec<Speech>,
+    model: LocalModelId,
+    detector: Option<&Path>,
+) -> eyre::Result<Transcript> {
+    let mut detector = detector.and_then(|path| {
+        speech::Detector::load(path)
+            .inspect_err(|err| {
+                tracing::warn!(
+                    ?err,
+                    "speech detection failed to load; transcribing all of the audio"
+                );
+            })
+            .ok()
+    });
     let models = model_dir();
     let cancel = CancelToken::new();
     let mut progress = |_| {};
     let mut segments = Vec::new();
-    for speech in pieces {
+    for speech in &mut pieces {
+        prepare(&mut speech.samples, detector.as_mut());
         // The engine skips audio shorter than 300 ms, so a short piece gets silence after it.
         let mut samples = speech.samples.clone();
         let shortest = usize::try_from(SAMPLE_RATE / 2).unwrap_or(usize::MAX);
@@ -76,6 +110,34 @@ fn transcribe_blocking(pieces: &[Speech], model: LocalModelId) -> eyre::Result<T
         engine: format!("built-in whisper.cpp ({})", model.as_str()),
         segments,
     })
+}
+
+/// Mutes everything in `samples` that is not speech and brings the speech to the level of
+/// normal speech; without speech detection, all of it counts as speech.
+fn prepare(samples: &mut [f32], detector: Option<&mut speech::Detector>) {
+    let everything = 0..samples.len();
+    let stretches = match detector.map(|detector| detector.speech(samples)) {
+        Some(Ok(stretches)) => {
+            let kept: usize = stretches.iter().map(ExactSizeIterator::len).sum();
+            tracing::debug!(
+                stretches = stretches.len(),
+                speech = ?Speech::duration_of(kept),
+                of = ?Speech::duration_of(samples.len()),
+                "detected speech"
+            );
+            speech::mute_all_but(samples, &stretches);
+            stretches
+        }
+        Some(Err(err)) => {
+            tracing::warn!(
+                ?err,
+                "speech detection failed; transcribing all of the piece"
+            );
+            vec![everything]
+        }
+        None => vec![everything],
+    };
+    loudness::normalize(samples, &stretches);
 }
 
 /// Where downloaded models are kept: screenyap's cache, or Clipy's default without one.
