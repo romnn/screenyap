@@ -234,14 +234,18 @@ impl ActiveRecording {
         self.capture.ended().await;
     }
 
-    /// Ends the take's timeline now: nothing captured from here on reaches the video or the
-    /// audio, while drawings finished before it still count.
+    /// Ends the take's timeline now, so nothing captured from here on reaches the video or the
+    /// audio while drawings finished before it still count, and plays the stop chime, which the
+    /// cut keeps out of the recording.
     pub fn cut(&self) {
         self.capture.pause();
+        if self.sounds {
+            tokio::spawn(chime::announce(Chime::Stop));
+        }
     }
 
-    /// Puts the take away after [`ActiveRecording::cut`]: the overlay goes and the stop chime
-    /// plays, which the cut keeps out of the recording; what is left to save is returned.
+    /// Puts the take away after [`ActiveRecording::cut`]: the overlay goes, and what is left to
+    /// save is returned.
     ///
     /// The caller adds every drawing finished before the cut first.
     pub async fn stop(self, desktop: &Desktop) -> SavingRecording {
@@ -252,15 +256,11 @@ impl ActiveRecording {
             source,
             capture,
             drawings,
-            sounds,
             recording_pill,
             ..
         } = self;
         if let Err(err) = desktop.end_overlay().await {
             tracing::warn!(?err, "failed to remove the drawing overlay");
-        }
-        if sounds {
-            tokio::spawn(chime::announce(Chime::Stop));
         }
         SavingRecording {
             folder,

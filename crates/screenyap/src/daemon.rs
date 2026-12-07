@@ -68,7 +68,8 @@ pub async fn run(options: Options) -> eyre::Result<()> {
             toggle = toggles.recv() => {
                 let Some(toggle) = toggle else { break Ok(()) };
                 match (toggle, recording.take()) {
-                    (Toggle::Recording(_), None) if saving.is_some() => {
+                    // Whether the last take is still saving is decided at the press.
+                    (Toggle::Recording(_), None) if saving.as_ref().is_some_and(|task| !task.is_finished()) => {
                         report_still_saving(&desktop).await;
                     }
                     (Toggle::Recording(kind), None) => {
@@ -191,6 +192,8 @@ async fn finish_saving(task: JoinHandle<()>) -> eyre::Result<()> {
                 "quitting before the last recording is saved; its video plays up to its last \
                  second, and `screenyap recover` finishes it"
             );
+            // A save that never ends would hold the runtime's shutdown too.
+            std::process::exit(130);
         }
     }
     Ok(())
@@ -219,11 +222,12 @@ async fn capture_ended(recording: Option<&ActiveRecording>) {
 /// the background, which then queues it for delivery.
 async fn stop(
     mut active: ActiveRecording,
-    desktop: &Desktop,
+    desktop: &Arc<Desktop>,
     drawings: &mut mpsc::UnboundedReceiver<FinishedDrawing>,
     deliveries: &mpsc::UnboundedSender<StoppedRecording>,
 ) -> JoinHandle<()> {
-    // The cut comes before anything that waits on the desktop, so the take ends at the press.
+    // The cut and the chime come before anything that waits on the desktop, so the take ends,
+    // and says so, at the press.
     active.cut();
     // The indicator goes next, so it never offers to stop a take that is already stopping.
     desktop.hide_indicator().await;
@@ -247,13 +251,19 @@ async fn stop(
             }
         }
     });
-    notify(
-        desktop,
-        "Recording stopped",
-        "Saving it; the folder goes on the clipboard when it is ready.",
-        None,
-    )
-    .await;
+    // Keys go on being handled while the desktop shows the notification.
+    tokio::spawn({
+        let desktop = Arc::clone(desktop);
+        async move {
+            notify(
+                &desktop,
+                "Recording stopped",
+                "Saving it; the folder goes on the clipboard when it is ready.",
+                None,
+            )
+            .await;
+        }
+    });
     task
 }
 
