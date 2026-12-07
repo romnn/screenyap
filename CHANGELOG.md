@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.1.1
+
 - **The built-in Whisper transcribes a quiet microphone, and the stretches between speech are muted for it.** It downloads a 1 MB speech detection model the first time it runs.
 - **A transcription endpoint that fails is asked again, and if it keeps failing, the built-in Whisper transcribes the recording.** Before, only an endpoint that could not be reached at all fell back.
 - **Stopping a recording answers at once with the chime and a notification, and the recording is saved in the background however busy the machine is.** A press while it saves starts nothing; a recording whose capture failed is still delivered, marked partial.
