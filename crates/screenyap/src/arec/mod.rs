@@ -6,6 +6,7 @@
 //!
 //! [AREC 1.4]: https://arecformat.org/spec
 
+use std::num::NonZeroU128;
 use std::ops::Range;
 use std::time::Duration;
 
@@ -425,26 +426,41 @@ fn millis(time: Duration) -> u64 {
 }
 
 /// The words of `segment` estimated to have been spoken within `window`, with "…" where the
-/// excerpt cuts into the segment, or `None` if there are none.
+/// excerpt cuts into the segment, or `None` if the segment lies outside the window.
 ///
-/// Segments carry no word times, so each word gets an equal share of its segment's time, and a
-/// word counts as spoken in the window when the middle of its share is.
+/// Segments carry no word times, so each word gets an equal share of its segment's time, and
+/// the excerpt holds the words whose share overlaps the window.
+/// The shares cover the segment, so a segment that overlaps the window always gives a word.
 /// Text without spaces is one word spanning its segment.
 fn excerpt(segment: &Segment, window: &Range<Duration>) -> Option<String> {
-    let words: Vec<&str> = segment.text.split_whitespace().collect();
     let length = segment.end.checked_sub(segment.start)?;
-    let count = u32::try_from(words.len()).ok().filter(|count| *count > 0)?;
-    let share = length / count;
-    let spoken: Vec<bool> = (0..count)
-        .map(|index| window.contains(&(segment.start + share * index + share / 2)))
-        .collect();
-    let first = spoken.iter().position(|spoken| *spoken)?;
-    let last = spoken.iter().rposition(|spoken| *spoken)?;
-    let mut excerpt = words.get(first..=last)?.join(" ");
+    let overlaps = segment.start < window.end && window.start < segment.end;
+    let words: Vec<&str> = segment.text.split_whitespace().collect();
+    if !overlaps || words.is_empty() {
+        return None;
+    }
+    let share = NonZeroU128::new(length.as_nanos() / u128::try_from(words.len()).ok()?);
+    let (first, end) = match share {
+        // A segment shorter than a nanosecond per word is quoted whole.
+        None => (0, words.len()),
+        Some(share) => {
+            let first = window.start.saturating_sub(segment.start).as_nanos() / share;
+            let end = window
+                .end
+                .saturating_sub(segment.start)
+                .as_nanos()
+                .div_ceil(share.get());
+            (
+                usize::try_from(first).ok()?,
+                usize::try_from(end).ok()?.min(words.len()),
+            )
+        }
+    };
+    let mut excerpt = words.get(first..end)?.join(" ");
     if first > 0 {
         excerpt.insert_str(0, "… ");
     }
-    if last + 1 < words.len() {
+    if end < words.len() {
         excerpt.push_str(" …");
     }
     Some(excerpt)
@@ -618,11 +634,36 @@ mod tests {
         drawings[1].finished = Duration::from_millis(16_400);
         let document = recording.render();
 
-        assert!(document.contains("Drew a rectangle while saying: \"So I'm not happy at all …\""));
+        assert!(
+            document.contains("Drew a rectangle while saying: \"So I'm not happy at all with …\"")
+        );
         assert!(document.contains(
-            "Drew a pen stroke while saying: \"… here, there is a whole layout shift.\""
+            "Drew a pen stroke while saying: \"… transition here, there is a whole layout shift.\""
         ));
         assert!(document.contains(sentence));
+    }
+
+    /// A segment without spaces is quoted whole by any drawing whose time overlaps it, even far
+    /// from its middle.
+    #[test]
+    fn a_segment_without_spaces_is_quoted_whole() {
+        let mut recording = recording(TranscriptOutcome::Transcribed(Transcript {
+            engine: "endpoint:whisper-1".to_owned(),
+            segments: vec![Segment {
+                start: Duration::from_secs(10),
+                end: Duration::from_secs(18),
+                text: "ここのレイアウトがずれています".to_owned(),
+            }],
+        }));
+        let drawings = moments(&mut recording);
+        drawings.truncate(1);
+        drawings[0].started = Duration::from_secs(9);
+        drawings[0].finished = Duration::from_secs(10);
+        assert!(
+            recording
+                .render()
+                .contains("Drew a rectangle while saying: \"ここのレイアウトがずれています\"")
+        );
     }
 
     /// The agent learns about the recording pill only when the video shows it.
