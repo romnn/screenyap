@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Each drawing's caption quotes the words said while it was drawn, not the whole sentence around it, so drawings made during one sentence get their own words.**
 ## v0.1.1
 
 - **The built-in Whisper transcribes a quiet microphone, and the stretches between speech are muted for it.** It downloads a 1 MB speech detection model the first time it runs.

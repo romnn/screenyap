@@ -6,13 +6,15 @@
 //!
 //! [AREC 1.4]: https://arecformat.org/spec
 
+use std::num::NonZeroU128;
+use std::ops::Range;
 use std::time::Duration;
 
 use indoc::{formatdoc, indoc};
 
 use crate::drawing::Shape;
 use crate::geometry::{Point, Rect};
-use crate::transcribe::TranscriptOutcome;
+use crate::transcribe::{Segment, TranscriptOutcome};
 use text::{WriteString as _, clock, seconds};
 
 mod text;
@@ -25,6 +27,8 @@ pub const DOCUMENT_FILE: &str = "recording.arec";
 
 /// Speech this long before a drawing starts or after it ends still counts as said "while" it
 /// was made.
+///
+/// People say "this here" while drawing, and the words around it say what they mean.
 const SPEECH_MARGIN: Duration = Duration::from_millis(1500);
 
 /// Everything the document describes.
@@ -254,7 +258,7 @@ impl Recording {
                 Resolve relative paths against this document's directory.
                 Every moment is a drawing the speaker made on purpose, with a pen stroke or a rectangle, to point at something on screen.
                 A moment's frame is the first frame captured after the drawing was finished in which the drawing's color shows along most of its path; it is a candidate, so check that it shows the drawing.
-                Captions quote the transcript around the drawing; they do not describe the picture, so verify anything visual in the image itself.{pill}
+                Captions quote the words estimated to have been spoken while each drawing was made, from the transcript's segment times, so the transcript has the whole sentences; captions do not describe the picture, so verify anything visual in the image itself.{pill}
 
                 ## How to use this recording
 
@@ -396,14 +400,11 @@ impl Recording {
                 moment.shape.noun()
             );
         };
-        let from = moment.started.saturating_sub(SPEECH_MARGIN);
-        let to = moment.finished + SPEECH_MARGIN;
-        let said: Vec<&str> = transcript
+        let window = moment.started.saturating_sub(SPEECH_MARGIN)..moment.finished + SPEECH_MARGIN;
+        let said: Vec<String> = transcript
             .segments
             .iter()
-            .filter(|segment| segment.end >= from && segment.start <= to)
-            .map(|segment| segment.text.trim())
-            .filter(|text| !text.is_empty())
+            .filter_map(|segment| excerpt(segment, &window))
             .collect();
         if said.is_empty() {
             format!(
@@ -422,6 +423,45 @@ impl Recording {
 
 fn millis(time: Duration) -> u64 {
     u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The words of `segment` estimated to have been spoken within `window`, with "…" where the
+/// excerpt cuts into the segment, or `None` if the segment lies outside the window.
+///
+/// Segments carry no word times, so each word gets an equal share of its segment's time, and
+/// the excerpt holds the words whose share overlaps the window.
+/// The shares cover the segment, so a segment that overlaps the window always gives a word.
+/// Text without spaces is one word spanning its segment.
+fn excerpt(segment: &Segment, window: &Range<Duration>) -> Option<String> {
+    let length = segment.end.checked_sub(segment.start)?;
+    if !(segment.start < window.end && window.start < segment.end) {
+        return None;
+    }
+    let words: Vec<&str> = segment.text.split_whitespace().collect();
+    let count = u128::try_from(words.len())
+        .ok()
+        .filter(|count| *count > 0)?;
+    let (first, end) = match NonZeroU128::new(length.as_nanos()) {
+        None => (0, words.len()),
+        Some(length) => {
+            // Word `i` has the share from `i * length / count` to `(i + 1) * length / count`.
+            let first = window.start.saturating_sub(segment.start).as_nanos() * count / length;
+            let end = (window.end.saturating_sub(segment.start).as_nanos() * count)
+                .div_ceil(length.get());
+            (
+                usize::try_from(first).ok()?,
+                usize::try_from(end).ok()?.min(words.len()),
+            )
+        }
+    };
+    let mut excerpt = words.get(first..end)?.join(" ");
+    if first > 0 {
+        excerpt.insert_str(0, "… ");
+    }
+    if end < words.len() {
+        excerpt.push_str(" …");
+    }
+    Some(excerpt)
 }
 
 /// Rounds a fraction to four decimals, enough to place a point on an 8K frame to the pixel.
@@ -550,10 +590,11 @@ mod tests {
         assert_eq!(rectangle["frame_url"], "frames/000000008433.png");
         assert_eq!(rectangle["bbox"][0], 0.0047);
 
-        // Both segments overlap the drawing's time, so the caption quotes both.
+        // Only the words estimated to be spoken while it was drawn, from 6.62 s to 9.91 s, are
+        // quoted: the end of the first segment and all of the second.
         assert_eq!(
             rectangle["caption"],
-            "Drew a rectangle while saying: \"So this is the settings page. This header is way too heavy.\""
+            "Drew a rectangle while saying: \"… settings page. This header is way too heavy.\""
         );
 
         // A drawing without a frame has neither frame field, the gaps say so, and the recording
@@ -567,6 +608,60 @@ mod tests {
         );
         assert!(document.contains("- The drawing finished at 00:00:21.000 has no frame"));
         assert!(document.contains("- Status: Partial"));
+    }
+
+    /// Two drawings made during one long sentence quote the different words said while each
+    /// was made, and the transcript keeps the whole sentence.
+    #[test]
+    fn drawings_during_one_sentence_quote_different_words() {
+        let sentence =
+            "So I'm not happy at all with how we transition here, there is a whole layout shift.";
+        let mut recording = recording(TranscriptOutcome::Transcribed(Transcript {
+            engine: "endpoint:whisper-1".to_owned(),
+            segments: vec![Segment {
+                start: Duration::from_secs(10),
+                end: Duration::from_secs(18),
+                text: sentence.to_owned(),
+            }],
+        }));
+        let drawings = moments(&mut recording);
+        drawings.truncate(2);
+        drawings[0].started = Duration::from_secs(11);
+        drawings[0].finished = Duration::from_millis(11_400);
+        drawings[1].started = Duration::from_secs(16);
+        drawings[1].finished = Duration::from_millis(16_400);
+        let document = recording.render();
+
+        assert!(
+            document.contains("Drew a rectangle while saying: \"So I'm not happy at all with …\"")
+        );
+        assert!(document.contains(
+            "Drew a pen stroke while saying: \"… transition here, there is a whole layout shift.\""
+        ));
+        assert!(document.contains(sentence));
+    }
+
+    /// A segment without spaces is quoted whole by any drawing whose time overlaps it, even far
+    /// from its middle.
+    #[test]
+    fn a_segment_without_spaces_is_quoted_whole() {
+        let mut recording = recording(TranscriptOutcome::Transcribed(Transcript {
+            engine: "endpoint:whisper-1".to_owned(),
+            segments: vec![Segment {
+                start: Duration::from_secs(10),
+                end: Duration::from_secs(18),
+                text: "ここのレイアウトがずれています".to_owned(),
+            }],
+        }));
+        let drawings = moments(&mut recording);
+        drawings.truncate(1);
+        drawings[0].started = Duration::from_secs(9);
+        drawings[0].finished = Duration::from_secs(10);
+        assert!(
+            recording
+                .render()
+                .contains("Drew a rectangle while saying: \"ここのレイアウトがずれています\"")
+        );
     }
 
     /// The agent learns about the recording pill only when the video shows it.
