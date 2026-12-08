@@ -16,7 +16,7 @@ The strip stays between the hide cuts around its drawing, so it never joins two 
 The frames are read back from the finished `recording.mp4` while the transcript is made, not kept from the live capture.
 The saved video holds exactly the frames that reached the disk, at their times, however long the drawing; a live ring of frames would drop frames under load, when the capture's frame channel coalesces them, and lose the frames before a long drawing.
 Reading them back costs nothing while recording, and about one and a half seconds per drawing after it, alongside the transcription.
-On Linux GStreamer decodes the video, through the `qtdemux`, `h264parse` and `avdec_h264` elements the installation instructions already list; on macOS `AVAssetImageGenerator` does.
+On Linux GStreamer decodes the video, through the `qtdemux`, `avdec_h264` and `videoconvert` elements the installation instructions already list; on macOS `AVAssetImageGenerator` does.
 
 The moment carries `strip_url` and `strip_at_ms`, the time of each frame in order, next to the still's `frame_url` and `frame_at_ms`.
 A drawing whose strip cannot be read or written has none, and the document's gaps count those drawings.

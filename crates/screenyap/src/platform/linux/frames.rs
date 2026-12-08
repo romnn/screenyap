@@ -11,27 +11,36 @@ use gstreamer_app::AppSink;
 
 use crate::video::{Frame, VideoSize};
 
-/// How long a wait for the next decoded frame lasts before the bus is checked for an error;
-/// the reading goes on as long as the decoder makes progress.
+/// How long a wait for the next decoded frame lasts before the bus is checked for an error.
 const POLL: gst::ClockTime = gst::ClockTime::from_seconds(1);
+
+/// How long the reader waits without a single new frame or state change before it gives up:
+/// a strip is optional, and a stalled decoder must not hold up the take's document.
+/// A busy machine that decodes slowly still makes progress, so this never cuts it short.
+const STALL: gst::ClockTime = gst::ClockTime::from_seconds(30);
+
+/// A wanted time further than this after the last decoded frame is sought to, not decoded to.
+const SEEK_GAP: Duration = Duration::from_secs(2);
 
 /// The frames of `video` at `times`, which are in order, each scaled so its long edge is at
 /// most `long_edge`; a time past the end of the video gets no frame.
 ///
-/// One seek to the first time and one decode through to the last read them all, since an H.264
-/// seek decodes from the keyframe before it anyway.
+/// Each seek goes to the keyframe before a wanted time and decodes on from there, so every
+/// frame keeps its own time; wanted times close together share one decode.
 ///
 /// # Errors
 ///
 /// Returns an error when the video cannot be opened or decoded.
 pub fn read_frames(video: &Path, times: &[Duration], long_edge: u32) -> eyre::Result<Vec<Frame>> {
-    let Some(&first) = times.first() else {
+    if times.is_empty() {
         return Ok(Vec::new());
-    };
+    }
     gst::init()?;
     let pipeline = gst::parse::launch(
-        "filesrc name=source ! qtdemux ! h264parse ! avdec_h264 ! videoconvert \
-         ! video/x-raw,format=BGRx ! appsink name=sink sync=false",
+        // Two decoder threads and two waiting frames keep the reading light beside a take that
+        // may be recording meanwhile; a full frame is 14 MB.
+        "filesrc name=source ! qtdemux ! avdec_h264 max-threads=2 ! videoconvert \
+         ! video/x-raw,format=BGRx ! appsink name=sink sync=false max-buffers=2",
     )
     .wrap_err("failed to build the pipeline that reads the video's frames")?
     .downcast::<gst::Pipeline>()
@@ -47,7 +56,7 @@ pub fn read_frames(video: &Path, times: &[Duration], long_edge: u32) -> eyre::Re
         .by_name("sink")
         .and_then(|sink| sink.downcast::<AppSink>().ok())
         .ok_or_eyre("the frame reader has no sink")?;
-    let frames = read(&pipeline, &sink, first, times, long_edge);
+    let frames = read(&pipeline, &sink, times, long_edge);
     pipeline
         .set_state(gst::State::Null)
         .wrap_err("failed to stop the frame reader")?;
@@ -57,51 +66,64 @@ pub fn read_frames(video: &Path, times: &[Duration], long_edge: u32) -> eyre::Re
 fn read(
     pipeline: &gst::Pipeline,
     sink: &AppSink,
-    first: Duration,
     times: &[Duration],
     long_edge: u32,
 ) -> eyre::Result<Vec<Frame>> {
     pipeline.set_state(gst::State::Paused)?;
     settle(pipeline)?;
-    pipeline
-        .seek_simple(
-            gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
-            gst::ClockTime::from_nseconds(u64::try_from(first.as_nanos())?),
-        )
-        .wrap_err("failed to seek in the video")?;
-    settle(pipeline)?;
-    pipeline.set_state(gst::State::Playing)?;
-
-    // A frame stands for every wanted time up to half a frame after it.
+    // A frame stands for a wanted time up to half a frame before it.
     let half_frame = Duration::from_secs(1) / (2 * crate::platform::FRAMES_PER_SECOND);
-    let mut wanted = times.iter().copied().peekable();
     let mut frames = Vec::new();
-    while let Some(time) = wanted.peek().copied() {
-        let Some(sample) = next_sample(pipeline, sink)? else {
-            break;
-        };
-        let Some(at) = sample.buffer().and_then(gst::BufferRef::pts) else {
-            continue;
-        };
-        let at = Duration::from_nanos(at.nseconds());
-        if at + half_frame < time {
-            continue;
+    let mut decoded: Option<Duration> = None;
+    for &time in times {
+        if decoded.is_none_or(|decoded| time > decoded + SEEK_GAP) {
+            pipeline
+                .seek_simple(
+                    gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT | gst::SeekFlags::SNAP_BEFORE,
+                    gst::ClockTime::from_nseconds(u64::try_from(time.as_nanos())?),
+                )
+                .wrap_err("failed to seek in the video")?;
+            settle(pipeline)?;
+            pipeline.set_state(gst::State::Playing)?;
         }
-        while wanted.next_if(|time| *time <= at + half_frame).is_some() {}
-        frames.push(shrink(&frame(&sample, at)?, long_edge));
+        loop {
+            let Some(sample) = next_sample(pipeline, sink)? else {
+                return Ok(frames);
+            };
+            let Some(at) = sample.buffer().and_then(gst::BufferRef::pts) else {
+                continue;
+            };
+            let at = Duration::from_nanos(at.nseconds());
+            decoded = Some(at);
+            if at + half_frame >= time {
+                frames.push(shrink(&frame(&sample, at)?, long_edge));
+                break;
+            }
+        }
     }
     Ok(frames)
 }
 
-/// Waits for the pipeline to finish changing state, as long as that takes.
+/// Waits for the pipeline to finish changing state, as long as it keeps at it.
 fn settle(pipeline: &gst::Pipeline) -> eyre::Result<()> {
-    let (changed, _, _) = pipeline.state(gst::ClockTime::NONE);
-    changed.map(drop).map_err(|_| bus_error(pipeline))
+    match pipeline.state(STALL) {
+        (Ok(gst::StateChangeSuccess::Async), _, _) => {
+            eyre::bail!("the frame reader made no progress in {STALL}")
+        }
+        (Ok(_), _, _) => Ok(()),
+        (Err(_), _, _) => Err(bus_error(pipeline)),
+    }
 }
 
 /// The next decoded frame, or `None` at the end of the video.
 fn next_sample(pipeline: &gst::Pipeline, sink: &AppSink) -> eyre::Result<Option<gst::Sample>> {
+    let mut waited = gst::ClockTime::ZERO;
     loop {
+        eyre::ensure!(
+            waited < STALL,
+            "the frame reader made no progress in {STALL}"
+        );
+        waited += POLL;
         if let Some(sample) = sink.try_pull_sample(POLL) {
             return Ok(Some(sample));
         }

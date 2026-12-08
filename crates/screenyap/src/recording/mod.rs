@@ -391,6 +391,7 @@ impl StoppedRecording {
             recording_pill,
             cuts,
         } = self;
+        let length = summary.as_ref().ok().map(|summary| summary.duration);
         let evidence = async {
             let video = folder.join(arec::VIDEO_FILE);
             let frames_dir = folder.join(FRAMES_DIR);
@@ -399,7 +400,7 @@ impl StoppedRecording {
                 .map(|moment| moment.started..moment.finished)
                 .collect();
             let strips = tokio::task::spawn_blocking(move || {
-                strips::strips(&video, &frames_dir, &drawings, &cuts)
+                strips::strips(&video, &frames_dir, &drawings, &cuts, length)
             })
             .await;
             match strips {

@@ -25,7 +25,7 @@ const AFTER: Duration = Duration::from_secs(1);
 const GAP: u32 = 4;
 
 /// A strip of the frames of `video` around each drawing, from its start to its end, saved in
-/// `frames_dir`.
+/// `frames_dir`; `length` is the video's, when the capture knows it.
 ///
 /// A drawing whose strip cannot be read or written gets none; the reason is logged.
 pub fn strips(
@@ -33,20 +33,15 @@ pub fn strips(
     frames_dir: &Path,
     drawings: &[Range<Duration>],
     cuts: &[Duration],
+    length: Option<Duration>,
 ) -> Vec<Option<Strip>> {
     drawings
         .iter()
-        .map(|drawing| strip(video, frames_dir, drawing, cuts))
+        .map(|drawing| strip(video, frames_dir, window(drawing, cuts, length)))
         .collect()
 }
 
-fn strip(
-    video: &Path,
-    frames_dir: &Path,
-    drawing: &Range<Duration>,
-    cuts: &[Duration],
-) -> Option<Strip> {
-    let window = window(drawing.start, drawing.end, cuts);
+fn strip(video: &Path, frames_dir: &Path, window: Range<Duration>) -> Option<Strip> {
     let frames = platform::read_frames(video, &times(&window), LONG_EDGE)
         .inspect_err(|err| tracing::warn!(?err, "failed to read the frames of a strip"))
         .ok()?;
@@ -56,10 +51,10 @@ fn strip(
         .collect();
     frames.dedup_by_key(|frame| frame.at);
     if frames.len() < 2 {
-        tracing::debug!(at = ?drawing.end, "too few frames around a drawing for a strip");
+        tracing::debug!(?window, "too few frames around a drawing for a strip");
         return None;
     }
-    let name = format!("{:012}-strip.png", drawing.end.as_millis());
+    let name = format!("{:012}-strip.png", window.start.as_millis());
     write_png(&grid(&frames), &frames_dir.join(&name))
         .inspect_err(|err| tracing::warn!(?err, "failed to save a frame strip"))
         .ok()?;
@@ -69,15 +64,23 @@ fn strip(
     })
 }
 
-/// The stretch a strip of a drawing from `started` to `finished` shows: from [`BEFORE`] it to
-/// [`AFTER`] it, kept between the cuts around it so a strip never joins two sides of a cut.
-fn window(started: Duration, finished: Duration, cuts: &[Duration]) -> Range<Duration> {
+/// The stretch a strip of `drawing` shows: from [`BEFORE`] it to [`AFTER`] it, kept between the
+/// cuts around it so a strip never joins two sides of a cut, and within the video's `length`.
+fn window(
+    drawing: &Range<Duration>,
+    cuts: &[Duration],
+    length: Option<Duration>,
+) -> Range<Duration> {
+    let (started, finished) = (drawing.start, drawing.end);
     let cut_before = cuts.iter().copied().filter(|cut| *cut <= started).max();
     let cut_after = cuts.iter().copied().filter(|cut| *cut > finished).min();
     let start = started
         .saturating_sub(BEFORE)
         .max(cut_before.unwrap_or_default());
-    let end = cut_after.map_or(finished + AFTER, |cut| cut.min(finished + AFTER));
+    let end = [cut_after, length]
+        .into_iter()
+        .flatten()
+        .fold(finished + AFTER, Duration::min);
     start..end
 }
 
@@ -137,11 +140,8 @@ mod tests {
     /// A strip reaches a second either side of its drawing, in eight even steps.
     #[test]
     fn a_strip_spans_a_second_either_side_of_its_drawing() {
-        let times = times(&window(
-            Duration::from_secs(10),
-            Duration::from_secs(12),
-            &[],
-        ));
+        let drawing = Duration::from_secs(10)..Duration::from_secs(12);
+        let times = times(&window(&drawing, &[], None));
         let millis: Vec<u128> = times.iter().map(Duration::as_millis).collect();
         assert_eq!(
             millis,
@@ -153,8 +153,17 @@ mod tests {
     #[test]
     fn a_strip_stays_between_the_cuts_around_its_drawing() {
         let cuts = [Duration::from_millis(9_600), Duration::from_millis(12_400)];
-        let window = window(Duration::from_secs(10), Duration::from_secs(12), &cuts);
-        assert_eq!(window, cuts[0]..cuts[1]);
+        let drawing = Duration::from_secs(10)..Duration::from_secs(12);
+        assert_eq!(window(&drawing, &cuts, None), cuts[0]..cuts[1]);
+    }
+
+    /// A drawing finished just before the take stopped gets a strip that ends with the video,
+    /// so none of its frames are asked for past the end.
+    #[test]
+    fn a_strip_ends_with_the_video() {
+        let drawing = Duration::from_secs(10)..Duration::from_secs(12);
+        let length = Duration::from_millis(12_300);
+        assert_eq!(window(&drawing, &[], Some(length)).end, length);
     }
 
     /// A drawing in a real video gets a strip of eight frames around it, read back through the
@@ -168,7 +177,13 @@ mod tests {
         std::fs::create_dir_all(&frames_dir).unwrap();
         let drawing = Duration::from_millis(1_200)..Duration::from_millis(1_500);
 
-        let strips = strips(&video, &frames_dir, std::slice::from_ref(&drawing), &[]);
+        let strips = strips(
+            &video,
+            &frames_dir,
+            std::slice::from_ref(&drawing),
+            &[],
+            None,
+        );
 
         let strip = strips[0].as_ref().expect("the drawing has a strip");
         assert_eq!(strip.at.len(), 8);
@@ -189,7 +204,7 @@ mod tests {
                 .last()
                 .is_some_and(|last| *last < Duration::from_millis(2_500))
         );
-        let image = frames_dir.join("000000001500-strip.png");
+        let image = frames_dir.join("000000000200-strip.png");
         let decoder = png::Decoder::new(std::io::BufReader::new(
             std::fs::File::open(&image).unwrap(),
         ));

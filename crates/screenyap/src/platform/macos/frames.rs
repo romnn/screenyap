@@ -4,6 +4,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use color_eyre::eyre::{self, OptionExt as _};
+use objc2::rc::autoreleasepool;
 use objc2_av_foundation::{AVAssetImageGenerator, AVURLAsset};
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
@@ -21,11 +22,17 @@ use crate::video::Frame;
 /// # Errors
 ///
 /// Returns an error when the video's path is not UTF-8 or a decoded frame cannot be drawn.
+pub fn read_frames(video: &Path, times: &[Duration], long_edge: u32) -> eyre::Result<Vec<Frame>> {
+    // The reading runs on a blocking thread with no pool of its own, so the Objective-C objects
+    // it makes are released here rather than piling up take after take.
+    autoreleasepool(|_| read(video, times, long_edge))
+}
+
 #[expect(
     unsafe_code,
     reason = "AVFoundation's image generator is reached through calls objc2 marks unsafe"
 )]
-pub fn read_frames(video: &Path, times: &[Duration], long_edge: u32) -> eyre::Result<Vec<Frame>> {
+fn read(video: &Path, times: &[Duration], long_edge: u32) -> eyre::Result<Vec<Frame>> {
     let path = video.to_str().ok_or_eyre("the video's path is not UTF-8")?;
     let url = NSURL::fileURLWithPath(&NSString::from_str(path));
     // SAFETY: the URL is a file URL and no options are passed.
@@ -55,8 +62,8 @@ pub fn read_frames(video: &Path, times: &[Duration], long_edge: u32) -> eyre::Re
         let image =
             unsafe { generator.copyCGImageAtTime_actualTime_error(requested, &raw mut actual) };
         let Ok(image) = image else {
-            // A time past the end of the video has no frame.
-            break;
+            // A time past the end of the video, or a frame that failed to decode, has no tile.
+            continue;
         };
         let at = clock::nanos(actual)
             .and_then(|nanos| u64::try_from(nanos).ok())

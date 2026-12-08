@@ -50,7 +50,7 @@ tasks:
     platforms: [linux]
     cmds:
       - task: install:linux-deps
-      - sudo apt-get install --yes --no-install-recommends gstreamer1.0-plugins-good gstreamer1.0-libav
+      - sudo apt-get install --yes --no-install-recommends gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-libav
 
   format:
     desc: "format the workspace"
