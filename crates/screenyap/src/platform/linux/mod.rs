@@ -3,6 +3,7 @@
 //! portal's stream in a Wayland session and the X server's screen in an X11 session.
 
 mod capture;
+mod frames;
 mod gnome_shell;
 mod input;
 mod notify;
@@ -19,6 +20,7 @@ use tokio::sync::{mpsc, oneshot};
 
 pub use capture::Capture;
 use capture::Screen;
+pub use frames::read_frames;
 pub use input::setup;
 pub use sound::play;
 

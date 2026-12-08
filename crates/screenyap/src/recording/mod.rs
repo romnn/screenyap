@@ -1,5 +1,6 @@
 //! One recording, from its start to its finished folder.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ use stills::FRAMES_DIR;
 
 mod document;
 mod stills;
+mod strips;
 
 use document::Claim;
 pub use document::recover;
@@ -257,8 +259,11 @@ impl ActiveRecording {
             capture,
             drawings,
             recording_pill,
+            cuts,
             ..
         } = self;
+        // No cut comes after the stop.
+        let cuts = cuts.borrow().clone();
         if let Err(err) = desktop.end_overlay().await {
             tracing::warn!(?err, "failed to remove the drawing overlay");
         }
@@ -270,6 +275,7 @@ impl ActiveRecording {
             capture,
             drawings,
             recording_pill,
+            cuts,
         }
     }
 }
@@ -284,6 +290,8 @@ pub struct SavingRecording {
     capture: Capture,
     drawings: Vec<PendingDrawing>,
     recording_pill: bool,
+    /// Where hiding cut the video.
+    cuts: Vec<Duration>,
 }
 
 impl SavingRecording {
@@ -298,6 +306,7 @@ impl SavingRecording {
             capture,
             drawings,
             recording_pill,
+            cuts,
         } = self;
         // The video is finalized while the still searches run, since ending the stream releases
         // the last frames before the cut that the frame rate converter still holds.
@@ -314,6 +323,7 @@ impl SavingRecording {
                     started: drawing.started,
                     finished: drawing.finished,
                     still,
+                    strip: None,
                     bounds: drawing.bounds,
                 });
             }
@@ -342,6 +352,7 @@ impl SavingRecording {
             summary,
             moments,
             recording_pill,
+            cuts,
         }
     }
 }
@@ -356,10 +367,12 @@ pub struct StoppedRecording {
     summary: eyre::Result<CaptureSummary>,
     moments: Vec<DrawMoment>,
     recording_pill: bool,
+    cuts: Vec<Duration>,
 }
 
 impl StoppedRecording {
-    /// Transcribes the audio and writes the AREC document, and returns the folder.
+    /// Transcribes the audio, saves each drawing's frame strip meanwhile, and writes the AREC
+    /// document, and returns the folder.
     ///
     /// A capture that ended with an error still delivers what reached the disk, as a partial
     /// recording that names the error.
@@ -374,14 +387,36 @@ impl StoppedRecording {
             created,
             source,
             summary,
-            moments,
+            mut moments,
             recording_pill,
+            cuts,
         } = self;
-        let evidence = Evidence::Captured {
-            source,
-            moments,
-            shows_pill: recording_pill,
-            capture_failure: summary.err().map(|err| format!("{err:#}")),
+        let length = summary.as_ref().ok().map(|summary| summary.duration);
+        let evidence = async {
+            let video = folder.join(arec::VIDEO_FILE);
+            let frames_dir = folder.join(FRAMES_DIR);
+            let drawings: Vec<Range<Duration>> = moments
+                .iter()
+                .map(|moment| moment.started..moment.finished)
+                .collect();
+            let strips = tokio::task::spawn_blocking(move || {
+                strips::strips(&video, &frames_dir, &drawings, &cuts, length)
+            })
+            .await;
+            match strips {
+                Ok(strips) => {
+                    for (moment, strip) in moments.iter_mut().zip(strips) {
+                        moment.strip = strip;
+                    }
+                }
+                Err(err) => tracing::warn!(?err, "the frame strips failed"),
+            }
+            Evidence::Captured {
+                source,
+                moments,
+                shows_pill: recording_pill,
+                capture_failure: summary.err().map(|err| format!("{err:#}")),
+            }
         };
         document::publish(&folder, &claim, created, evidence, transcriber).await?;
         Ok(folder)

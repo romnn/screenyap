@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Each drawing also gets a frame strip: eight small frames from a second before it to a second after it, so layout shifts and flicker show without the video.**
 - **Each drawing's caption quotes the words said while it was drawn, not the whole sentence around it, so drawings made during one sentence get their own words.**
 ## v0.1.1
 

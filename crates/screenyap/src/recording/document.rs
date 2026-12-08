@@ -70,7 +70,7 @@ pub(super) async fn publish(
     folder: &Path,
     _claim: &Claim,
     created: jiff::Timestamp,
-    evidence: Evidence,
+    evidence: impl Future<Output = Evidence>,
     transcriber: &Transcriber,
 ) -> eyre::Result<()> {
     let video_path = folder.join(arec::VIDEO_FILE);
@@ -79,7 +79,7 @@ pub(super) async fn publish(
         move || probe(&video_path)
     })
     .await??;
-    let transcript = transcriber.transcribe(&video_path).await;
+    let (transcript, evidence) = tokio::join!(transcriber.transcribe(&video_path), evidence);
     let document = Recording {
         created,
         duration: video.duration,
@@ -112,7 +112,14 @@ pub async fn recover(folder: &Path, transcriber: &Transcriber) -> eyre::Result<(
         );
     }
     let created = started(folder)?;
-    publish(folder, &claim, created, Evidence::VideoOnly, transcriber).await
+    publish(
+        folder,
+        &claim,
+        created,
+        std::future::ready(Evidence::VideoOnly),
+        transcriber,
+    )
+    .await
 }
 
 /// When the take in `folder` started: the time its name gives, or else when the folder was made.
