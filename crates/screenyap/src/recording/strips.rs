@@ -37,11 +37,24 @@ pub fn strips(
 ) -> Vec<Option<Strip>> {
     drawings
         .iter()
-        .map(|drawing| strip(video, frames_dir, window(drawing, cuts, length)))
+        .map(|drawing| {
+            strip(
+                video,
+                frames_dir,
+                drawing.end,
+                window(drawing, cuts, length),
+            )
+        })
         .collect()
 }
 
-fn strip(video: &Path, frames_dir: &Path, window: Range<Duration>) -> Option<Strip> {
+/// The strip of the frames of `video` in `window`, named after `finished`, the drawing's moment.
+fn strip(
+    video: &Path,
+    frames_dir: &Path,
+    finished: Duration,
+    window: Range<Duration>,
+) -> Option<Strip> {
     let frames = platform::read_frames(video, &times(&window), LONG_EDGE)
         .inspect_err(|err| tracing::warn!(?err, "failed to read the frames of a strip"))
         .ok()?;
@@ -54,7 +67,7 @@ fn strip(video: &Path, frames_dir: &Path, window: Range<Duration>) -> Option<Str
         tracing::debug!(?window, "too few frames around a drawing for a strip");
         return None;
     }
-    let name = format!("{:012}-strip.png", window.start.as_millis());
+    let name = format!("{:012}-strip.png", finished.as_millis());
     write_png(&grid(&frames), &frames_dir.join(&name))
         .inspect_err(|err| tracing::warn!(?err, "failed to save a frame strip"))
         .ok()?;
@@ -187,6 +200,13 @@ mod tests {
 
         let strip = strips[0].as_ref().expect("the drawing has a strip");
         assert_eq!(strip.at.len(), 8);
+        // Every time is a real frame's of the 60 fps video, not the time a seek asked for:
+        // the first wanted time, 343.75 ms, falls between frames.
+        let on_a_frame = |at: &Duration| {
+            let frames = at.as_secs_f64() * 60.0;
+            (frames - frames.round()).abs() < 0.01
+        };
+        assert!(strip.at.iter().all(on_a_frame), "{:?}", strip.at);
         assert!(
             strip.at.windows(2).all(|pair| pair[0] < pair[1]),
             "{:?}",
@@ -204,7 +224,7 @@ mod tests {
                 .last()
                 .is_some_and(|last| *last < Duration::from_millis(2_500))
         );
-        let image = frames_dir.join("000000000200-strip.png");
+        let image = frames_dir.join("000000001500-strip.png");
         let decoder = png::Decoder::new(std::io::BufReader::new(
             std::fs::File::open(&image).unwrap(),
         ));

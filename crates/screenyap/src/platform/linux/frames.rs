@@ -76,20 +76,28 @@ fn read(
     let mut frames = Vec::new();
     let mut decoded: Option<Duration> = None;
     for &time in times {
+        // The first frame after a seek can carry the seek's time instead of its own, so the
+        // seek goes a frame early and that frame is dropped.
+        let mut sought = false;
         if decoded.is_none_or(|decoded| time > decoded + SEEK_GAP) {
+            let early = time.saturating_sub(half_frame * 2);
             pipeline
                 .seek_simple(
                     gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT | gst::SeekFlags::SNAP_BEFORE,
-                    gst::ClockTime::from_nseconds(u64::try_from(time.as_nanos())?),
+                    gst::ClockTime::from_nseconds(u64::try_from(early.as_nanos())?),
                 )
                 .wrap_err("failed to seek in the video")?;
             settle(pipeline)?;
             pipeline.set_state(gst::State::Playing)?;
+            sought = true;
         }
         loop {
             let Some(sample) = next_sample(pipeline, sink)? else {
                 return Ok(frames);
             };
+            if std::mem::take(&mut sought) {
+                continue;
+            }
             let Some(at) = sample.buffer().and_then(gst::BufferRef::pts) else {
                 continue;
             };
