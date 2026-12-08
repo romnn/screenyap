@@ -434,22 +434,20 @@ fn millis(time: Duration) -> u64 {
 /// Text without spaces is one word spanning its segment.
 fn excerpt(segment: &Segment, window: &Range<Duration>) -> Option<String> {
     let length = segment.end.checked_sub(segment.start)?;
-    let overlaps = segment.start < window.end && window.start < segment.end;
-    let words: Vec<&str> = segment.text.split_whitespace().collect();
-    if !overlaps || words.is_empty() {
+    if !(segment.start < window.end && window.start < segment.end) {
         return None;
     }
-    let share = NonZeroU128::new(length.as_nanos() / u128::try_from(words.len()).ok()?);
-    let (first, end) = match share {
-        // A segment shorter than a nanosecond per word is quoted whole.
+    let words: Vec<&str> = segment.text.split_whitespace().collect();
+    let count = u128::try_from(words.len())
+        .ok()
+        .filter(|count| *count > 0)?;
+    let (first, end) = match NonZeroU128::new(length.as_nanos()) {
         None => (0, words.len()),
-        Some(share) => {
-            let first = window.start.saturating_sub(segment.start).as_nanos() / share;
-            let end = window
-                .end
-                .saturating_sub(segment.start)
-                .as_nanos()
-                .div_ceil(share.get());
+        Some(length) => {
+            // Word `i` has the share from `i * length / count` to `(i + 1) * length / count`.
+            let first = window.start.saturating_sub(segment.start).as_nanos() * count / length;
+            let end = (window.end.saturating_sub(segment.start).as_nanos() * count)
+                .div_ceil(length.get());
             (
                 usize::try_from(first).ok()?,
                 usize::try_from(end).ok()?.min(words.len()),
