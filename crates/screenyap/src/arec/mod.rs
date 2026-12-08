@@ -84,6 +84,8 @@ pub struct DrawMoment {
     pub finished: Duration,
     /// The still image showing the drawing, if a captured frame showed it.
     pub still: Option<Still>,
+    /// Small frames from around the drawing, if the video could be read back.
+    pub strip: Option<Strip>,
     /// The drawing's bounds as fractions of the frame.
     pub bounds: Rect,
 }
@@ -97,6 +99,15 @@ pub struct Still {
     pub at: Duration,
 }
 
+/// Small frames from around a drawing in one image, left to right and then top to bottom.
+#[derive(Clone, Debug)]
+pub struct Strip {
+    /// The path relative to the recording folder.
+    pub file: String,
+    /// The time of each frame, in order.
+    pub at: Vec<Duration>,
+}
+
 /// A key moment as AREC defines it, plus the fields screenyap adds for drawings.
 #[derive(serde::Serialize)]
 struct MomentJson<'a> {
@@ -106,6 +117,10 @@ struct MomentJson<'a> {
     caption: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     frame_url: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strip_url: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strip_at_ms: Option<Vec<u64>>,
     x: f64,
     y: f64,
     source: &'static str,
@@ -258,6 +273,7 @@ impl Recording {
                 Resolve relative paths against this document's directory.
                 Every moment is a drawing the speaker made on purpose, with a pen stroke or a rectangle, to point at something on screen.
                 A moment's frame is the first frame captured after the drawing was finished in which the drawing's color shows along most of its path; it is a candidate, so check that it shows the drawing.
+                A moment's frame strip (`strip_url`, with each frame's time in `strip_at_ms`) holds small frames from a second before the drawing to a second after it, left to right and then top to bottom, so motion the speaker points at, such as a layout shift or a flicker, shows in it.
                 Captions quote the words estimated to have been spoken while each drawing was made, from the transcript's segment times, so the transcript has the whole sentences; captions do not describe the picture, so verify anything visual in the image itself.{pill}
 
                 ## How to use this recording
@@ -318,6 +334,16 @@ impl Recording {
                 clock(moment.finished)
             ));
         }
+        let without_strip = self
+            .moments()
+            .iter()
+            .filter(|moment| moment.strip.is_none())
+            .count();
+        if without_strip > 0 {
+            document.write_fmt(format_args!(
+                "- {without_strip} of the drawings have no frame strip; extract frames from {VIDEO_FILE} around them instead.\n"
+            ));
+        }
         document.push('\n');
     }
 
@@ -332,6 +358,11 @@ impl Recording {
                     frame_at_ms: moment.still.as_ref().map(|still| millis(still.at)),
                     caption: self.caption(moment),
                     frame_url: moment.still.as_ref().map(|still| still.file.as_str()),
+                    strip_url: moment.strip.as_ref().map(|strip| strip.file.as_str()),
+                    strip_at_ms: moment
+                        .strip
+                        .as_ref()
+                        .map(|strip| strip.at.iter().copied().map(millis).collect()),
                     x: round(x),
                     y: round(y),
                     source: "draw",
@@ -366,6 +397,18 @@ impl Recording {
                     still.file
                 )),
                 None => document.push_str("- No frame; see Capture gaps.\n\n"),
+            }
+            if let Some(strip) = &moment.strip
+                && let (Some(first), Some(last)) = (strip.at.first(), strip.at.last())
+            {
+                document.write_fmt(format_args!(
+                    "- Frame strip: {} frames from {} to {}, left to right and then top to bottom.\n\n![Frames around {}]({})\n\n",
+                    strip.at.len(),
+                    clock(*first),
+                    clock(*last),
+                    clock(moment.finished),
+                    strip.file
+                ));
             }
         }
     }
@@ -499,6 +542,7 @@ mod tests {
                             file: "frames/000000008433.png".to_owned(),
                             at: Duration::from_millis(8_433),
                         }),
+                        strip: None,
                         bounds: Rect {
                             x: 0.004_68,
                             y: 0.002_77,
@@ -511,6 +555,7 @@ mod tests {
                         started: Duration::from_secs(20),
                         finished: Duration::from_secs(21),
                         still: None,
+                        strip: None,
                         bounds: Rect {
                             x: 0.5,
                             y: 0.5,
@@ -639,6 +684,25 @@ mod tests {
             "Drew a pen stroke while saying: \"… transition here, there is a whole layout shift.\""
         ));
         assert!(document.contains(sentence));
+    }
+
+    /// A moment with a frame strip names it and its frames' times in the JSON and its section,
+    /// and the gaps count the drawings without one.
+    #[test]
+    fn a_moment_shows_its_frame_strip() {
+        let mut recording = recording(transcribed());
+        moments(&mut recording)[0].strip = Some(Strip {
+            file: "frames/000000008410-strip.png".to_owned(),
+            at: vec![Duration::from_millis(7_200), Duration::from_millis(9_300)],
+        });
+        let document = recording.render();
+
+        assert!(document.contains(r#""strip_url": "frames/000000008410-strip.png""#));
+        assert!(document.contains("\"strip_at_ms\": [\n      7200,\n      9300\n    ]"));
+        assert!(document.contains(
+            "- Frame strip: 2 frames from 00:00:07.200 to 00:00:09.300, left to right and then top to bottom."
+        ));
+        assert!(document.contains("- 1 of the drawings have no frame strip"));
     }
 
     /// A segment without spaces is quoted whole by any drawing whose time overlaps it, even far

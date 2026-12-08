@@ -39,7 +39,7 @@ jobs:
                   github:romnn/cargo-feature-combinations
             - name: Install GStreamer
               if: runner.os == 'Linux'
-              run: task install:linux-deps
+              run: task install:linux-test-deps
             - uses: dtolnay/rust-toolchain@stable
             - uses: Swatinem/rust-cache@v2
               with:

@@ -56,17 +56,18 @@ The binary's crate is `crates/screenyap`; each module owns one part of the workf
 | `keys/` | the key model, chord parsing (`chord.rs`), and the tracker that turns key events into actions (`tracker.rs`) |
 | `drawing/` | tools, shapes and the ink style; `stroke.rs` is a stroke's geometry and what a finished drawing reports, shared by the overlays |
 | `geometry.rs`, `video.rs`, `clock.rs` | desktop coordinates; video frames, sizes and the desktop-to-video mapping; the monotonic clock events and frames share |
-| `recording/` | one take, from start to delivery; `stills.rs` finds and saves each drawing's still |
+| `recording/` | one take, from start to delivery; `stills.rs` finds and saves each drawing's still, and `strips.rs` the frame strip around it |
 | `arec/` | the AREC document |
 | `transcribe/` | the transcript, the endpoint client, the local fallback and audio decoding |
 | `daemon.rs`, `config.rs`, `main.rs` | the event loop, the configuration file, and wiring |
 | `chime.rs` | the start and stop chimes, as WAV files each platform's `sound.rs` plays |
 | `platform/` | everything that differs per platform, behind one API (`platform/mod.rs`), and the rules both backends share: the capture's timeline (`timing.rs`) and which monitor a recording covers (`placement.rs`) |
 | `platform/linux/input/` | the keyboard reader (`mod.rs`) and how `screenyap setup` grants it the keyboards, through a udev rule or the `input` group (`access.rs`) |
+| `platform/linux/frames.rs` | frames read back from a finished video, through GStreamer |
 | `platform/linux/capture/` | the ScreenCast portal (`portal.rs`), the GStreamer pipeline (`pipeline.rs`) and the crop (`crop.rs`) |
 | `platform/linux/x11/` | the X11 overlay: its API (`mod.rs`), X resources (`setup.rs`), pointer and modes (`state.rs`), painting (`paint.rs`), the ink in its bitmap (`ink.rs`), the recording pill (`pill.rs`), the clipboard (`clipboard.rs`), and what the X server says about the desktop (`desktop.rs`) |
 | `platform/linux/gnome_shell/` | the optional GNOME Shell extension: the D-Bus client (`mod.rs`), installing it (`install.rs`), and its JavaScript (`extension/`) |
-| `platform/macos/` | AppKit on the main thread (`app.rs`), the event tap (`input.rs`), the overlay panel (`overlay.rs`), ScreenCaptureKit into `AVAssetWriter` (`capture.rs`), the host clock (`clock.rs`), displays (`displays.rs`), the focused window (`window.rs`), and the clipboard and notifications (`system.rs`) |
+| `platform/macos/` | AppKit on the main thread (`app.rs`), the event tap (`input.rs`), the overlay panel (`overlay.rs`), ScreenCaptureKit into `AVAssetWriter` (`capture.rs`), frames read back from a finished video (`frames.rs`), the host clock (`clock.rs`), displays (`displays.rs`), the focused window (`window.rs`), and the clipboard and notifications (`system.rs`) |
 
 ## Platform code
 

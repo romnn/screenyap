@@ -5,6 +5,7 @@ mod app;
 mod capture;
 mod clock;
 mod displays;
+mod frames;
 mod indicator;
 mod input;
 mod overlay;
@@ -15,6 +16,7 @@ mod window;
 
 pub use app::block_on;
 pub use capture::Capture;
+pub use frames::read_frames;
 pub use setup::setup;
 pub use sound::play;
 

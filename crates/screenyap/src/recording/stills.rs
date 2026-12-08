@@ -90,7 +90,7 @@ fn close_to(color: Rgb, ink: Rgb) -> bool {
 
 /// A still image could not be written.
 #[derive(Debug, thiserror::Error)]
-enum StillError {
+pub(super) enum StillError {
     #[error("failed to create still image {path}")]
     Create {
         path: PathBuf,
@@ -119,7 +119,7 @@ fn file_name(at: Duration) -> String {
 /// # Errors
 ///
 /// Returns [`StillError`] when the file cannot be created or encoded.
-fn write_png(frame: &Frame, path: &Path) -> Result<(), StillError> {
+pub(super) fn write_png(frame: &Frame, path: &Path) -> Result<(), StillError> {
     let width = usize::try_from(frame.width).map_err(|_| StillError::Truncated)?;
     let mut rgb = Vec::with_capacity(width * 3 * usize::try_from(frame.height).unwrap_or(0));
     let pixels = frame.pixels.as_ref().as_ref();

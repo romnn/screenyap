@@ -1,6 +1,6 @@
 # 7. Each recording is an AREC folder around the full video
 
-**Status:** accepted · **Date:** 2026-12-04
+**Status:** accepted; the frames amended by [ADR 32](0032-each-drawing-gets-a-strip-of-the-frames-around-it.md), which adds a frame strip for each drawing · **Date:** 2026-12-04
 
 ## Context
 

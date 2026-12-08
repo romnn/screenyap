@@ -28,7 +28,7 @@ cfg_select! {
     }
 }
 
-pub use imp::{Capture, Desktop, block_on, play, setup};
+pub use imp::{Capture, Desktop, block_on, play, read_frames, setup};
 
 /// The frame rate of every recording.
 pub const FRAMES_PER_SECOND: u32 = 60;
