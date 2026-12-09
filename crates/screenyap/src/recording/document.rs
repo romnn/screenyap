@@ -5,6 +5,7 @@
 
 use std::fs::{File, TryLockError};
 use std::io::Write as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::time::Duration;
 
@@ -16,6 +17,7 @@ use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 
 use super::FOLDER_NAME;
+
 use crate::arec::{self, Evidence, Recording, VideoInfo};
 use crate::platform::FRAMES_PER_SECOND;
 use crate::transcribe::Transcriber;
@@ -92,7 +94,7 @@ pub(super) async fn publish(
         evidence,
     }
     .render();
-    write_new(&folder.join(arec::DOCUMENT_FILE), &document)
+    write_new(folder, &document)
 }
 
 /// Finishes the folder of a take that stopped without a `recording.arec`, from its video alone.
@@ -143,25 +145,40 @@ fn started(folder: &Path) -> eyre::Result<jiff::Timestamp> {
     jiff::Timestamp::try_from(made).wrap_err("the folder's time is out of range")
 }
 
-/// Creates `path` with `contents`, and fails rather than replace an existing file.
-fn write_new(path: &Path, contents: &str) -> eyre::Result<()> {
-    let mut file = match File::create_new(path) {
-        Ok(file) => file,
+/// Writes `contents` as the `recording.arec` of `folder`, whole or not at all, and fails rather
+/// than replace one.
+///
+/// The document is written to a new file of this attempt's own beside it, synced, and only then
+/// moved into place by a rename that refuses an existing name, or a link where the filesystem
+/// refuses that rename, so a crash or a full disk leaves no document for `recover` to refuse.
+fn write_new(folder: &Path, contents: &str) -> eyre::Result<()> {
+    let path = folder.join(arec::DOCUMENT_FILE);
+    let failed = || format!("failed to write {}", path.display());
+    // Readable as any file the user writes, as the umask allows, not only by the user.
+    let mut partial = tempfile::Builder::new()
+        .prefix(".recording.arec.")
+        .suffix(".partial")
+        .permissions(std::fs::Permissions::from_mode(0o666))
+        .tempfile_in(folder)
+        .wrap_err_with(failed)?;
+    partial
+        .write_all(contents.as_bytes())
+        .and_then(|()| partial.as_file().sync_all())
+        .wrap_err_with(failed)?;
+    // Some drivers refuse the exclusive rename with an error `tempfile` passes on rather than
+    // falling back, so a link, which refuses an existing name too, gets its turn as well.
+    let published = match partial.persist_noclobber(&path) {
+        Ok(_) => Ok(()),
+        Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => Err(err.error),
+        Err(err) => std::fs::hard_link(err.file.path(), &path),
+    };
+    match published {
+        Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             eyre::bail!("{} already exists; it was left as it is", path.display())
         }
-        Err(err) => {
-            return Err(err).wrap_err_with(|| format!("failed to create {}", path.display()));
-        }
-    };
-    if let Err(err) = file.write_all(contents.as_bytes()) {
-        // A document cut short, by a full disk say, would keep the next attempt from writing one.
-        if let Err(err) = std::fs::remove_file(path) {
-            tracing::warn!(?err, path = %path.display(), "failed to remove a partial document");
-        }
-        return Err(err).wrap_err_with(|| format!("failed to write {}", path.display()));
+        Err(err) => Err(err).wrap_err_with(failed),
     }
-    Ok(())
 }
 
 /// Where the last whole packet of any track ends.
@@ -277,18 +294,38 @@ mod tests {
         Ok(())
     }
 
+    /// A `recording.arec` that is a link, even one pointing nowhere, is left as it is.
+    #[test]
+    fn a_dangling_link_is_not_replaced() -> eyre::Result<()> {
+        let folder =
+            std::env::temp_dir().join(format!("screenyap-write-link-{}", std::process::id()));
+        std::fs::create_dir_all(&folder)?;
+        let path = folder.join(arec::DOCUMENT_FILE);
+        std::os::unix::fs::symlink(folder.join("nowhere"), &path)?;
+        assert!(write_new(&folder, "document").is_err());
+        assert!(std::fs::symlink_metadata(&path)?.file_type().is_symlink());
+        assert!(!folder.join("nowhere").exists());
+        std::fs::remove_dir_all(&folder)?;
+        Ok(())
+    }
+
     /// The document is written once, and a second write leaves the first one as it was.
     #[test]
     fn a_document_is_never_replaced() -> eyre::Result<()> {
         let folder =
             std::env::temp_dir().join(format!("screenyap-write-new-{}", std::process::id()));
         std::fs::create_dir_all(&folder)?;
+        write_new(&folder, "first")?;
+        assert!(write_new(&folder, "second").is_err());
         let path = folder.join(arec::DOCUMENT_FILE);
-        write_new(&path, "first")?;
-        assert!(write_new(&path, "second").is_err());
         assert_eq!(std::fs::read_to_string(&path)?, "first");
         // Nothing but the document is left behind.
         assert_eq!(std::fs::read_dir(&folder)?.count(), 1);
+        // It may be read by whom the umask allows, like any file the user writes.
+        let plain = folder.join("plain");
+        std::fs::write(&plain, "")?;
+        let mode = |path: &Path| std::fs::metadata(path).map(|data| data.permissions().mode());
+        assert_eq!(mode(&path)?, mode(&plain)?);
         std::fs::remove_dir_all(&folder)?;
         Ok(())
     }
