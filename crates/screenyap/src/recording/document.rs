@@ -149,8 +149,8 @@ fn started(folder: &Path) -> eyre::Result<jiff::Timestamp> {
 /// than replace one.
 ///
 /// The document is written to a new file of this attempt's own beside it, synced, and only then
-/// moved into place by a rename that refuses an existing name, or a link where the filesystem has
-/// no such rename, so a crash or a full disk leaves no document for `recover` to refuse.
+/// moved into place by a rename that refuses an existing name, or a link where the filesystem
+/// refuses that rename, so a crash or a full disk leaves no document for `recover` to refuse.
 fn write_new(folder: &Path, contents: &str) -> eyre::Result<()> {
     let path = folder.join(arec::DOCUMENT_FILE);
     let failed = || format!("failed to write {}", path.display());
@@ -165,12 +165,19 @@ fn write_new(folder: &Path, contents: &str) -> eyre::Result<()> {
         .write_all(contents.as_bytes())
         .and_then(|()| partial.as_file().sync_all())
         .wrap_err_with(failed)?;
-    match partial.persist_noclobber(&path) {
+    // Some drivers refuse the exclusive rename with an error `tempfile` passes on rather than
+    // falling back, so a link, which refuses an existing name too, gets its turn as well.
+    let published = match partial.persist_noclobber(&path) {
         Ok(_) => Ok(()),
-        Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+        Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => Err(err.error),
+        Err(err) => std::fs::hard_link(err.file.path(), &path),
+    };
+    match published {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             eyre::bail!("{} already exists; it was left as it is", path.display())
         }
-        Err(err) => Err(err.error).wrap_err_with(failed),
+        Err(err) => Err(err).wrap_err_with(failed),
     }
 }
 
