@@ -16,12 +16,12 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
+use super::super::monotonic_now;
 use super::Command;
 use super::desktop;
 use super::ink;
 use super::pill::Pill;
 use super::setup::{OVERHANG, Setup, overhung};
-use crate::clock::MonotonicTime;
 use crate::drawing::stroke::Stroke;
 use crate::drawing::{FinishedDrawing, Shape, Tool};
 use crate::geometry::{Point, Rect};
@@ -549,12 +549,4 @@ fn root_point(x: i16, y: i16) -> Point {
         x: f64::from(x),
         y: f64::from(y),
     }
-}
-
-/// Now on `CLOCK_MONOTONIC`, the clock the capture pipeline runs on.
-fn monotonic_now() -> MonotonicTime {
-    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
-    let seconds = u64::try_from(now.tv_sec).unwrap_or(0);
-    let nanos = u64::try_from(now.tv_nsec).unwrap_or(0);
-    MonotonicTime::from_nanos(seconds.saturating_mul(1_000_000_000).saturating_add(nanos))
 }

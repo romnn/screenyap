@@ -8,7 +8,7 @@ import {Indicator} from './indicator.js';
 import {Overlay} from './overlay.js';
 
 // Bumped whenever the D-Bus interface changes, so screenyap never drives an older extension.
-const PROTOCOL_VERSION = 4;
+const PROTOCOL_VERSION = 5;
 
 const BUS_NAME = 'io.github.romnn.Screenyap.Overlay';
 const OBJECT_PATH = '/io/github/romnn/Screenyap/Overlay';
@@ -35,6 +35,10 @@ const INTERFACE = `
     </method>
     <method name="FocusedWindow">
       <arg name="window" type="s" direction="out"/>
+    </method>
+    <method name="Pointer">
+      <arg name="x" type="d" direction="out"/>
+      <arg name="y" type="d" direction="out"/>
     </method>
     <method name="CopyToClipboard">
       <arg name="text" type="s" direction="in"/>
@@ -123,6 +127,11 @@ export class Service {
             return '';
         const {x, y, width, height} = window.get_frame_rect();
         return JSON.stringify({frame: {x, y, width, height}, title: window.get_title() ?? null});
+    }
+
+    Pointer() {
+        const [x, y] = global.get_pointer();
+        return [x, y];
     }
 
     CopyToClipboard(text) {

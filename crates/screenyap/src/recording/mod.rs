@@ -7,12 +7,14 @@ use color_eyre::eyre::{self, WrapErr as _};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::arec::{self, DrawMoment, Evidence, Source, Still};
+use crate::arec::{self, ClickMoment, ClickPlace, DrawMoment, Evidence, Source, Still};
 use crate::chime::{self, Chime};
 use crate::drawing::{FinishedDrawing, Shape};
 use crate::geometry::{Point, Rect};
 use crate::keys::RecordingKind;
-use crate::platform::{Capture, CaptureRequest, CaptureSummary, Desktop, TakeId};
+use crate::platform::{
+    Capture, CaptureRequest, CaptureSummary, Click, ClickPosition, Desktop, TakeId,
+};
 use crate::transcribe::Transcriber;
 use stills::FRAMES_DIR;
 
@@ -43,6 +45,7 @@ pub struct ActiveRecording {
     source: Source,
     capture: Capture,
     drawings: Vec<PendingDrawing>,
+    clicks: Vec<ClickMoment>,
     /// Whether a chime marks the stop.
     sounds: bool,
     /// Whether the overlay shows the recording pill, which the capture records.
@@ -141,6 +144,7 @@ impl ActiveRecording {
             source,
             capture,
             drawings: Vec::new(),
+            clicks: Vec::new(),
             sounds,
             recording_pill,
             hidden: false,
@@ -234,6 +238,26 @@ impl ActiveRecording {
         });
     }
 
+    /// Places a click on the video, where it shows: a click from before time zero, inside a cut
+    /// or outside the recorded area is left out, and so is one without a position when only a
+    /// part of the screen is recorded, since it may have been anywhere.
+    pub fn add_click(&mut self, click: &Click) {
+        let Some(at) = self.capture.media_time(click.at) else {
+            return;
+        };
+        let position = match click.position {
+            Some(ClickPosition { point, exact }) => {
+                let Some(point) = self.capture.mapping().normalize_point(point) else {
+                    return;
+                };
+                Some(ClickPlace { point, exact })
+            }
+            None if matches!(self.source, Source::Part { .. }) => return,
+            None => None,
+        };
+        self.clicks.push(ClickMoment { at, position });
+    }
+
     /// Resolves when the capture ends on its own, such as when the user stops the sharing from
     /// the desktop.
     pub async fn ended(&self) {
@@ -262,6 +286,7 @@ impl ActiveRecording {
             source,
             capture,
             drawings,
+            clicks,
             recording_pill,
             cuts,
             ..
@@ -276,6 +301,7 @@ impl ActiveRecording {
             source,
             capture,
             drawings,
+            clicks,
             recording_pill,
             cuts,
         }
@@ -291,6 +317,7 @@ pub struct SavingRecording {
     source: Source,
     capture: Capture,
     drawings: Vec<PendingDrawing>,
+    clicks: Vec<ClickMoment>,
     recording_pill: bool,
     /// Where hiding cut the video; no cut comes after the stop.
     ///
@@ -310,6 +337,7 @@ impl SavingRecording {
             source,
             capture,
             drawings,
+            clicks,
             recording_pill,
             cuts,
         } = self;
@@ -361,6 +389,7 @@ impl SavingRecording {
             source,
             summary,
             moments,
+            clicks,
             recording_pill,
             cuts: cut_positions,
         }
@@ -376,6 +405,7 @@ pub struct StoppedRecording {
     source: Source,
     summary: eyre::Result<CaptureSummary>,
     moments: Vec<DrawMoment>,
+    clicks: Vec<ClickMoment>,
     recording_pill: bool,
     cuts: Vec<Duration>,
 }
@@ -398,6 +428,7 @@ impl StoppedRecording {
             source,
             summary,
             mut moments,
+            clicks,
             recording_pill,
             cuts,
         } = self;
@@ -428,6 +459,7 @@ impl StoppedRecording {
             Evidence::Captured {
                 source,
                 moments,
+                clicks,
                 shows_pill: recording_pill,
                 capture_failure: summary.err().map(|err| format!("{err:#}")),
             }

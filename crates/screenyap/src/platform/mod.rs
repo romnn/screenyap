@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 
+use crate::clock::MonotonicTime;
 use crate::drawing::FinishedDrawing;
-use crate::geometry::Rect;
+use crate::geometry::{Point, Rect};
 use crate::keys::Toggle;
 
 mod placement;
@@ -66,6 +67,25 @@ pub struct DesktopEvents {
     pub drawings: mpsc::UnboundedSender<FinishedDrawing>,
     /// A click on the recording indicator asked to stop the take it was shown for.
     pub stops: mpsc::UnboundedSender<TakeId>,
+    /// Every press of a pointer button that reached the apps, in order; presses that draw are
+    /// not clicks.
+    pub clicks: mpsc::UnboundedSender<Click>,
+}
+
+/// A press of a pointer button that reached the apps.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Click {
+    pub at: MonotonicTime,
+    /// Where the pointer was, in logical desktop coordinates, where the desktop says.
+    pub position: Option<ClickPosition>,
+}
+
+/// Where a click was.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClickPosition {
+    pub point: Point,
+    /// Whether the point is the press's own, rather than the pointer's, read just after it.
+    pub exact: bool,
 }
 
 /// Names one recording, so a click on its indicator can never stop a later one.

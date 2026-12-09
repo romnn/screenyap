@@ -29,6 +29,7 @@ use super::overlay::{self, Pointer};
 use crate::drawing::Tool;
 use crate::geometry::{Point, Rect};
 use crate::keys::{Action, DeviceId, Key, KeyEvent, KeyTracker, Modifier, Side, Toggle};
+use crate::platform::{Click, ClickPosition};
 
 /// The one keyboard an event tap reports, since it merges every keyboard.
 const KEYBOARD: DeviceId = DeviceId(0);
@@ -91,6 +92,8 @@ struct Tap {
     routing: Arc<Mutex<Routing>>,
     /// Dropped with the tap, which ends the daemon's wait for recording keys.
     toggles: mpsc::UnboundedSender<Toggle>,
+    /// Presses of a pointer button that reach the apps.
+    clicks: mpsc::UnboundedSender<Click>,
     /// The tap itself, to enable it again when the system disables it.
     port: Option<CFRetained<CFMachPort>>,
 }
@@ -105,6 +108,7 @@ pub fn spawn(
     tracker: KeyTracker,
     routing: Arc<Mutex<Routing>>,
     toggles: mpsc::UnboundedSender<Toggle>,
+    clicks: mpsc::UnboundedSender<Click>,
 ) -> eyre::Result<()> {
     let (started, start) = std::sync::mpsc::channel();
     std::thread::Builder::new()
@@ -115,6 +119,7 @@ pub fn spawn(
                     tracker,
                     routing,
                     toggles,
+                    clicks,
                     port: None,
                 },
                 &started,
@@ -310,16 +315,25 @@ impl Tap {
             CGEventType::LeftMouseDown => {
                 // A click with Option, such as adding a cursor, is no tap of Option.
                 self.tracker.interrupt();
-                self.left_down(at())
+                let to_app = self.left_down(at());
+                if to_app {
+                    self.click(at());
+                }
+                to_app
             }
             CGEventType::LeftMouseDragged => self.left_dragged(at()),
             CGEventType::LeftMouseUp => self.left_up(at()),
             CGEventType::RightMouseDown => {
                 self.tracker.interrupt();
-                self.right_down(at())
+                let to_app = self.right_down(at());
+                if to_app {
+                    self.click(at());
+                }
+                to_app
             }
             CGEventType::OtherMouseDown => {
                 self.tracker.interrupt();
+                self.click(at());
                 true
             }
             CGEventType::RightMouseDragged => !self.routing.lock().right_taken,
@@ -370,6 +384,17 @@ impl Tap {
         };
         routing.left = Some(owner);
         owner == Owner::App
+    }
+
+    /// Reports a press that reaches the apps, where the event says it was.
+    fn click(&self, point: Point) {
+        let click = Click {
+            at: clock::now(),
+            position: Some(ClickPosition { point, exact: true }),
+        };
+        if self.clicks.send(click).is_err() {
+            tracing::debug!("the daemon stopped listening for clicks");
+        }
     }
 
     fn left_dragged(&self, at: Point) -> bool {

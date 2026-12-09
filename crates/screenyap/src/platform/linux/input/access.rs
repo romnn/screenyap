@@ -26,11 +26,12 @@ const RULE: &str = indoc! {r#"
     # Installed by `screenyap setup`.
     #
     # screenyap reads key presses and releases to start recordings and to draw while a key
-    # chord is held.
-    # This rule lets the person logged in at this computer read and write keyboards, as logind
-    # lets them use sound cards and cameras.
+    # chord is held, and when mouse buttons are pressed, to log clicks in a recording.
+    # This rule lets the person logged in at this computer read and write keyboards and mice,
+    # as logind lets them use sound cards and cameras.
     # To take the access back, delete this file and restart the computer.
     SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_KEYBOARD}=="1", TAG+="uaccess"
+    SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_MOUSE}=="1", TAG+="uaccess"
 "#};
 
 /// The group `/dev/input` gives every input device to, which systemd creates.
@@ -63,11 +64,12 @@ async fn install_rule() -> eyre::Result<()> {
     );
     printdoc! {"
         screenyap reads key presses and releases from the keyboard to start recordings and to
-        draw while a key chord is held. Linux lets only root and the input group use keyboards,
-        so this installs {RULE_PATH}. It lets whoever is logged in at this computer, now or
-        later, read and write keyboards from any program they run, also over SSH, as the input
-        group does: those programs can see their key presses and type as them. To take this
-        back, delete that file and restart the computer.
+        draw while a key chord is held, and when mouse buttons are pressed, to log clicks.
+        Linux lets only root and the input group use keyboards and mice, so this installs
+        {RULE_PATH}. It lets whoever is logged in at this computer, now or later, read and write
+        keyboards and mice from any program they run, also over SSH, as the input group does:
+        those programs can see their key presses and clicks and type as them. To take this back,
+        delete that file and restart the computer.
 
         sudo asks for your password to install it.
     "};
@@ -88,7 +90,6 @@ async fn install_rule() -> eyre::Result<()> {
             Path::new("--settle"),
             Path::new("--action=change"),
             Path::new("--subsystem-match=input"),
-            Path::new("--property-match=ID_INPUT_KEYBOARD=1"),
         ],
         None,
     )?;
@@ -97,7 +98,13 @@ async fn install_rule() -> eyre::Result<()> {
         "the rule is installed, but no keyboard is readable yet; restarting the computer \
          applies it"
     );
-    println!("Done: screenyap can read the keyboard now.");
+    if super::pointer_readable() {
+        println!("Done: screenyap can read the keyboard and the mouse now.");
+    } else {
+        println!(
+            "Done: screenyap can read the keyboard now; no mouse is readable, so clicks are not logged."
+        );
+    }
     Ok(())
 }
 

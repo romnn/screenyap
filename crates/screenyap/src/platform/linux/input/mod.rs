@@ -1,4 +1,4 @@
-//! Global keys read from the kernel's input devices with evdev.
+//! Global keys and pointer button presses read from the kernel's input devices with evdev.
 //!
 //! Reading is passive: devices are not grabbed, so every key still reaches the focused app.
 //! This works the same under every Wayland compositor and X11, and needs read access to
@@ -17,31 +17,40 @@ use evdev::{EventSummary, KeyCode, SynchronizationCode};
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
+use crate::clock::MonotonicTime;
 use crate::keys::{DeviceId, Key, KeyEvent, Modifier, Side};
 
 pub use access::setup;
 
-/// A key event and when screenyap read it, which a double tap is timed by.
+/// What the input devices report, in the order screenyap reads it.
 #[derive(Debug)]
-pub struct TimedKeyEvent {
-    pub event: KeyEvent,
-    pub at: Instant,
+pub enum Input {
+    /// A key event and when screenyap read it, which a double tap is timed by.
+    Key { event: KeyEvent, at: Instant },
+    /// A pointer button went down; which one stays out, as keys do.
+    Press { at: MonotonicTime },
 }
 
 /// How often `/dev/input` is scanned for keyboards plugged in later.
 const RESCAN_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Starts forwarding key events from every keyboard, including ones plugged in later.
+/// Starts forwarding key events from every keyboard and button presses from every pointer,
+/// including ones plugged in later.
+///
+/// Reading pointers is optional: without them clicks go unseen, and keys work as before.
 ///
 /// # Errors
 ///
 /// Returns an error when no keyboard can be opened, usually because `screenyap setup` has not
 /// run yet.
-pub fn spawn(events: mpsc::UnboundedSender<TimedKeyEvent>) -> eyre::Result<()> {
+pub fn spawn(events: mpsc::UnboundedSender<Input>) -> eyre::Result<()> {
     let opened = Arc::new(Mutex::new(HashSet::new()));
-    let found = open_new_keyboards(&opened, &events);
-    tracing::info!(keyboards = found, "reading the keyboards");
-    if found == 0 {
+    let Opened {
+        keyboards,
+        pointers,
+    } = open_new_devices(&opened, &events);
+    tracing::info!(keyboards, pointers, "reading the keyboards and pointers");
+    if keyboards == 0 {
         eyre::bail!(
             "screenyap could not open any keyboard under /dev/input, where it reads global keys; \
              run `screenyap setup` once to let this login read keyboards, without logging out"
@@ -51,19 +60,28 @@ pub fn spawn(events: mpsc::UnboundedSender<TimedKeyEvent>) -> eyre::Result<()> {
         let mut interval = tokio::time::interval(RESCAN_INTERVAL);
         while !events.is_closed() {
             interval.tick().await;
-            open_new_keyboards(&opened, &events);
+            open_new_devices(&opened, &events);
         }
     });
     Ok(())
 }
 
-/// Opens every keyboard not opened yet and returns how many keyboards are open now.
-fn open_new_keyboards(
+/// How many devices of each kind opened.
+#[derive(Debug, Default)]
+struct Opened {
+    keyboards: usize,
+    pointers: usize,
+}
+
+/// Opens every keyboard and pointer not opened yet and returns how many of each it opened.
+fn open_new_devices(
     opened: &Arc<Mutex<HashSet<PathBuf>>>,
-    events: &mpsc::UnboundedSender<TimedKeyEvent>,
-) -> usize {
+    events: &mpsc::UnboundedSender<Input>,
+) -> Opened {
+    let mut found = Opened::default();
     for (path, device) in readable_devices() {
-        if opened.lock().contains(&path) || !is_keyboard(&device) {
+        let keyboard = is_keyboard(&device);
+        if opened.lock().contains(&path) || !(keyboard || is_pointer(&device)) {
             continue;
         }
         let Some(device_id) = device_id(&path) else {
@@ -72,13 +90,18 @@ fn open_new_keyboards(
         let stream = match device.into_event_stream() {
             Ok(stream) => stream,
             Err(err) => {
-                tracing::warn!(?err, path = %path.display(), "failed to read keyboard");
+                tracing::warn!(?err, path = %path.display(), "failed to read input device");
                 continue;
             }
         };
-        tracing::debug!(path = %path.display(), "reading keyboard");
+        tracing::debug!(path = %path.display(), keyboard, "reading input device");
+        if keyboard {
+            found.keyboards += 1;
+        } else {
+            found.pointers += 1;
+        }
         opened.lock().insert(path.clone());
-        tokio::spawn(read_keyboard(
+        tokio::spawn(read_device(
             stream,
             device_id,
             path,
@@ -86,22 +109,22 @@ fn open_new_keyboards(
             events.clone(),
         ));
     }
-    opened.lock().len()
+    found
 }
 
-/// Forwards one keyboard's key edges until it goes away.
+/// Forwards one device's key edges and button presses until it goes away.
 ///
 /// The raw stream is read, without evdev's state synchronization: that applies a dropped
 /// block's events to its cached state before comparing against it, so a release lost to an
 /// overflow would never be reported.
 /// After `SYN_DROPPED` the keyboard counts as reset instead, and the rest of that block is
 /// ignored, as the kernel's input documentation asks.
-async fn read_keyboard(
+async fn read_device(
     mut stream: EventStream,
     device: DeviceId,
     path: PathBuf,
     opened: Arc<Mutex<HashSet<PathBuf>>>,
-    events: mpsc::UnboundedSender<TimedKeyEvent>,
+    events: mpsc::UnboundedSender<Input>,
 ) {
     let mut dropping = false;
     loop {
@@ -124,6 +147,17 @@ async fn read_keyboard(
             }
             EventSummary::Synchronization(_, SynchronizationCode::SYN_REPORT, _) => {
                 dropping = false;
+                None
+            }
+            EventSummary::Key(_, code, 1) if !dropping && is_button(code) => {
+                if events
+                    .send(Input::Press {
+                        at: super::monotonic_now(),
+                    })
+                    .is_err()
+                {
+                    return;
+                }
                 None
             }
             EventSummary::Key(_, code, value) if !dropping => {
@@ -151,8 +185,13 @@ async fn read_keyboard(
 }
 
 /// Sends a key event that happened `at`, and says whether the daemon still listens.
-fn send(events: &mpsc::UnboundedSender<TimedKeyEvent>, event: KeyEvent, at: Instant) -> bool {
-    events.send(TimedKeyEvent { event, at }).is_ok()
+fn send(events: &mpsc::UnboundedSender<Input>, event: KeyEvent, at: Instant) -> bool {
+    events.send(Input::Key { event, at }).is_ok()
+}
+
+/// Whether a mouse opens, as the daemon opens it.
+fn pointer_readable() -> bool {
+    readable_devices().any(|(_, device)| is_pointer(&device) && !is_keyboard(&device))
 }
 
 /// Whether a keyboard opens, as the daemon opens it.
@@ -174,6 +213,18 @@ fn readable_devices() -> impl Iterator<Item = (PathBuf, RawDevice)> {
             let device = RawDevice::from_fd(file.into()).ok()?;
             Some((path, device))
         })
+}
+
+/// Whether a device has a mouse's buttons, as a mouse, a trackball or a clickpad does.
+fn is_pointer(device: &RawDevice) -> bool {
+    device
+        .supported_keys()
+        .is_some_and(|keys| keys.contains(KeyCode::BTN_LEFT))
+}
+
+/// Whether a key code is a pointer button.
+fn is_button(code: KeyCode) -> bool {
+    [KeyCode::BTN_LEFT, KeyCode::BTN_RIGHT, KeyCode::BTN_MIDDLE].contains(&code)
 }
 
 fn is_keyboard(device: &RawDevice) -> bool {

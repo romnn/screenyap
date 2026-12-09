@@ -44,6 +44,7 @@ trait Overlay {
     fn end(&self) -> zbus::Result<()>;
     fn set_tool(&self, tool: &str) -> zbus::Result<()>;
     fn focused_window(&self) -> zbus::Result<String>;
+    fn pointer(&self) -> zbus::Result<(f64, f64)>;
 
     #[zbus(property)]
     fn protocol_version(&self) -> zbus::Result<u32>;
@@ -243,6 +244,16 @@ impl Extension {
         }
         let WindowJson { frame, title } = serde_json::from_str(&json)?;
         Ok(Some(WindowInfo { frame, title }))
+    }
+
+    /// Where the pointer is now, in the coordinates drawings use; `None` from a copy of the
+    /// extension too old to say.
+    pub async fn pointer(&self) -> eyre::Result<Option<Point>> {
+        match self.overlay.pointer().await {
+            Ok((x, y)) => Ok(Some(Point { x, y })),
+            Err(err) if is_unknown_method(&err) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
     }
 }
 

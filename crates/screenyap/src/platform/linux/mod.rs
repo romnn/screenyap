@@ -24,9 +24,10 @@ pub use frames::read_frames;
 pub use input::setup;
 pub use sound::play;
 
+use crate::clock::MonotonicTime;
 use crate::drawing::{FinishedDrawing, Tool};
 use crate::keys::{Action, KeyTracker};
-use crate::platform::{CaptureRequest, DesktopEvents, TakeId, WindowInfo};
+use crate::platform::{CaptureRequest, Click, ClickPosition, DesktopEvents, TakeId, WindowInfo};
 use x11::Overlay;
 
 /// Runs `future` on `runtime` to its end.
@@ -78,6 +79,9 @@ struct Overlays {
     extension: Option<gnome_shell::Extension>,
     /// Whether the extension draws the current take, as [`Desktop::prepare_take`] chose.
     extension_draws: AtomicBool,
+    /// Whether the X server sees the pointer everywhere, as in an X11 session; under XWayland
+    /// it sees the pointer only over X11 windows.
+    x11_sees_pointer: bool,
 }
 
 impl Overlays {
@@ -105,6 +109,28 @@ impl Overlays {
         match self.drawing_extension() {
             Some(extension) => extension.set_hidden(hidden).await,
             None => self.x11.set_hidden(hidden).await,
+        }
+    }
+
+    /// Where the pointer is now, from GNOME Shell's extension or an X11 session's X server, which
+    /// a click just pressed is near; `None` where neither can say.
+    async fn pointer(&self) -> Option<ClickPosition> {
+        let point = if let Some(extension) = &self.extension {
+            extension.pointer().await
+        } else if self.x11_sees_pointer {
+            self.x11.pointer().await.map(Some)
+        } else {
+            Ok(None)
+        };
+        match point {
+            Ok(point) => point.map(|point| ClickPosition {
+                point,
+                exact: false,
+            }),
+            Err(err) => {
+                tracing::debug!(?err, "failed to read where the pointer is");
+                None
+            }
         }
     }
 
@@ -147,7 +173,7 @@ enum Drawing {
 /// Arming, tool changes and disarming all pass through this one task, so they apply in order.
 async fn route_keys(
     mut tracker: KeyTracker,
-    mut keys: mpsc::UnboundedReceiver<input::TimedKeyEvent>,
+    mut keys: mpsc::UnboundedReceiver<input::Input>,
     mut requests: mpsc::UnboundedReceiver<Drawing>,
     overlays: Arc<Overlays>,
     events: DesktopEvents,
@@ -175,10 +201,16 @@ async fn route_keys(
                 }
                 true
             }
-            key = keys.recv() => {
-                let Some(key) = key else { return };
+            input = keys.recv() => match input {
+                None => return,
+                // A press with a tool's chord held draws, and the hidden stretch is cut out.
+                Some(input::Input::Press { at }) => !armed || hidden || held.is_some() || {
+                    let position = overlays.pointer().await;
+                    events.clicks.send(Click { at, position }).is_ok()
+                },
+                Some(input::Input::Key { event, at }) => {
                 let mut delivered = true;
-                for action in tracker.handle(key.event, key.at) {
+                for action in tracker.handle(event, at) {
                     delivered &= match action {
                         Action::Toggle(toggle) => events.toggles.send(toggle).is_ok(),
                         Action::SetTool(tool) => {
@@ -188,7 +220,8 @@ async fn route_keys(
                     };
                 }
                 delivered
-            }
+                }
+            },
             request = requests.recv() => match request {
                 Some(Drawing::Arm { done, pill: shows_pill }) => {
                     armed = true;
@@ -324,6 +357,7 @@ impl Desktop {
             x11: overlay,
             extension,
             extension_draws: AtomicBool::new(false),
+            x11_sees_pointer: session == Session::X11,
         });
         let (keys, key_events) = mpsc::unbounded_channel();
         input::spawn(keys)?;
@@ -589,4 +623,12 @@ impl Desktop {
     ) -> eyre::Result<()> {
         self.notifier.send(summary, body, folder).await
     }
+}
+
+/// Now on `CLOCK_MONOTONIC`, the clock the capture pipeline runs on.
+fn monotonic_now() -> MonotonicTime {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    let seconds = u64::try_from(now.tv_sec).unwrap_or(0);
+    let nanos = u64::try_from(now.tv_nsec).unwrap_or(0);
+    MonotonicTime::from_nanos(seconds.saturating_mul(1_000_000_000).saturating_add(nanos))
 }
