@@ -237,14 +237,17 @@ mod tests {
     }
 
     /// Where the encoder dropped frames, the frame read for a time inside the gap is the one
-    /// still on screen then, from before the gap.
+    /// still on screen then, from before the gap, and the first frame after the gap stays for
+    /// the times it shows.
+    ///
+    /// The fixture's frames stop at 0.983 s, a keyframe a seek lands on, and resume at 1.6 s.
     #[test]
     fn a_time_inside_a_gap_reads_the_frame_before_it() {
         let video = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/recording/fixtures/gap.mp4");
-        let wanted = [Duration::from_millis(1_250), Duration::from_millis(1_700)];
+        let wanted = [1_250, 1_600, 1_700].map(Duration::from_millis);
         let frames = platform::read_frames(&video, &wanted, LONG_EDGE).unwrap();
         let at: Vec<u128> = frames.iter().map(|frame| frame.at.as_millis()).collect();
-        assert_eq!(at, [983, 1700]);
+        assert_eq!(at, [983, 1600, 1700]);
     }
 
     /// Eight frames make two rows of four, with a dark line between them.

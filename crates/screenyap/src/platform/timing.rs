@@ -138,18 +138,15 @@ impl Timing {
         (origin != UNSET).then_some(origin)
     }
 
-    /// Where a video frame lands in the file, as a running time, given its running time moved
-    /// back by the cuts before it ([`Timing::unpaused`]); `None` for a frame that does not belong
-    /// in it.
-    ///
-    /// The first frame kept lands at time zero and stands until the next one, so the video starts
-    /// with the audio even when the frames right after time zero never reached the encoder: the
-    /// muxer starts each track at its first frame.
-    pub fn admit_video(&self, unpaused: u64) -> Option<u64> {
+    /// Whether a video frame belongs in the file, given its running time moved back by the
+    /// cuts before it ([`Timing::unpaused`]).
+    pub fn admit_video(&self, unpaused: u64) -> bool {
         self.video_started.store(true, Ordering::Release);
-        let origin = self.origin().filter(|&origin| unpaused >= origin)?;
-        let first = self.latest.fetch_max(unpaused, Ordering::AcqRel) < origin;
-        Some(if first { origin } else { unpaused })
+        let kept = self.origin().is_some_and(|origin| unpaused >= origin);
+        if kept {
+            self.latest.fetch_max(unpaused, Ordering::AcqRel);
+        }
+        kept
     }
 
     /// Whether an audio buffer with running time `running` belongs in the file; the first one
@@ -218,7 +215,7 @@ mod tests {
 
         // Audio before the first frame is dropped, and frames wait for time zero.
         assert!(!timing.admit_audio(90));
-        assert_eq!(timing.admit_video(133), None);
+        assert!(!timing.admit_video(133));
         assert!(!*timing.started.borrow());
 
         // The next audio buffer becomes time zero, even with an earlier running time than the
@@ -228,12 +225,9 @@ mod tests {
         assert!(*timing.started.borrow());
 
         // From then on all audio is kept, and video from time zero on.
-        // The first frame kept lands at time zero, so the video starts with the audio even when
-        // the frames before it never reached the encoder; later frames keep their times.
         assert!(timing.admit_audio(141));
-        assert_eq!(timing.admit_video(119), None);
-        assert_eq!(timing.admit_video(150), Some(120));
-        assert_eq!(timing.admit_video(166), Some(166));
+        assert!(!timing.admit_video(119));
+        assert!(timing.admit_video(150));
         assert_eq!(timing.position(150), Some(Duration::from_nanos(30)));
 
         // A time before time zero, such as a drawing from an earlier take, has no position.
@@ -245,7 +239,7 @@ mod tests {
         // Time zero is the very first running time of the pipeline, which started at clock
         // instant 1000.
         let timing = Timing::new();
-        assert_eq!(timing.admit_video(0), None);
+        assert!(!timing.admit_video(0));
         assert!(timing.admit_audio(0));
 
         // An instant from before the pipeline started, such as a late drawing from the previous
@@ -263,9 +257,9 @@ mod tests {
     #[test]
     fn a_pause_is_cut_out_of_the_file() {
         let timing = Timing::new();
-        assert_eq!(timing.admit_video(0), None);
+        assert!(!timing.admit_video(0));
         assert!(timing.admit_audio(100));
-        assert_eq!(timing.admit_video(150), Some(100));
+        assert!(timing.admit_video(150));
 
         // From 200 to 500 is cut: times in it have no place in the file.
         timing.pause(200);
@@ -275,7 +269,7 @@ mod tests {
 
         // Later times land 300 earlier, and earlier times stay where they were.
         assert_eq!(timing.unpaused(520), Some(220));
-        assert_eq!(timing.admit_video(220), Some(220));
+        assert!(timing.admit_video(220));
         assert_eq!(timing.position(520), Some(Duration::from_nanos(120)));
         assert_eq!(timing.position(150), Some(Duration::from_nanos(50)));
 
@@ -284,7 +278,7 @@ mod tests {
         timing.pause(650);
         timing.resume(700);
         assert_eq!(timing.unpaused(800), Some(400));
-        assert_eq!(timing.admit_video(400), Some(400));
+        assert!(timing.admit_video(400));
         assert_eq!(timing.position(800), Some(Duration::from_nanos(300)));
         assert_eq!(timing.position(650), None);
         let frame = Duration::from_secs(1) / FRAMES_PER_SECOND;

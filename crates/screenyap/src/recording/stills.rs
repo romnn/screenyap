@@ -204,8 +204,9 @@ async fn first_showing(
         }
         // Once the capture is finished, the newest frame gets one last look.
         tokio::select! {
-            changed = frames.changed() => finished = changed.is_err(),
+            biased;
             changed = cuts.changed() => finished = changed.is_err(),
+            changed = frames.changed() => finished = changed.is_err(),
         }
     }
 }
@@ -373,6 +374,8 @@ mod tests {
         let frames = watch::Sender::new(Some(frame_at(Duration::from_millis(900))));
         let cuts = watch::Sender::new(Vec::new());
         let last = search(&frames, &cuts, &frames_dir);
+        // The search has looked at the frame before its drawing and waits.
+        tokio::task::yield_now().await;
         frames.send_replace(Some(frame_at(Duration::from_millis(1_200))));
         drop(cuts);
         let still = last.await?.ok_or_else(|| eyre::eyre!("no still"))?;
