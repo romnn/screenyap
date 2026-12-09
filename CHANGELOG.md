@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Names and terms you list are far more likely to be transcribed as you spell them, and the language can be fixed instead of detected.** `transcription.vocabulary` and `transcription.language`, given to the endpoint and to the built-in Whisper.
 - **Each drawing also gets a frame strip: eight small frames from a second before it to a second after it, so layout shifts and flicker show without the video.**
 - **Each drawing's caption quotes the words said while it was drawn, not the whole sentence around it, so drawings made during one sentence get their own words.**
 ## v0.1.1

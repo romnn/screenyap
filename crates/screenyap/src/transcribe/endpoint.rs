@@ -5,8 +5,8 @@ use std::time::Duration;
 use color_eyre::eyre::{self, WrapErr as _};
 use reqwest::multipart::{Form, Part};
 
-use super::Segment;
 use super::audio::{SAMPLE_RATE, Speech, wav};
+use super::{Hints, Segment};
 
 /// The longest audio sent in one request.
 ///
@@ -120,12 +120,17 @@ impl Endpoint {
         format!("{} at {}", self.model, self.base_url)
     }
 
-    /// Transcribes `speech` in chunks and returns its segments on the video's timeline.
+    /// Transcribes `speech` in chunks, asked with `hints`, and returns its segments on the
+    /// video's timeline.
     ///
     /// # Errors
     ///
     /// Returns an [`EndpointError`] when the endpoint did not transcribe.
-    pub async fn transcribe(&self, speech: &Speech) -> Result<Vec<Segment>, EndpointError> {
+    pub async fn transcribe(
+        &self,
+        speech: &Speech,
+        hints: &Hints,
+    ) -> Result<Vec<Segment>, EndpointError> {
         #[expect(
             clippy::cast_possible_truncation,
             reason = "thirty minutes of samples fit usize on every supported platform"
@@ -134,7 +139,7 @@ impl Endpoint {
         let mut segments = Vec::new();
         for (index, chunk) in speech.samples.chunks(chunk_samples.max(1)).enumerate() {
             let offset = speech.offset + Speech::duration_of(index * chunk_samples);
-            let response = self.request(chunk).await?;
+            let response = self.request(chunk, hints).await?;
             match response.segments.filter(|found| !found.is_empty()) {
                 Some(found) => segments.extend(found.into_iter().map(|segment| Segment {
                     start: offset + seconds(segment.start),
@@ -153,7 +158,7 @@ impl Endpoint {
         Ok(segments)
     }
 
-    async fn request(&self, samples: &[f32]) -> Result<Verbose, EndpointError> {
+    async fn request(&self, samples: &[f32], hints: &Hints) -> Result<Verbose, EndpointError> {
         let url = format!("{}/audio/transcriptions", self.base_url);
         let file = Part::bytes(wav(samples))
             .file_name("audio.wav")
@@ -162,11 +167,17 @@ impl Endpoint {
                 url: url.clone(),
                 source,
             })?;
-        let form = Form::new()
+        let mut form = Form::new()
             .part("file", file)
             .text("model", self.model.clone())
             .text("response_format", "verbose_json")
             .text("timestamp_granularities[]", "segment");
+        if let Some(language) = &hints.language {
+            form = form.text("language", language.clone());
+        }
+        if let Some(prompt) = hints.prompt(hints.vocabulary.len()) {
+            form = form.text("prompt", prompt);
+        }
         let mut request = self.http.post(&url).multipart(form);
         if let Some(key) = &self.api_key {
             request = request.bearer_auth(key);
@@ -204,7 +215,7 @@ fn seconds(value: f64) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Read as _, Write as _};
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
     use std::net::TcpListener;
 
     use super::*;
@@ -228,6 +239,57 @@ mod tests {
         vec![0.0; 1600]
     }
 
+    /// The configured language and vocabulary reach the endpoint as `language` and `prompt`.
+    #[tokio::test]
+    async fn the_hints_are_sent_with_the_audio() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(
+                    reader.read_line(&mut line).unwrap(),
+                    0,
+                    "the request ended early"
+                );
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut body = vec![0_u8; length];
+            reader.read_exact(&mut body).unwrap();
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"text\":\"\"}")
+                .unwrap();
+            String::from_utf8_lossy(&body).into_owned()
+        });
+        let hints = Hints {
+            language: Some("en".to_owned()),
+            vocabulary: vec!["Eckdaten".to_owned(), "Claude Code".to_owned()],
+        };
+        let endpoint =
+            Endpoint::new(&format!("http://127.0.0.1:{port}/v1"), "whisper-1", None).unwrap();
+
+        endpoint.request(&silence(), &hints).await.unwrap();
+
+        let request = received.join().unwrap();
+        assert!(
+            request.contains("name=\"language\"\r\n\r\nen\r\n"),
+            "{request}"
+        );
+        assert!(
+            request.contains("name=\"prompt\"\r\n\r\nEckdaten, Claude Code.\r\n"),
+            "{request}"
+        );
+    }
+
     #[test]
     fn only_http_endpoints_are_accepted() {
         assert!(Endpoint::new("ftp://localhost/v1", "whisper-1", None).is_err());
@@ -240,7 +302,11 @@ mod tests {
         let port = serve_once(b"");
         let endpoint =
             Endpoint::new(&format!("https://127.0.0.1:{port}/v1"), "whisper-1", None).unwrap();
-        let err = endpoint.request(&silence()).await.err().unwrap();
+        let err = endpoint
+            .request(&silence(), &Hints::default())
+            .await
+            .err()
+            .unwrap();
         assert!(matches!(err, EndpointError::Request { .. }), "{err:?}");
     }
 
@@ -250,7 +316,11 @@ mod tests {
         let port = serve_once(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
         let endpoint =
             Endpoint::new(&format!("https://127.0.0.1:{port}/v1"), "whisper-1", None).unwrap();
-        let err = endpoint.request(&silence()).await.err().unwrap();
+        let err = endpoint
+            .request(&silence(), &Hints::default())
+            .await
+            .err()
+            .unwrap();
         assert!(matches!(err, EndpointError::Request { .. }), "{err:?}");
     }
 
@@ -261,7 +331,11 @@ mod tests {
         );
         let endpoint =
             Endpoint::new(&format!("http://127.0.0.1:{port}/v1"), "whisper-1", None).unwrap();
-        let err = endpoint.request(&silence()).await.err().unwrap();
+        let err = endpoint
+            .request(&silence(), &Hints::default())
+            .await
+            .err()
+            .unwrap();
         assert!(
             matches!(err, EndpointError::Status { status, .. } if status == reqwest::StatusCode::TEMPORARY_REDIRECT),
             "{err:?}"
@@ -279,7 +353,11 @@ mod tests {
         );
         let endpoint =
             Endpoint::new(&format!("http://127.0.0.1:{port}/v1"), "whisper-1", None).unwrap();
-        let err = endpoint.transcribe(&speech).await.err().unwrap();
+        let err = endpoint
+            .transcribe(&speech, &Hints::default())
+            .await
+            .err()
+            .unwrap();
         assert!(matches!(err, EndpointError::NoTimestamps { .. }), "{err:?}");
 
         let port = serve_once(
@@ -287,12 +365,22 @@ mod tests {
         );
         let endpoint =
             Endpoint::new(&format!("http://127.0.0.1:{port}/v1"), "whisper-1", None).unwrap();
-        let err = endpoint.transcribe(&speech).await.err().unwrap();
+        let err = endpoint
+            .transcribe(&speech, &Hints::default())
+            .await
+            .err()
+            .unwrap();
         assert!(matches!(err, EndpointError::NoTimestamps { .. }), "{err:?}");
 
         let port = serve_once(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"text\":\"\"}");
         let endpoint =
             Endpoint::new(&format!("http://127.0.0.1:{port}/v1"), "whisper-1", None).unwrap();
-        assert_eq!(endpoint.transcribe(&speech).await.unwrap(), Vec::new());
+        assert_eq!(
+            endpoint
+                .transcribe(&speech, &Hints::default())
+                .await
+                .unwrap(),
+            Vec::new()
+        );
     }
 }

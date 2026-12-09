@@ -1,6 +1,6 @@
 # 19. Releases are built on each platform and published by a script
 
-**Status:** accepted · **Date:** 2026-12-04
+**Status:** accepted; its reason for staying off crates.io amended by [ADR 33](0033-the-built-in-engine-runs-whisper-cpp-itself-with-the-configured-language-and-vocabulary.md), which drops `clipy-local-stt` · **Date:** 2026-12-04
 
 ## Context
 

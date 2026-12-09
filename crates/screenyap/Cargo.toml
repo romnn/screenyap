@@ -12,13 +12,12 @@ publish = false
 [features]
 default = ["local-whisper"]
 # The built-in speech recognizer, the fallback when the transcription endpoint keeps failing.
-local-whisper = ["dep:clipy-local-stt", "dep:sha2", "dep:whisper-rs-sys"]
+local-whisper = ["dep:sha2", "dep:whisper-rs-sys"]
 # `--trace-output`, a Perfetto trace of screenyap's spans, for profiling.
 trace = ["dep:tracing-perfetto"]
 
 [dependencies]
 clap = { version = "4.6.9", features = ["derive", "env"] }
-clipy-local-stt = { git = "https://github.com/clipy-recorder/clipy", rev = "c17dd8ddd707cd22c72a0b38d5e4bdb7342d0cb4", version = "0.1.0", default-features = false, optional = true, features = ["whisper"] }
 color-eyre = "0.6.5"
 dirs = "7.0.0"
 futures-util = "0.3.34"
@@ -37,8 +36,7 @@ toml = "1.2.1"
 tracing = "0.1.44"
 tracing-perfetto = { git = "https://github.com/romnn/tracing-perfetto.git", rev = "727521ed52143cb26f638e52a787abdae6ec7210", optional = true }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-# The whisper.cpp Clipy links, for its Silero voice activity detection; pinned to Clipy's version so
-# there is one copy.
+# whisper.cpp, for the built-in engine's Whisper and Silero.
 whisper-rs-sys = { version = "=0.15.0", optional = true }
 
 [lints]
@@ -58,7 +56,8 @@ x11rb = { version = "0.14.0", features = ["shape", "randr", "image", "xfixes"] }
 zbus = "6.4.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-clipy-local-stt = { git = "https://github.com/clipy-recorder/clipy", rev = "c17dd8ddd707cd22c72a0b38d5e4bdb7342d0cb4", version = "0.1.0", default-features = false, optional = true, features = ["whisper", "metal"] }
+# whisper.cpp runs on the GPU through Metal.
+whisper-rs-sys = { version = "=0.15.0", optional = true, features = ["metal"] }
 block2 = "0.6.2"
 dispatch2 = "0.3.1"
 objc2 = "0.6.5"

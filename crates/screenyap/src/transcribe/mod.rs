@@ -53,11 +53,59 @@ pub struct Segment {
     pub text: String,
 }
 
+/// What is known about the speech before it is heard, which both engines are given.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Hints {
+    /// The language spoken, as an ISO 639-1 code; detected when `None`.
+    pub language: Option<String>,
+    /// Terms the speech uses, which a recognizer is prompted with so it writes them as listed.
+    pub vocabulary: Vec<String>,
+}
+
+impl Hints {
+    /// The hints the configuration gives.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the language is not a two-letter code.
+    pub fn new(config: &TranscriptionConfig) -> eyre::Result<Self> {
+        let language = config
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|language| !language.is_empty());
+        if let Some(language) = language {
+            eyre::ensure!(
+                language.len() == 2 && language.chars().all(|letter| letter.is_ascii_lowercase()),
+                "transcription.language is {language:?}; it needs a two-letter code such as \"en\""
+            );
+        }
+        Ok(Self {
+            language: language.map(str::to_owned),
+            vocabulary: config
+                .vocabulary
+                .iter()
+                .map(|term| term.trim())
+                .filter(|term| !term.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        })
+    }
+
+    /// The prompt naming the first `terms` of the vocabulary, or `None` for none.
+    #[must_use]
+    pub fn prompt(&self, terms: usize) -> Option<String> {
+        let terms = self.vocabulary.get(..terms).unwrap_or(&self.vocabulary);
+        (!terms.is_empty()).then(|| format!("{}.", terms.join(", ")))
+    }
+}
+
 /// Transcribes recordings as the configuration says.
 #[derive(Debug)]
 pub struct Transcriber {
     endpoint: Endpoint,
     local_model: String,
+    hints: Hints,
 }
 
 impl Transcriber {
@@ -65,15 +113,18 @@ impl Transcriber {
     ///
     /// # Errors
     ///
-    /// Returns an error when no endpoint is configured or the HTTP client cannot be built.
+    /// Returns an error when no endpoint is configured, the language is not a two-letter code,
+    /// or the HTTP client cannot be built.
     pub fn new(config: &TranscriptionConfig, api_key: Option<String>) -> eyre::Result<Self> {
         eyre::ensure!(
             !config.endpoint.trim().is_empty(),
             "transcription.endpoint is empty; it needs the base URL of an OpenAI-compatible API"
         );
+        let hints = Hints::new(config)?;
         Ok(Self {
             endpoint: Endpoint::new(&config.endpoint, &config.model, api_key)?,
             local_model: config.local_model.clone(),
+            hints,
         })
     }
 
@@ -121,7 +172,7 @@ impl Transcriber {
             reason = endpoint_failure,
             "the transcription endpoint failed; transcribing with the built-in engine"
         );
-        match local::transcribe(pieces, &self.local_model).await {
+        match local::transcribe(pieces, &self.local_model, &self.hints).await {
             TranscriptOutcome::Failed { reason } => TranscriptOutcome::Failed {
                 reason: format!("{endpoint_failure}; then {reason}"),
             },
@@ -168,7 +219,7 @@ impl Transcriber {
     ) -> Result<Vec<Segment>, endpoint::EndpointError> {
         let mut segments = Vec::new();
         for piece in pieces {
-            segments.extend(self.endpoint.transcribe(piece).await?);
+            segments.extend(self.endpoint.transcribe(piece, &self.hints).await?);
         }
         Ok(segments)
     }
@@ -233,6 +284,32 @@ mod tests {
         port
     }
 
+    /// The configuration's language and vocabulary become the hints, blank terms left out, and
+    /// a language that is not a two-letter code is refused.
+    #[test]
+    fn the_hints_come_from_the_configuration() {
+        let config = TranscriptionConfig {
+            language: Some(" en ".to_owned()),
+            vocabulary: vec![
+                "Eckdaten".to_owned(),
+                " ".to_owned(),
+                "Claude Code".to_owned(),
+            ],
+            ..TranscriptionConfig::default()
+        };
+        let hints = Hints::new(&config).unwrap();
+        assert_eq!(hints.language.as_deref(), Some("en"));
+        assert_eq!(hints.prompt(2).as_deref(), Some("Eckdaten, Claude Code."));
+        assert_eq!(hints.prompt(1).as_deref(), Some("Eckdaten."));
+
+        let config = TranscriptionConfig {
+            language: Some("en-US".to_owned()),
+            ..TranscriptionConfig::default()
+        };
+        assert!(Hints::new(&config).is_err());
+        assert_eq!(Hints::default().prompt(0), None);
+    }
+
     /// An endpoint that fails once is asked again, and its second answer is the transcript.
     #[tokio::test]
     async fn a_failing_endpoint_is_asked_again() {
@@ -251,6 +328,7 @@ mod tests {
             endpoint: Endpoint::new(&format!("http://127.0.0.1:{port}/v1"), "whisper-1", None)
                 .unwrap(),
             local_model: String::new(),
+            hints: Hints::default(),
         };
         let speech = Speech {
             samples: vec![0.0; 1600],
