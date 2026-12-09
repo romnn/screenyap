@@ -3,7 +3,8 @@
 //! Under Wayland the screen comes from the ScreenCast portal as a PipeWire stream, and in an X11
 //! session from the X server itself.
 //! The pipeline crops to the requested region, scales to the video size, encodes H.264 at a
-//! constant frame rate, and muxes it with the microphone as AAC.
+//! constant frame rate, less the frames dropped while the encoder falls behind, and muxes it with
+//! the microphone as AAC.
 //! A tee hands the scaled frames to the still-image search before encoding.
 //!
 //! The pipeline runs on the system monotonic clock, which overlay events use too, so an event's

@@ -262,8 +262,6 @@ impl ActiveRecording {
             cuts,
             ..
         } = self;
-        // No cut comes after the stop.
-        let cuts = cuts.borrow().clone();
         if let Err(err) = desktop.end_overlay().await {
             tracing::warn!(?err, "failed to remove the drawing overlay");
         }
@@ -290,8 +288,11 @@ pub struct SavingRecording {
     capture: Capture,
     drawings: Vec<PendingDrawing>,
     recording_pill: bool,
-    /// Where hiding cut the video.
-    cuts: Vec<Duration>,
+    /// Where hiding cut the video; no cut comes after the stop.
+    ///
+    /// It closes once the capture is finished, which ends the still searches still waiting for a
+    /// frame.
+    cuts: watch::Sender<Vec<Duration>>,
 }
 
 impl SavingRecording {
@@ -310,7 +311,12 @@ impl SavingRecording {
         } = self;
         // The video is finalized while the still searches run, since ending the stream releases
         // the last frames before the cut that the frame rate converter still holds.
-        // Each search gives up STILL_TIMEOUT after its drawing.
+        let cut_positions = cuts.borrow().clone();
+        let stopped = async move {
+            let summary = capture.stop().await;
+            drop(cuts);
+            summary
+        };
         let stills = async {
             let mut moments = Vec::with_capacity(drawings.len());
             for drawing in drawings {
@@ -318,6 +324,12 @@ impl SavingRecording {
                     tracing::warn!(?err, "the still image search failed");
                     None
                 });
+                if still.is_none() {
+                    tracing::warn!(
+                        finished = ?drawing.finished,
+                        "no captured frame showed the drawing, so its moment has no still"
+                    );
+                }
                 moments.push(DrawMoment {
                     shape: drawing.shape,
                     started: drawing.started,
@@ -329,7 +341,7 @@ impl SavingRecording {
             }
             moments
         };
-        let (summary, moments) = tokio::join!(capture.stop(), stills);
+        let (summary, moments) = tokio::join!(stopped, stills);
         match &summary {
             Ok(CaptureSummary { duration }) => tracing::info!(
                 folder = %folder.display(),
@@ -352,7 +364,7 @@ impl SavingRecording {
             summary,
             moments,
             recording_pill,
-            cuts,
+            cuts: cut_positions,
         }
     }
 }

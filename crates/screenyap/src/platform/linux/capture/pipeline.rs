@@ -167,8 +167,12 @@ pub(super) fn description(source: &str, video: &Path) -> String {
     //
     // The microphone's queues are unbounded, so the microphone never waits on the video encoder,
     // which `mp4mux` interleaves it with: a blocked `pulsesrc` overruns and loses speech.
-    // The backlog waits after the AAC encoder, at about 10 KB a second, while the screen's raw
-    // frames stay bounded at 3 s and are dropped at the source, which `videorate` fills.
+    // The backlog waits after the AAC encoder, at about 10 KB a second.
+    // The screen's raw frames wait at most 3 s for the encoder, and when it falls further behind
+    // the oldest are dropped, never the screen source blocked: a blocked source captures nothing,
+    // `videorate` fills the stall with the nearest frame, which shows the screen up to half the
+    // stall early or late, and the stills, fed by the same `tee`, starve.
+    // A dropped frame leaves the one before it on screen longer, at the right time.
     // `mp4mux` appends a fragment every second and `filesink` hands each one to the system as it
     // comes, so a file cut off at any point, by a crash or a stop that never finishes, plays up to
     // its last fragment.
@@ -183,7 +187,7 @@ pub(super) fn description(source: &str, video: &Path) -> String {
          split. ! queue max-size-buffers=2 leaky=downstream \
              ! videoconvert ! video/x-raw,format=BGRx \
              ! appsink name=frames max-buffers=1 drop=true sync=false \
-         split. ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=3000000000 \
+         split. ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=3000000000 leaky=downstream \
              ! videoconvert n-threads=4 ! video/x-raw,format=I420 \
              ! x264enc name=encoder tune=zerolatency speed-preset=veryfast pass=qual quantizer=20 threads=4 \
                  vbv-buf-capacity=0 \
