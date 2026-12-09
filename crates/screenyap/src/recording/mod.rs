@@ -211,9 +211,12 @@ impl ActiveRecording {
         let still = tokio::spawn(stills::find_still(
             self.capture.frames(),
             self.cuts.subscribe(),
-            samples,
-            bounds,
-            finished,
+            stills::Drawing {
+                samples,
+                bounds,
+                finished,
+                number: self.drawings.len() + 1,
+            },
             self.folder.join(FRAMES_DIR),
         ));
         tracing::info!(

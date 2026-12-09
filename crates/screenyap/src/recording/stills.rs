@@ -114,11 +114,26 @@ fn file_name(at: Duration) -> String {
     format!("{:012}.png", at.as_millis())
 }
 
-/// The file name of the crop for the drawing finished at `finished`, named after the drawing
-/// rather than its frame, since two drawings can share a frame but not their crops.
+/// The file name of the crop for `drawing`, named after the drawing rather than its frame,
+/// since two drawings can share a frame, and even the millisecond they were finished in.
 #[must_use]
-fn crop_name(finished: Duration) -> String {
-    format!("{:012}-crop.png", finished.as_millis())
+fn crop_name(drawing: &Drawing) -> String {
+    format!(
+        "{:012}-{}-crop.png",
+        drawing.finished.as_millis(),
+        drawing.number
+    )
+}
+
+/// A finished drawing whose still is searched for.
+pub struct Drawing {
+    /// Points along the drawing, in video pixels, where a frame that shows it has ink.
+    pub samples: Vec<Point>,
+    /// The drawing's bounds as fractions of the frame.
+    pub bounds: Rect,
+    pub finished: Duration,
+    /// The drawing's place in the take, counting from one.
+    pub number: usize,
 }
 
 /// Writes `frame` as an RGB PNG.
@@ -158,31 +173,29 @@ pub(super) fn write_png(frame: &Frame, path: &Path) -> Result<(), StillError> {
     writer.finish().map_err(encode)
 }
 
-/// Watches the frames from `not_before` on and saves the first one it sees that shows the
-/// drawing, and its region around the drawing's `bounds`, given as fractions of the frame; the
-/// search sees the newest frame each time it looks, so it can skip some.
+/// Watches the frames from when `drawing` was finished on and saves the first one it sees that
+/// shows it, and its region around the drawing; the search sees the newest frame each time it
+/// looks, so it can skip some.
 ///
 /// The search is bounded in video time, not wall time, so a capture that falls behind still
 /// gets its look at every drawing.
-/// It stops at the frame [`STILL_WINDOW`] after `not_before`, at the first of the `cuts` after
-/// `not_before`, since the frames after a cut may show other things under the same ink, or when
-/// the `cuts` close, once the capture is finished and no frame comes after the newest one.
+/// It stops at the frame [`STILL_WINDOW`] after the drawing, at the first of the `cuts` after
+/// it, since the frames after a cut may show other things under the same ink, or when the
+/// `cuts` close, once the capture is finished and no frame comes after the newest one.
 pub async fn find_still(
     frames: watch::Receiver<Option<Arc<Frame>>>,
     cuts: watch::Receiver<Vec<Duration>>,
-    samples: Vec<Point>,
-    bounds: Rect,
-    not_before: Duration,
+    drawing: Drawing,
     frames_dir: PathBuf,
 ) -> Option<Still> {
-    let Some(frame) = first_showing(frames, cuts, &samples, not_before).await else {
+    let Some(frame) = first_showing(frames, cuts, &drawing.samples, drawing.finished).await else {
         tracing::warn!(
-            finished = ?not_before,
+            finished = ?drawing.finished,
             "no captured frame showed the drawing, so its moment has no still"
         );
         return None;
     };
-    save_still(frame, bounds, not_before, frames_dir).await
+    save_still(frame, &drawing, frames_dir).await
 }
 
 /// The first frame the search sees that shows the drawing, as [`find_still`] bounds it.
@@ -222,13 +235,9 @@ async fn first_showing(
 
 /// Saves `frame` and its region around the drawing's `bounds`; a crop that cannot be written
 /// leaves the still without one.
-async fn save_still(
-    frame: Arc<Frame>,
-    bounds: Rect,
-    finished: Duration,
-    frames_dir: PathBuf,
-) -> Option<Still> {
-    let (name, crop) = (file_name(frame.at), crop_name(finished));
+async fn save_still(frame: Arc<Frame>, drawing: &Drawing, frames_dir: PathBuf) -> Option<Still> {
+    let (name, crop) = (file_name(frame.at), crop_name(drawing));
+    let bounds = drawing.bounds;
     let at = frame.at;
     let (path, crop_path) = (frames_dir.join(&name), frames_dir.join(&crop));
     let written = tokio::task::spawn_blocking(move || {
@@ -349,14 +358,17 @@ mod tests {
         tokio::spawn(find_still(
             frames.subscribe(),
             cuts.subscribe(),
-            samples,
-            Rect {
-                x: 0.0,
-                y: 0.25,
-                width: 1.0,
-                height: 0.1,
+            Drawing {
+                samples,
+                bounds: Rect {
+                    x: 0.0,
+                    y: 0.25,
+                    width: 1.0,
+                    height: 0.1,
+                },
+                finished: Duration::from_secs(1),
+                number: 1,
             },
-            Duration::from_secs(1),
             frames_dir.to_owned(),
         ))
     }
@@ -376,8 +388,11 @@ mod tests {
         let still = still.await?.ok_or_else(|| eyre::eyre!("no still"))?;
         assert_eq!(still.at, Duration::from_millis(2_400));
         // The crop is named after the drawing, finished at one second.
-        assert_eq!(still.crop.as_deref(), Some("frames/000000001000-crop.png"));
-        assert!(frames_dir.join("000000001000-crop.png").exists());
+        assert_eq!(
+            still.crop.as_deref(),
+            Some("frames/000000001000-1-crop.png")
+        );
+        assert!(frames_dir.join("000000001000-1-crop.png").exists());
         std::fs::remove_dir_all(&frames_dir)?;
         Ok(())
     }

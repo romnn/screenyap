@@ -49,13 +49,28 @@ pub fn strips(
 ) -> Vec<Option<Strip>> {
     drawings
         .iter()
-        .map(|drawing| strip(video, frames_dir, drawing, &window(drawing, cuts, length)))
+        .zip(1..)
+        .map(|(drawing, number)| {
+            strip(
+                video,
+                frames_dir,
+                drawing,
+                number,
+                &window(drawing, cuts, length),
+            )
+        })
         .collect()
 }
 
 /// The strip of the frames of `video` in `window`, of the region around `drawing`, named after
 /// the drawing's moment.
-fn strip(video: &Path, frames_dir: &Path, drawing: &Drawing, window: &Window) -> Option<Strip> {
+fn strip(
+    video: &Path,
+    frames_dir: &Path,
+    drawing: &Drawing,
+    number: usize,
+    window: &Window,
+) -> Option<Strip> {
     // Each side is read on its own and keeps only its own frames, so a frame read for the time
     // after the drawing never stands in for the time before it.
     let mut frames = Vec::new();
@@ -81,7 +96,8 @@ fn strip(video: &Path, frames_dir: &Path, drawing: &Drawing, window: &Window) ->
         tracing::debug!(?window, "too few frames around a drawing for a strip");
         return None;
     }
-    let name = format!("{:012}-strip.png", drawing.finished.as_millis());
+    // Named after the drawing's time and its place in the take, which no two drawings share.
+    let name = format!("{:012}-{number}-strip.png", drawing.finished.as_millis());
     write_png(&grid(&frames), &frames_dir.join(&name))
         .inspect_err(|err| tracing::warn!(?err, "failed to save a frame strip"))
         .ok()?;
@@ -263,7 +279,7 @@ mod tests {
             "{:?}",
             strip.at
         );
-        let image = frames_dir.join("000000001500-strip.png");
+        let image = frames_dir.join("000000001500-1-strip.png");
         let decoder = png::Decoder::new(std::io::BufReader::new(
             std::fs::File::open(&image).unwrap(),
         ));
