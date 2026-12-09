@@ -45,7 +45,7 @@ pub fn read_frames<T>(
     let pipeline = gst::parse::launch(
         // Two decoder threads and two waiting frames keep the reading light beside a take that
         // may be recording meanwhile; a full frame is 14 MB.
-        "filesrc name=source ! qtdemux ! avdec_h264 max-threads=2 ! videoconvert \
+        "filesrc name=source ! qtdemux ! avdec_h264 name=decoder max-threads=2 ! videoconvert \
          ! video/x-raw,format=BGRx ! appsink name=sink sync=false max-buffers=2",
     )
     .wrap_err("failed to build the pipeline that reads the video's frames")?
@@ -58,6 +58,7 @@ pub fn read_frames<T>(
         "location",
         video.to_str().ok_or_eyre("the video's path is not UTF-8")?,
     );
+    keep_every_frame(&pipeline)?;
     let sink = pipeline
         .by_name("sink")
         .and_then(|sink| sink.downcast::<AppSink>().ok())
@@ -131,6 +132,40 @@ fn read<T>(
         }
     }
     Ok(frames)
+}
+
+/// Makes the decoder pass on every frame from where a seek lands with the frame's own time.
+///
+/// A seek into a fragmented MP4 starts its segment at the time asked for rather than at the
+/// keyframe before it, and the decoder would cut the frame on screen then down to the segment,
+/// stamping it with the seek's time; a frame from before a stretch the encoder dropped would
+/// pass for one inside it.
+/// The reader skips frames before the times it wants itself, so the segment starts at zero.
+fn keep_every_frame(pipeline: &gst::Pipeline) -> eyre::Result<()> {
+    let decoder = pipeline
+        .by_name("decoder")
+        .ok_or_eyre("the frame reader has no decoder")?;
+    let input = decoder
+        .static_pad("sink")
+        .ok_or_eyre("the decoder has no input")?;
+    input.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, |_, info| {
+        let Some(gst::EventView::Segment(event)) = info.event().map(|event| event.view()) else {
+            return gst::PadProbeReturn::Ok;
+        };
+        if let Ok(segment) = event.segment().clone().downcast::<gst::ClockTime>()
+            && segment
+                .start()
+                .is_some_and(|start| start > gst::ClockTime::ZERO)
+        {
+            let mut unclipped = segment;
+            unclipped.set_start(gst::ClockTime::ZERO);
+            info.data = Some(gst::PadProbeData::Event(gst::event::Segment::new(
+                unclipped.upcast_ref(),
+            )));
+        }
+        gst::PadProbeReturn::Ok
+    });
+    Ok(())
 }
 
 /// Waits for the pipeline to finish changing state, as long as it keeps at it.

@@ -199,6 +199,14 @@ impl Encoder {
     }
 }
 
+/// The queue the screen's frames wait in for the encoder, named `backlog`: 3 s of video, which
+/// drops its oldest frames when full.
+///
+/// A dropped frame leaves the one before it on screen longer, at the right time, and the newest
+/// frames are always kept, so the video runs up to the stop however far behind the encoder is.
+pub(super) const BACKLOG: &str = "queue name=backlog max-size-buffers=0 max-size-bytes=0 \
+     max-size-time=3000000000 leaky=downstream";
+
 /// The microphone: the source the capture reads it from, named `mic`.
 pub(super) const MICROPHONE: &str = "pulsesrc name=mic do-timestamp=true";
 
@@ -227,13 +235,12 @@ pub(super) fn description(
     // microphone stalls the video reaches the disk 3 s late.
     // It places every buffer at its own time rather than smoothing over a jump, so the cuts and
     // time zero see the microphone's own times.
-    // The screen's frames wait for the encoder in a queue of 3 s of video that drops new frames
-    // when full, so a slow encoder never blocks the screen source, which would capture nothing
-    // while `videorate` filled the stall with the nearest frame.
-    // A dropped frame leaves the one before it on screen longer, at the right time.
-    // The queue is nearly empty when the audio sets time zero, so the frames from then on reach
-    // the encoder and the video starts with the audio: `mp4mux` starts each track at its first
-    // frame.
+    // The screen's frames wait for the encoder in the backlog, so a slow encoder never blocks
+    // the screen source, which would capture nothing while `videorate` filled the stall with the
+    // nearest frame.
+    // Frames from before time zero are dropped as they enter it, so a stalled encoder never
+    // fills it with them, and the video starts with the audio: `mp4mux` starts each track at its
+    // first frame.
     // The stills are taken after that queue, so a still is always a frame the video has.
     // `mp4mux` appends a fragment every second and `filesink` hands each one to the system as it
     // comes, so a file cut off at any point, by a crash or a stop that never finishes, plays up to
@@ -245,7 +252,7 @@ pub(super) fn description(
          ! videocrop name=crop \
          ! videoscale n-threads=4 ! capsfilter name=size \
          ! videorate name=rate ! video/x-raw,framerate={FRAMES_PER_SECOND}/1 \
-         ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=3000000000 leaky=upstream \
+         ! {BACKLOG} \
          ! tee name=split \
          split. ! queue max-size-buffers=2 leaky=downstream \
              ! videoconvert ! video/x-raw,format=BGRx \
@@ -370,9 +377,9 @@ pub(super) fn start_tracks_together(
         }
         gst::PadProbeReturn::Ok
     });
-    let encoder = static_pad(&element(pipeline, "encoder")?, "sink")?;
+    let backlog = static_pad(&element(pipeline, "backlog")?, "sink")?;
     let video_timing = Arc::clone(timing);
-    encoder.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+    backlog.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
         let admitted = info
             .buffer()
             .and_then(|buffer| buffer.pts())
@@ -862,6 +869,31 @@ mod tests {
         let late = crate::platform::read_frames(&video, &wanted, |_, frame| frame.at)?;
         assert_eq!(late.len(), 1, "the video ends before the stall did");
         std::fs::remove_dir_all(&folder)?;
+        Ok(())
+    }
+
+    /// An encoder far behind the screen still gets the newest frames, so the video runs up to
+    /// the stop.
+    #[test]
+    fn a_slow_encoder_still_gets_the_newest_frames() -> eyre::Result<()> {
+        gst::init()?;
+        let pipeline = gst::parse::launch(&format!(
+            "videotestsrc num-buffers=600 ! video/x-raw,width=64,height=36,framerate=60/1 \
+             ! {BACKLOG} ! identity sleep-time=2000 ! appsink name=encoder sync=false"
+        ))?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| eyre::eyre!("not a pipeline"))?;
+        let encoder = element(&pipeline, "encoder")?
+            .downcast::<gst_app::AppSink>()
+            .map_err(|_| eyre::eyre!("not an appsink"))?;
+        pipeline.set_state(gst::State::Playing)?;
+        let mut last = None;
+        while let Ok(sample) = encoder.pull_sample() {
+            last = sample.buffer().and_then(gst::BufferRef::pts);
+        }
+        pipeline.set_state(gst::State::Null)?;
+        let last = last.ok_or_eyre("no frame reached the encoder")?;
+        assert_eq!(last.mseconds(), 9_983);
         Ok(())
     }
 }
