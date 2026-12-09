@@ -1,28 +1,26 @@
-//! Silero voice activity detection through the whisper.cpp that Clipy links.
+//! Silero voice activity detection, through the whisper.cpp the built-in engine runs on.
 //!
 //! The built-in engine gets only the speech Silero finds, with everything else muted, so Whisper
-//! does not invent text in a take's noise and the engine's own silence gate skips the rest.
+//! does not invent text in a take's noise.
 
 use std::ffi::CString;
 use std::ops::Range;
 use std::os::raw::c_int;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::ptr::NonNull;
-use std::time::Duration;
 
-use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
-use sha2::{Digest as _, Sha256};
+use color_eyre::eyre::{self, OptionExt as _};
 use whisper_rs_sys as whisper;
 
-/// Silero v6.2.0 as whisper.cpp loads it, from `ggml-org/whisper-vad` at a pinned commit.
-const MODEL_URL: &str = "https://huggingface.co/ggml-org/whisper-vad/resolve/\
-                         9ffd54a1e1ee413ddf265af9913beaf518d1639b/ggml-silero-v6.2.0.bin";
-const MODEL_FILE: &str = "ggml-silero-v6.2.0.bin";
-const MODEL_SHA256: &str = "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987";
+use super::download::Pinned;
 
-/// How long fetching the model may take; without it, the take is transcribed unmuted.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+/// Silero v6.2.0 as whisper.cpp loads it, from `ggml-org/whisper-vad` at a pinned commit.
+pub const MODEL: Pinned = Pinned {
+    url: "https://huggingface.co/ggml-org/whisper-vad/resolve/\
+          9ffd54a1e1ee413ddf265af9913beaf518d1639b/ggml-silero-v6.2.0.bin",
+    path: "ggml-silero-v6.2.0.bin",
+    sha256: "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987",
+};
 
 /// Samples whisper.cpp may add to the audio's length, rounding it to Silero's windows and
 /// padding the speech it finds, which the length it is given must leave room for in a C `int`.
@@ -30,57 +28,6 @@ const HEADROOM: usize = 16_000;
 
 /// Samples in one centisecond of 16 kHz audio, the unit whisper.cpp gives speech times in.
 const SAMPLES_PER_CENTISECOND: f32 = 160.0;
-
-/// The Silero model in `models`, downloaded and checked the first time it is needed.
-///
-/// # Errors
-///
-/// Returns an error when the model is missing and cannot be downloaded, or does not match its
-/// checksum.
-pub async fn model(models: &Path) -> eyre::Result<PathBuf> {
-    let path = models.join(MODEL_FILE);
-    if let Ok(bytes) = tokio::fs::read(&path).await {
-        if checksum(&bytes) == MODEL_SHA256 {
-            return Ok(path);
-        }
-        tracing::warn!(path = %path.display(), "the speech detection model is damaged");
-    }
-    tracing::info!("downloading the speech detection model once");
-    let http = reqwest::Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(DOWNLOAD_TIMEOUT)
-        .build()?;
-    let bytes = http
-        .get(MODEL_URL)
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .wrap_err_with(|| format!("failed to download {MODEL_URL}"))?
-        .bytes()
-        .await
-        .wrap_err_with(|| format!("failed to download {MODEL_URL}"))?;
-    let digest = checksum(&bytes);
-    eyre::ensure!(
-        digest == MODEL_SHA256,
-        "{MODEL_URL} has the checksum {digest}, not {MODEL_SHA256}"
-    );
-    // Written beside the model under a name of this process's own and renamed, so the model
-    // file is always whole, even while another recovery downloads it too.
-    tokio::fs::create_dir_all(models).await?;
-    let partial = models.join(format!("{MODEL_FILE}.{}.partial", std::process::id()));
-    tokio::fs::write(&partial, &bytes)
-        .await
-        .wrap_err_with(|| format!("failed to write {}", partial.display()))?;
-    tokio::fs::rename(&partial, &path)
-        .await
-        .wrap_err_with(|| format!("failed to move the model to {}", path.display()))?;
-    Ok(path)
-}
-
-/// The SHA-256 of `bytes`, in lowercase hex.
-fn checksum(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
 
 /// Silero on whisper.cpp's CPU backend.
 pub struct Detector {

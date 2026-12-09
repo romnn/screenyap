@@ -1,6 +1,6 @@
 # 31. The built-in engine hears only the speech, at a normal level
 
-**Status:** accepted · **Date:** 2026-12-07 · **Amends:** the built-in engine in [ADR 8](0008-transcribe-through-an-endpoint-and-fall-back-to-local-whisper-only-when-unreachable.md)
+**Status:** accepted; amended by [ADR 33](0033-the-built-in-engine-runs-whisper-cpp-itself-with-the-configured-language-and-vocabulary.md), which runs whisper.cpp itself, so Silero no longer goes through Clipy's · **Date:** 2026-12-07 · **Amends:** the built-in engine in [ADR 8](0008-transcribe-through-an-endpoint-and-fall-back-to-local-whisper-only-when-unreachable.md)
 
 ## Context
 

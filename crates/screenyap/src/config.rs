@@ -65,6 +65,11 @@ pub struct TranscriptionConfig {
     pub api_key_env: Option<String>,
     /// The built-in engine's model, used when the endpoint keeps failing.
     pub local_model: String,
+    /// The language spoken, as an ISO 639-1 code such as `en`; detected when unset.
+    pub language: Option<String>,
+    /// Terms the speech uses that a transcriber may not know, such as product names, so they
+    /// are written as listed.
+    pub vocabulary: Vec<String>,
 }
 
 impl Default for TranscriptionConfig {
@@ -74,6 +79,8 @@ impl Default for TranscriptionConfig {
             model: "whisper-1".to_owned(),
             api_key_env: None,
             local_model: "whisper-small".to_owned(),
+            language: None,
+            vocabulary: Vec::new(),
         }
     }
 }

@@ -5,8 +5,8 @@ use std::time::Duration;
 use color_eyre::eyre::{self, WrapErr as _};
 use reqwest::multipart::{Form, Part};
 
-use super::Segment;
 use super::audio::{SAMPLE_RATE, Speech, wav};
+use super::{Hints, Segment};
 
 /// The longest audio sent in one request.
 ///
@@ -26,6 +26,7 @@ pub struct Endpoint {
     base_url: String,
     model: String,
     api_key: Option<String>,
+    hints: Hints,
     http: reqwest::Client,
 }
 
@@ -81,13 +82,18 @@ struct SegmentJson {
 }
 
 impl Endpoint {
-    /// An endpoint at `base_url`, the API root ending in `/v1`.
+    /// An endpoint at `base_url`, the API root ending in `/v1`, asked with `hints`.
     ///
     /// # Errors
     ///
     /// Returns an error when `base_url` is not an HTTP URL with a host, or the HTTP client
     /// cannot be built.
-    pub fn new(base_url: &str, model: &str, api_key: Option<String>) -> eyre::Result<Self> {
+    pub fn new(
+        base_url: &str,
+        model: &str,
+        api_key: Option<String>,
+        hints: Hints,
+    ) -> eyre::Result<Self> {
         let url = reqwest::Url::parse(base_url)
             .wrap_err_with(|| format!("the transcription endpoint {base_url:?} is not a URL"))?;
         eyre::ensure!(
@@ -110,6 +116,7 @@ impl Endpoint {
             base_url: base_url.trim_end_matches('/').to_owned(),
             model: model.to_owned(),
             api_key,
+            hints,
             http,
         })
     }
@@ -162,11 +169,17 @@ impl Endpoint {
                 url: url.clone(),
                 source,
             })?;
-        let form = Form::new()
+        let mut form = Form::new()
             .part("file", file)
             .text("model", self.model.clone())
             .text("response_format", "verbose_json")
             .text("timestamp_granularities[]", "segment");
+        if let Some(language) = &self.hints.language {
+            form = form.text("language", language.clone());
+        }
+        if let Some(prompt) = self.hints.prompt(self.hints.vocabulary.len()) {
+            form = form.text("prompt", prompt);
+        }
         let mut request = self.http.post(&url).multipart(form);
         if let Some(key) = &self.api_key {
             request = request.bearer_auth(key);
@@ -228,18 +241,67 @@ mod tests {
         vec![0.0; 1600]
     }
 
+    /// The configured language and vocabulary reach the endpoint as `language` and `prompt`.
+    #[tokio::test]
+    async fn the_hints_are_sent_with_the_audio() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            // Reads until the multipart body's closing boundary.
+            while !request.ends_with(b"--\r\n") {
+                let read = stream.read(&mut buffer).unwrap();
+                request.extend_from_slice(&buffer[..read]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"text\":\"\"}")
+                .unwrap();
+            String::from_utf8_lossy(&request).into_owned()
+        });
+        let hints = Hints {
+            language: Some("en".to_owned()),
+            vocabulary: vec!["Eckdaten".to_owned(), "Claude Code".to_owned()],
+        };
+        let endpoint = Endpoint::new(
+            &format!("http://127.0.0.1:{port}/v1"),
+            "whisper-1",
+            None,
+            hints,
+        )
+        .unwrap();
+
+        endpoint.request(&silence()).await.unwrap();
+
+        let request = received.join().unwrap();
+        assert!(
+            request.contains("name=\"language\"\r\n\r\nen\r\n"),
+            "{request}"
+        );
+        assert!(
+            request.contains("name=\"prompt\"\r\n\r\nEckdaten, Claude Code.\r\n"),
+            "{request}"
+        );
+    }
+
     #[test]
     fn only_http_endpoints_are_accepted() {
-        assert!(Endpoint::new("ftp://localhost/v1", "whisper-1", None).is_err());
-        assert!(Endpoint::new("https://localhost/v1", "whisper-1", None).is_ok());
+        assert!(Endpoint::new("ftp://localhost/v1", "whisper-1", None, Hints::default()).is_err());
+        assert!(Endpoint::new("https://localhost/v1", "whisper-1", None, Hints::default()).is_ok());
     }
 
     #[tokio::test]
     async fn a_connection_closed_during_tls_is_a_failure() {
         // The server accepts and hangs up before the handshake ends.
         let port = serve_once(b"");
-        let endpoint =
-            Endpoint::new(&format!("https://127.0.0.1:{port}/v1"), "whisper-1", None).unwrap();
+        let endpoint = Endpoint::new(
+            &format!("https://127.0.0.1:{port}/v1"),
+            "whisper-1",
+            None,
+            Hints::default(),
+        )
+        .unwrap();
         let err = endpoint.request(&silence()).await.err().unwrap();
         assert!(matches!(err, EndpointError::Request { .. }), "{err:?}");
     }
@@ -248,8 +310,13 @@ mod tests {
     async fn a_failed_tls_handshake_is_a_failure() {
         // Plain HTTP where TLS is expected.
         let port = serve_once(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
-        let endpoint =
-            Endpoint::new(&format!("https://127.0.0.1:{port}/v1"), "whisper-1", None).unwrap();
+        let endpoint = Endpoint::new(
+            &format!("https://127.0.0.1:{port}/v1"),
+            "whisper-1",
+            None,
+            Hints::default(),
+        )
+        .unwrap();
         let err = endpoint.request(&silence()).await.err().unwrap();
         assert!(matches!(err, EndpointError::Request { .. }), "{err:?}");
     }
@@ -259,8 +326,13 @@ mod tests {
         let port = serve_once(
             b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:9/v1\r\nContent-Length: 0\r\n\r\n",
         );
-        let endpoint =
-            Endpoint::new(&format!("http://127.0.0.1:{port}/v1"), "whisper-1", None).unwrap();
+        let endpoint = Endpoint::new(
+            &format!("http://127.0.0.1:{port}/v1"),
+            "whisper-1",
+            None,
+            Hints::default(),
+        )
+        .unwrap();
         let err = endpoint.request(&silence()).await.err().unwrap();
         assert!(
             matches!(err, EndpointError::Status { status, .. } if status == reqwest::StatusCode::TEMPORARY_REDIRECT),
@@ -277,22 +349,37 @@ mod tests {
         let port = serve_once(
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 22\r\n\r\n{\"text\":\"hello there\"}",
         );
-        let endpoint =
-            Endpoint::new(&format!("http://127.0.0.1:{port}/v1"), "whisper-1", None).unwrap();
+        let endpoint = Endpoint::new(
+            &format!("http://127.0.0.1:{port}/v1"),
+            "whisper-1",
+            None,
+            Hints::default(),
+        )
+        .unwrap();
         let err = endpoint.transcribe(&speech).await.err().unwrap();
         assert!(matches!(err, EndpointError::NoTimestamps { .. }), "{err:?}");
 
         let port = serve_once(
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 36\r\n\r\n{\"text\":\"hello there\",\"segments\":[]}",
         );
-        let endpoint =
-            Endpoint::new(&format!("http://127.0.0.1:{port}/v1"), "whisper-1", None).unwrap();
+        let endpoint = Endpoint::new(
+            &format!("http://127.0.0.1:{port}/v1"),
+            "whisper-1",
+            None,
+            Hints::default(),
+        )
+        .unwrap();
         let err = endpoint.transcribe(&speech).await.err().unwrap();
         assert!(matches!(err, EndpointError::NoTimestamps { .. }), "{err:?}");
 
         let port = serve_once(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"text\":\"\"}");
-        let endpoint =
-            Endpoint::new(&format!("http://127.0.0.1:{port}/v1"), "whisper-1", None).unwrap();
+        let endpoint = Endpoint::new(
+            &format!("http://127.0.0.1:{port}/v1"),
+            "whisper-1",
+            None,
+            Hints::default(),
+        )
+        .unwrap();
         assert_eq!(endpoint.transcribe(&speech).await.unwrap(), Vec::new());
     }
 }

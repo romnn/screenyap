@@ -200,6 +200,13 @@ model = "whisper-1"
 # ~/.cache/screenyap/models.
 local_model = "whisper-small"
 
+# The language spoken, as a two-letter code; detected when unset.
+# language = "en"
+
+# Terms the speech uses that a transcriber may not know, such as product names, so they
+# are written as listed. Both the endpoint and the built-in engine are given them.
+# vocabulary = ["Eckdaten", "Claude Code"]
+
 [linux]
 # How `screenyap setup` lets screenyap read the keyboard; --keyboard-access overrides it.
 # "udev-rule" works at once, at this computer only.
