@@ -725,7 +725,7 @@ mod tests {
 
             assert!(holds_video(&video), "{encoder:?}");
             let wanted = [Duration::from_millis(500), Duration::from_millis(1_500)];
-            let frames = crate::platform::read_frames(&video, &wanted, 640)?;
+            let frames = crate::platform::read_frames(&video, &wanted, |frame| frame)?;
             let at: Vec<Duration> = frames.iter().map(|frame| frame.at).collect();
             assert_eq!(at, wanted, "{encoder:?}");
         }
