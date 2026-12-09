@@ -1,15 +1,12 @@
 //! Frames read back from a finished recording's video, through GStreamer.
 
-use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 
 use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app::AppSink;
-use parking_lot::Mutex;
 
 use crate::video::Frame;
 
@@ -21,9 +18,8 @@ const POLL: gst::ClockTime = gst::ClockTime::from_seconds(1);
 /// A busy machine that decodes slowly still makes progress, so this never cuts it short.
 const STALL: gst::ClockTime = gst::ClockTime::from_seconds(30);
 
-/// How many frames sent to the decoder the reader remembers the times of, more than a seek's
-/// keyframe interval holds before the frame it wants.
-const FRAMES_REMEMBERED: usize = 1024;
+/// The tag that carries a frame's time in the video through the decoder.
+const FRAME_TIME: &str = "timestamp/x-screenyap-frame";
 
 /// A wanted time further than this after the last decoded frame is sought to, not decoded to.
 const SEEK_GAP: Duration = Duration::from_secs(2);
@@ -65,7 +61,7 @@ pub fn read_frames<T>(
         "location",
         video.to_str().ok_or_eyre("the video's path is not UTF-8")?,
     );
-    keep_frame_times(&pipeline)?;
+    tag_frame_times(&pipeline)?;
     let sink = pipeline
         .by_name("sink")
         .and_then(|sink| sink.downcast::<AppSink>().ok())
@@ -91,21 +87,25 @@ fn read<T>(
     // Where the reader is: the frame on screen, and a frame decoded past a wanted time that the
     // next wanted time may need.
     let mut shown: Option<(gst::Sample, Duration)> = None;
+    // Where the last seek started the segment, which the decoder cuts a frame on screen down to.
+    let mut sought = None;
     let mut ahead: Option<(gst::Sample, Duration)> = None;
     for &time in times {
         let decoded = ahead.as_ref().or(shown.as_ref()).map(|(_, at)| *at);
         if decoded.is_none_or(|decoded| time > decoded + SEEK_GAP) {
             let early = time.saturating_sub(half_frame * 2);
+            let target = gst::ClockTime::from_nseconds(u64::try_from(early.as_nanos())?);
             pipeline
                 .seek_simple(
                     gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT | gst::SeekFlags::SNAP_BEFORE,
-                    gst::ClockTime::from_nseconds(u64::try_from(early.as_nanos())?),
+                    target,
                 )
                 .wrap_err("failed to seek in the video")?;
             settle(pipeline)?;
             pipeline.set_state(gst::State::Playing)?;
             shown = None;
             ahead = None;
+            sought = Some(target);
         }
         loop {
             let (sample, at) = if let Some(ahead) = ahead.take() {
@@ -114,7 +114,7 @@ fn read<T>(
                 let Some(sample) = next_sample(pipeline, sink)? else {
                     return Ok(frames);
                 };
-                let Some(at) = sample.buffer().and_then(gst::BufferRef::pts) else {
+                let Some(at) = sample.buffer().and_then(|buffer| own_time(buffer, sought)) else {
                     continue;
                 };
                 (sample, Duration::from_nanos(at.nseconds()))
@@ -141,64 +141,47 @@ fn read<T>(
     Ok(frames)
 }
 
-/// Gives every decoded frame back the time it has in the video.
-///
-/// A seek into a fragmented MP4 starts its segment at the time asked for, and the demuxer sends
-/// the frames from the keyframe before it.
-/// The decoder drops the frames that end before the segment and cuts the one still on screen at
-/// its start down to it, stamping that frame with the seek's time; a frame from before a stretch
-/// the encoder dropped would pass for one inside it.
-/// The cut keeps where the frame ends, so the frame's own time is the one the demuxer gave the
-/// frame that ends there.
-fn keep_frame_times(pipeline: &gst::Pipeline) -> eyre::Result<()> {
+/// Tags every frame sent to the decoder with its time in the video, which the decoder passes on
+/// with the decoded frame; [`own_time`] reads it back.
+fn tag_frame_times(pipeline: &gst::Pipeline) -> eyre::Result<()> {
     let decoder = pipeline
         .by_name("decoder")
         .ok_or_eyre("the frame reader has no decoder")?;
-    let pad = |name| {
-        decoder
-            .static_pad(name)
-            .ok_or_eyre("the decoder has no such pad")
-    };
-    // Where each frame sent to the decoder ends, and where it starts; a seek sends a few dozen.
-    let starts = Arc::new(Mutex::new(
-        VecDeque::<(gst::ClockTime, gst::ClockTime)>::new(),
-    ));
-    let sent = Arc::clone(&starts);
-    pad("sink")?.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-        if let Some(buffer) = info.buffer()
-            && let (Some(start), Some(length)) = (buffer.pts(), buffer.duration())
+    let input = decoder
+        .static_pad("sink")
+        .ok_or_eyre("the decoder has no input")?;
+    let reference = gst::Caps::new_empty_simple(FRAME_TIME);
+    input.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        if let Some(buffer) = info.buffer_mut()
+            && let Some(pts) = buffer.pts()
         {
-            let mut sent = sent.lock();
-            if sent.len() == FRAMES_REMEMBERED {
-                sent.pop_front();
-            }
-            sent.push_back((start + length, start));
-        }
-        gst::PadProbeReturn::Ok
-    });
-    pad("src")?.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-        let Some((start, end)) = info
-            .buffer()
-            .and_then(|buffer| Some((buffer.pts()?, buffer.pts()? + buffer.duration()?)))
-        else {
-            return gst::PadProbeReturn::Ok;
-        };
-        let own = starts
-            .lock()
-            .iter()
-            .find(|(sent_end, _)| *sent_end == end)
-            .map(|(_, own)| *own);
-        if let Some(own) = own
-            && own < start
-            && let Some(buffer) = info.buffer_mut()
-        {
-            let buffer = buffer.make_mut();
-            buffer.set_pts(own);
-            buffer.set_duration(end - own);
+            gst::ReferenceTimestampMeta::add(buffer.make_mut(), &reference, pts, None);
         }
         gst::PadProbeReturn::Ok
     });
     Ok(())
+}
+
+/// A decoded frame's time in the video.
+///
+/// A seek into a fragmented MP4 starts its segment at the time asked for, `sought`, and the
+/// decoder cuts the frame still on screen then down to it, stamping it with that time; a frame
+/// from before a stretch the encoder dropped would pass for one inside it.
+/// Such a frame gets back the time it was tagged with.
+fn own_time(buffer: &gst::BufferRef, sought: Option<gst::ClockTime>) -> Option<gst::ClockTime> {
+    let pts = buffer.pts()?;
+    if sought != Some(pts) {
+        return Some(pts);
+    }
+    let tagged = buffer
+        .iter_meta::<gst::ReferenceTimestampMeta>()
+        .find(|meta| {
+            meta.reference()
+                .structure(0)
+                .is_some_and(|tag| tag.name() == FRAME_TIME)
+        })
+        .map(|meta| meta.timestamp());
+    Some(tagged.map_or(pts, |tagged| tagged.min(pts)))
 }
 
 /// Waits for the pipeline to finish changing state, as long as it keeps at it.
