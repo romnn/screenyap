@@ -16,6 +16,9 @@ use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 
 use super::FOLDER_NAME;
+
+/// Where the document is written before it is renamed into place, hidden beside it.
+const PARTIAL_DOCUMENT_FILE: &str = ".recording.arec.partial";
 use crate::arec::{self, Evidence, Recording, VideoInfo};
 use crate::platform::FRAMES_PER_SECOND;
 use crate::transcribe::Transcriber;
@@ -68,7 +71,7 @@ impl Claim {
 /// exists.
 pub(super) async fn publish(
     folder: &Path,
-    _claim: &Claim,
+    claim: &Claim,
     created: jiff::Timestamp,
     evidence: impl Future<Output = Evidence>,
     transcriber: &Transcriber,
@@ -92,7 +95,7 @@ pub(super) async fn publish(
         evidence,
     }
     .render();
-    write_new(&folder.join(arec::DOCUMENT_FILE), &document)
+    write_new(folder, &document, claim)
 }
 
 /// Finishes the folder of a take that stopped without a `recording.arec`, from its video alone.
@@ -143,21 +146,28 @@ fn started(folder: &Path) -> eyre::Result<jiff::Timestamp> {
     jiff::Timestamp::try_from(made).wrap_err("the folder's time is out of range")
 }
 
-/// Creates `path` with `contents`, and fails rather than replace an existing file.
-fn write_new(path: &Path, contents: &str) -> eyre::Result<()> {
-    let mut file = match File::create_new(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            eyre::bail!("{} already exists; it was left as it is", path.display())
-        }
-        Err(err) => {
-            return Err(err).wrap_err_with(|| format!("failed to create {}", path.display()));
-        }
-    };
-    if let Err(err) = file.write_all(contents.as_bytes()) {
-        // A document cut short, by a full disk say, would keep the next attempt from writing one.
-        if let Err(err) = std::fs::remove_file(path) {
-            tracing::warn!(?err, path = %path.display(), "failed to remove a partial document");
+/// Writes `contents` as the `recording.arec` of `folder`, whole or not at all, and fails rather
+/// than replace one.
+///
+/// The document is written beside it under another name, synced, and only then renamed into
+/// place, so a crash or a full disk leaves no document for `recover` to refuse.
+/// The `claim` on the folder is what makes checking for a document and renaming safe: no other
+/// process writes one meanwhile.
+fn write_new(folder: &Path, contents: &str, _claim: &Claim) -> eyre::Result<()> {
+    let path = folder.join(arec::DOCUMENT_FILE);
+    if path.exists() {
+        eyre::bail!("{} already exists; it was left as it is", path.display());
+    }
+    let partial = folder.join(PARTIAL_DOCUMENT_FILE);
+    let written = File::create(&partial)
+        .and_then(|mut file| {
+            file.write_all(contents.as_bytes())
+                .and_then(|()| file.sync_all())
+        })
+        .and_then(|()| std::fs::rename(&partial, &path));
+    if let Err(err) = written {
+        if let Err(err) = std::fs::remove_file(&partial) {
+            tracing::warn!(?err, path = %partial.display(), "failed to remove a partial document");
         }
         return Err(err).wrap_err_with(|| format!("failed to write {}", path.display()));
     }
@@ -283,12 +293,16 @@ mod tests {
         let folder =
             std::env::temp_dir().join(format!("screenyap-write-new-{}", std::process::id()));
         std::fs::create_dir_all(&folder)?;
+        std::fs::write(folder.join(arec::VIDEO_FILE), "")?;
+        let claim = Claim::take(&folder)?;
+        // A partial document left by a crash is written over.
+        std::fs::write(folder.join(PARTIAL_DOCUMENT_FILE), "cut sh")?;
+        write_new(&folder, "first", &claim)?;
+        assert!(write_new(&folder, "second", &claim).is_err());
         let path = folder.join(arec::DOCUMENT_FILE);
-        write_new(&path, "first")?;
-        assert!(write_new(&path, "second").is_err());
         assert_eq!(std::fs::read_to_string(&path)?, "first");
-        // Nothing but the document is left behind.
-        assert_eq!(std::fs::read_dir(&folder)?.count(), 1);
+        // Nothing but the video and the document is left behind.
+        assert_eq!(std::fs::read_dir(&folder)?.count(), 2);
         std::fs::remove_dir_all(&folder)?;
         Ok(())
     }
