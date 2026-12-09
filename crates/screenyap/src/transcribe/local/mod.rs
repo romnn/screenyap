@@ -93,21 +93,8 @@ fn transcribe_blocking(
         offset,
     } in pieces
     {
-        // Without speech detection, all of the piece counts as speech.
-        let speech = detector
-            .as_mut()
-            .and_then(|detector| {
-                detector
-                    .speech(&samples)
-                    .inspect_err(|err| {
-                        tracing::warn!(
-                            ?err,
-                            "speech detection failed; transcribing all of the piece"
-                        );
-                    })
-                    .ok()
-            })
-            .unwrap_or_else(|| std::iter::once(0..samples.len()).collect());
+        let detected = detector.as_mut().map(|detector| detector.speech(&samples));
+        let speech = to_transcribe(detected, samples.len());
         if speech.is_empty() {
             // Whisper writes text into noise raised to the level of speech.
             tracing::debug!(at = ?offset, "no speech detected in a piece of audio");
@@ -130,6 +117,25 @@ fn transcribe_blocking(
         engine: format!("built-in whisper.cpp ({})", whisper::MODEL_NAME),
         segments,
     })
+}
+
+/// The stretches of a piece of `len` samples to transcribe: the speech detection `detected`,
+/// none when it found none, or all of the piece when there was no detection or it failed.
+fn to_transcribe(
+    detected: Option<eyre::Result<Vec<Range<usize>>>>,
+    len: usize,
+) -> Vec<Range<usize>> {
+    match detected {
+        Some(Ok(speech)) => speech,
+        Some(Err(err)) => {
+            tracing::warn!(
+                ?err,
+                "speech detection failed; transcribing all of the piece"
+            );
+            std::iter::once(0..len).collect()
+        }
+        None => std::iter::once(0..len).collect(),
+    }
 }
 
 /// The slices of a piece of `len` samples whisper decodes, each at most [`LONGEST_SLICE`] long.
@@ -207,6 +213,24 @@ mod tests {
         for (sample, expected) in samples.iter().zip(&expected) {
             assert!((sample - expected).abs() < 1e-6, "{samples:?}");
         }
+    }
+
+    /// A piece in which detection found no speech is not transcribed, while a piece detection
+    /// could not judge is transcribed whole.
+    #[test]
+    fn only_a_piece_detection_heard_nothing_in_is_left_out() {
+        let speech = std::iter::once(10..20).collect::<Vec<_>>();
+        let whole = std::iter::once(0..100).collect::<Vec<_>>();
+        assert_eq!(
+            to_transcribe(Some(Ok(Vec::new())), 100),
+            Vec::<Range<usize>>::new()
+        );
+        assert_eq!(to_transcribe(Some(Ok(speech.clone())), 100), speech);
+        assert_eq!(to_transcribe(None, 100), whole);
+        assert_eq!(
+            to_transcribe(Some(Err(eyre::eyre!("inference failed"))), 100),
+            whole
+        );
     }
 
     /// Stretches of speech share a slice while it stays within one window, and a new slice
