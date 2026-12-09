@@ -292,13 +292,13 @@ impl Capture {
             let recorder = Arc::clone(&recorder);
             move || recorder.finish(stopped, done)
         });
-        finished
+        let end = finished
             .await
             .map_err(|_| eyre::eyre!("the capture queue dropped the file"))??;
-        // The same end the writer was given.
-        let end = recorder.timing.kept_until(stopped);
         Ok(CaptureSummary {
-            duration: recorder.timing.file_position(end).unwrap_or_default(),
+            duration: end
+                .and_then(|end| recorder.timing.file_position(end))
+                .unwrap_or_default(),
         })
     }
 }
@@ -635,7 +635,9 @@ impl Recorder {
         unsafe_code,
         reason = "ending a session and finishing a writer are FFI calls objc2 marks unsafe"
     )]
-    fn finish(&self, stopped: u64, done: oneshot::Sender<eyre::Result<()>>) {
+    /// Finishes the file and answers `done` with the time the writer's session ends at, which
+    /// the summary reports; `None` for a file without a frame.
+    fn finish(&self, stopped: u64, done: oneshot::Sender<eyre::Result<Option<u64>>>) {
         // The file ends at the stop, or at the start of the cut the stop is in.
         let kept = self.timing.kept_until(stopped);
         let mut guard = self.writing.lock();
@@ -657,13 +659,10 @@ impl Recorder {
         };
         drop(guard);
         // The file ends where the timeline does, with the audio taken before it, even when the
-        // last frame came earlier or would show past it.
-        let end = writing
-            .last
-            .as_ref()
-            .map(|(_, at)| kept.max(*at))
-            .and_then(cm_time);
-        if let Some(end) = end {
+        // last frame came earlier; a frame stamped up to a millisecond later, on the frames'
+        // grid, moves it on to that frame.
+        let end_at = writing.last.as_ref().map(|(_, at)| kept.max(*at));
+        if let Some(end) = end_at.and_then(cm_time) {
             // SAFETY: the session started, and `end` is past every sample's time.
             unsafe { writing.writer.endSessionAtSourceTime(end) };
         }
@@ -673,7 +672,7 @@ impl Recorder {
         let handler = RcBlock::new(move || {
             // SAFETY: reading the writer's status and error has no preconditions.
             let result = if unsafe { finished.status() } == AVAssetWriterStatus::Completed {
-                Ok(())
+                Ok(end_at)
             } else {
                 Err(eyre::eyre!(
                     "failed to finish the video: {}",
