@@ -126,9 +126,11 @@ It runs on:
     ├── recording.mp4            the video with your voice, drawings included
     └── frames/
         ├── 000000001876.png             the still for the rectangle
-        ├── 000000001850-strip.png       the frames around it
+        ├── 000000001850-1-crop.png      the still, around the rectangle
+        ├── 000000001850-1-strip.png     the frames around it, before and after
         ├── 000000003793.png             the still for the pen stroke
-        └── 000000003760-strip.png       the frames around it
+        ├── 000000003760-2-crop.png      the still, around the pen stroke
+        └── 000000003760-2-strip.png     the frames around it, before and after
     ```
 
 5. Paste it to your agent:
@@ -138,7 +140,7 @@ It runs on:
     ```
 
 `recording.arec` is a Markdown file that tells the agent how to read the folder.
-Each drawing is a moment with its time, its place on the screen, its still, a strip of the frames around it, and what you said while you drew it.
+Each drawing is a moment with its time, its place on the screen, its still and the still's crop around the drawing, a strip of the frames around it, and what you said while you drew it.
 
 If a take fails while it stops and its folder has no `recording.arec`, `screenyap recover <FOLDER>` transcribes its video and writes one.
 
