@@ -1,6 +1,5 @@
 //! Frames read back from a finished recording's video, through GStreamer.
 
-use std::ops::Range;
 use std::path::Path;
 use std::time::Duration;
 
@@ -9,7 +8,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app::AppSink;
 
-use crate::video::{Frame, VideoSize};
+use crate::video::Frame;
 
 /// How long a wait for the next decoded frame lasts before the bus is checked for an error.
 const POLL: gst::ClockTime = gst::ClockTime::from_seconds(1);
@@ -22,8 +21,11 @@ const STALL: gst::ClockTime = gst::ClockTime::from_seconds(30);
 /// A wanted time further than this after the last decoded frame is sought to, not decoded to.
 const SEEK_GAP: Duration = Duration::from_secs(2);
 
-/// The frames of `video` at `times`, which are in order, each scaled so its long edge is at
-/// most `long_edge`; a time past the end of the video gets no frame.
+/// The frames of `video` at `times`, which are in order, each as `each` makes it of the decoded
+/// frame; a time past the end of the video gets no frame.
+///
+/// Only what `each` returns is kept, so a reader that wants a small part of each frame never
+/// holds several whole ones.
 ///
 /// Each seek goes to the keyframe before a wanted time and decodes on from there, so every
 /// frame keeps its own time; wanted times close together share one decode.
@@ -31,7 +33,11 @@ const SEEK_GAP: Duration = Duration::from_secs(2);
 /// # Errors
 ///
 /// Returns an error when the video cannot be opened or decoded.
-pub fn read_frames(video: &Path, times: &[Duration], long_edge: u32) -> eyre::Result<Vec<Frame>> {
+pub fn read_frames(
+    video: &Path,
+    times: &[Duration],
+    each: impl FnMut(Frame) -> Frame,
+) -> eyre::Result<Vec<Frame>> {
     if times.is_empty() {
         return Ok(Vec::new());
     }
@@ -56,7 +62,7 @@ pub fn read_frames(video: &Path, times: &[Duration], long_edge: u32) -> eyre::Re
         .by_name("sink")
         .and_then(|sink| sink.downcast::<AppSink>().ok())
         .ok_or_eyre("the frame reader has no sink")?;
-    let frames = read(&pipeline, &sink, times, long_edge);
+    let frames = read(&pipeline, &sink, times, each);
     pipeline
         .set_state(gst::State::Null)
         .wrap_err("failed to stop the frame reader")?;
@@ -67,7 +73,7 @@ fn read(
     pipeline: &gst::Pipeline,
     sink: &AppSink,
     times: &[Duration],
-    long_edge: u32,
+    mut each: impl FnMut(Frame) -> Frame,
 ) -> eyre::Result<Vec<Frame>> {
     pipeline.set_state(gst::State::Paused)?;
     settle(pipeline)?;
@@ -114,11 +120,11 @@ fn read(
             if at > time + half_frame
                 && let Some((before, before_at)) = shown.take()
             {
-                frames.push(shrink(&frame(&before, before_at)?, long_edge));
+                frames.push(each(frame(&before, before_at)?));
                 shown = Some((before, before_at));
                 ahead = Some((sample, at));
             } else {
-                frames.push(shrink(&frame(&sample, at)?, long_edge));
+                frames.push(each(frame(&sample, at)?));
                 shown = Some((sample, at));
             }
             break;
@@ -201,73 +207,4 @@ fn frame(sample: &gst::Sample, at: Duration) -> eyre::Result<Frame> {
         stride: usize::try_from(width)? * 4,
         pixels: Box::new(pixels),
     })
-}
-
-/// `frame` scaled down so its long edge is at most `long_edge`, each pixel the average of the
-/// pixels it covers.
-fn shrink(frame: &Frame, long_edge: u32) -> Frame {
-    let size = VideoSize::fit(frame.width, frame.height, long_edge);
-    let (width, height) = (size.width.min(frame.width), size.height.min(frame.height));
-    let mut pixels = Vec::new();
-    for y in 0..height {
-        let rows = span(y, height, frame.height);
-        for x in 0..width {
-            let columns = span(x, width, frame.width);
-            let (mut blue, mut green, mut red, mut count) = (0_u32, 0_u32, 0_u32, 0_u32);
-            for row in rows.clone() {
-                for column in columns.clone() {
-                    if let Some(color) = frame.pixel(column, row) {
-                        blue += u32::from(color.blue);
-                        green += u32::from(color.green);
-                        red += u32::from(color.red);
-                        count += 1;
-                    }
-                }
-            }
-            let average =
-                |total: u32| u8::try_from(total.checked_div(count).unwrap_or(0)).unwrap_or(u8::MAX);
-            pixels.extend([average(blue), average(green), average(red), 0]);
-        }
-    }
-    Frame {
-        at: frame.at,
-        width,
-        height,
-        stride: usize::try_from(width).unwrap_or(0) * 4,
-        pixels: Box::new(pixels),
-    }
-}
-
-/// The source pixels that pixel `index` of `scaled` covers, out of `original`.
-fn span(index: u32, scaled: u32, original: u32) -> Range<u32> {
-    let start = u64::from(index) * u64::from(original) / u64::from(scaled);
-    let end = (u64::from(index) + 1) * u64::from(original) / u64::from(scaled);
-    let start = u32::try_from(start).unwrap_or(original);
-    let end = u32::try_from(end).unwrap_or(original).max(start + 1);
-    start..end
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A frame shrunk to half its size averages each two-by-two block.
-    #[test]
-    fn shrinking_averages_the_pixels_each_one_covers() {
-        let mut pixels = vec![0_u8; 4 * 4 * 2];
-        // The top-left block is half white, the top-right black.
-        pixels[0..4].copy_from_slice(&[200, 200, 200, 0]);
-        pixels[16..20].copy_from_slice(&[200, 200, 200, 0]);
-        let frame = Frame {
-            at: Duration::ZERO,
-            width: 4,
-            height: 2,
-            stride: 16,
-            pixels: Box::new(pixels),
-        };
-        let small = shrink(&frame, 2);
-        assert_eq!((small.width, small.height), (2, 2));
-        assert_eq!(small.pixel(0, 0).map(|color| color.red), Some(100));
-        assert_eq!(small.pixel(1, 0).map(|color| color.red), Some(0));
-    }
 }

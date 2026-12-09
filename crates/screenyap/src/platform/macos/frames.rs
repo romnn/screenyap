@@ -16,23 +16,34 @@ use objc2_foundation::{NSString, NSURL};
 use super::clock;
 use crate::video::Frame;
 
-/// The frames of `video` at `times`, which are in order, each scaled so its long edge is at
-/// most `long_edge`; a time past the end of the video gets no frame.
+/// The frames of `video` at `times`, which are in order, each as `each` makes it of the decoded
+/// frame; a time past the end of the video gets no frame.
+///
+/// Only what `each` returns is kept, so a reader that wants a small part of each frame never
+/// holds several whole ones.
 ///
 /// # Errors
 ///
 /// Returns an error when the video's path is not UTF-8 or a decoded frame cannot be drawn.
-pub fn read_frames(video: &Path, times: &[Duration], long_edge: u32) -> eyre::Result<Vec<Frame>> {
+pub fn read_frames(
+    video: &Path,
+    times: &[Duration],
+    each: impl FnMut(Frame) -> Frame,
+) -> eyre::Result<Vec<Frame>> {
     // The reading runs on a blocking thread with no pool of its own, so the Objective-C objects
     // it makes are released here rather than piling up take after take.
-    autoreleasepool(|_| read(video, times, long_edge))
+    autoreleasepool(|_| read(video, times, each))
 }
 
 #[expect(
     unsafe_code,
     reason = "AVFoundation's image generator is reached through calls objc2 marks unsafe"
 )]
-fn read(video: &Path, times: &[Duration], long_edge: u32) -> eyre::Result<Vec<Frame>> {
+fn read(
+    video: &Path,
+    times: &[Duration],
+    mut each: impl FnMut(Frame) -> Frame,
+) -> eyre::Result<Vec<Frame>> {
     let path = video.to_str().ok_or_eyre("the video's path is not UTF-8")?;
     let url = NSURL::fileURLWithPath(&NSString::from_str(path));
     // SAFETY: the URL is a file URL and no options are passed.
@@ -42,8 +53,6 @@ fn read(video: &Path, times: &[Duration], long_edge: u32) -> eyre::Result<Vec<Fr
         let generator = AVAssetImageGenerator::assetImageGeneratorWithAsset(&asset);
         generator.setRequestedTimeToleranceBefore(kCMTimeZero);
         generator.setRequestedTimeToleranceAfter(kCMTimeZero);
-        let edge = f64::from(long_edge);
-        generator.setMaximumSize(CGSize::new(edge, edge));
         generator
     };
     let mut frames = Vec::with_capacity(times.len());
@@ -68,7 +77,7 @@ fn read(video: &Path, times: &[Duration], long_edge: u32) -> eyre::Result<Vec<Fr
         let at = clock::nanos(actual)
             .and_then(|nanos| u64::try_from(nanos).ok())
             .map_or(time, Duration::from_nanos);
-        frames.push(bitmap(&image, at)?);
+        frames.push(each(bitmap(&image, at)?));
     }
     Ok(frames)
 }

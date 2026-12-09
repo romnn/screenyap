@@ -1,6 +1,6 @@
 # 32. Each drawing gets a strip of the frames around it
 
-**Status:** accepted · **Date:** 2026-12-08 · **Amends:** the frames in [ADR 7](0007-write-each-recording-as-an-arec-folder-around-the-full-video.md)
+**Status:** accepted; amended by [ADR 34](0034-a-moment-is-framed-around-its-drawing.md), which frames the strip around its drawing before and after it · **Date:** 2026-12-08 · **Amends:** the frames in [ADR 7](0007-write-each-recording-as-an-arec-folder-around-the-full-video.md)
 
 ## Context
 

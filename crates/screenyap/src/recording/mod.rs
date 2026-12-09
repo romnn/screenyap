@@ -1,6 +1,5 @@
 //! One recording, from its start to its finished folder.
 
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -213,6 +212,7 @@ impl ActiveRecording {
             self.capture.frames(),
             self.cuts.subscribe(),
             samples,
+            bounds,
             finished,
             self.folder.join(FRAMES_DIR),
         ));
@@ -401,9 +401,13 @@ impl StoppedRecording {
         let evidence = async {
             let video = folder.join(arec::VIDEO_FILE);
             let frames_dir = folder.join(FRAMES_DIR);
-            let drawings: Vec<Range<Duration>> = moments
+            let drawings: Vec<strips::Drawing> = moments
                 .iter()
-                .map(|moment| moment.started..moment.finished)
+                .map(|moment| strips::Drawing {
+                    started: moment.started,
+                    finished: moment.finished,
+                    bounds: moment.bounds,
+                })
                 .collect();
             let strips = tokio::task::spawn_blocking(move || {
                 strips::strips(&video, &frames_dir, &drawings, &cuts, length)
