@@ -94,17 +94,16 @@ fn read(
             ahead = None;
         }
         loop {
-            let (sample, at) = match ahead.take() {
-                Some(ahead) => ahead,
-                None => {
-                    let Some(sample) = next_sample(pipeline, sink)? else {
-                        return Ok(frames);
-                    };
-                    let Some(at) = sample.buffer().and_then(gst::BufferRef::pts) else {
-                        continue;
-                    };
-                    (sample, Duration::from_nanos(at.nseconds()))
-                }
+            let (sample, at) = if let Some(ahead) = ahead.take() {
+                ahead
+            } else {
+                let Some(sample) = next_sample(pipeline, sink)? else {
+                    return Ok(frames);
+                };
+                let Some(at) = sample.buffer().and_then(gst::BufferRef::pts) else {
+                    continue;
+                };
+                (sample, Duration::from_nanos(at.nseconds()))
             };
             if at + half_frame < time {
                 shown = Some((sample, at));
