@@ -17,8 +17,6 @@ use symphonia::core::meta::MetadataOptions;
 
 use super::FOLDER_NAME;
 
-/// Where the document is written before it is renamed into place, hidden beside it.
-const PARTIAL_DOCUMENT_FILE: &str = ".recording.arec.partial";
 use crate::arec::{self, Evidence, Recording, VideoInfo};
 use crate::platform::FRAMES_PER_SECOND;
 use crate::transcribe::Transcriber;
@@ -71,7 +69,7 @@ impl Claim {
 /// exists.
 pub(super) async fn publish(
     folder: &Path,
-    claim: &Claim,
+    _claim: &Claim,
     created: jiff::Timestamp,
     evidence: impl Future<Output = Evidence>,
     transcriber: &Transcriber,
@@ -95,7 +93,7 @@ pub(super) async fn publish(
         evidence,
     }
     .render();
-    write_new(folder, &document, claim)
+    write_new(folder, &document)
 }
 
 /// Finishes the folder of a take that stopped without a `recording.arec`, from its video alone.
@@ -149,29 +147,32 @@ fn started(folder: &Path) -> eyre::Result<jiff::Timestamp> {
 /// Writes `contents` as the `recording.arec` of `folder`, whole or not at all, and fails rather
 /// than replace one.
 ///
-/// The document is written beside it under another name, synced, and only then renamed into
-/// place, so a crash or a full disk leaves no document for `recover` to refuse.
-/// The `claim` on the folder is what makes checking for a document and renaming safe: no other
-/// process writes one meanwhile.
-fn write_new(folder: &Path, contents: &str, _claim: &Claim) -> eyre::Result<()> {
+/// The document is written to a new file of this attempt's own beside it, synced, and only then
+/// linked into place, so a crash or a full disk leaves no document for `recover` to refuse.
+/// Linking fails when a document exists, whoever put it there, and follows no link at either name.
+fn write_new(folder: &Path, contents: &str) -> eyre::Result<()> {
     let path = folder.join(arec::DOCUMENT_FILE);
-    if path.exists() {
-        eyre::bail!("{} already exists; it was left as it is", path.display());
+    let partial = folder.join(format!(
+        ".{}.{}.partial",
+        arec::DOCUMENT_FILE,
+        std::process::id()
+    ));
+    let mut file = File::create_new(&partial)
+        .wrap_err_with(|| format!("failed to create {}", partial.display()))?;
+    let published = file
+        .write_all(contents.as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::hard_link(&partial, &path));
+    if let Err(err) = std::fs::remove_file(&partial) {
+        tracing::warn!(?err, path = %partial.display(), "failed to remove a partial document");
     }
-    let partial = folder.join(PARTIAL_DOCUMENT_FILE);
-    let written = File::create(&partial)
-        .and_then(|mut file| {
-            file.write_all(contents.as_bytes())
-                .and_then(|()| file.sync_all())
-        })
-        .and_then(|()| std::fs::rename(&partial, &path));
-    if let Err(err) = written {
-        if let Err(err) = std::fs::remove_file(&partial) {
-            tracing::warn!(?err, path = %partial.display(), "failed to remove a partial document");
+    match published {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            eyre::bail!("{} already exists; it was left as it is", path.display())
         }
-        return Err(err).wrap_err_with(|| format!("failed to write {}", path.display()));
+        Err(err) => Err(err).wrap_err_with(|| format!("failed to write {}", path.display())),
     }
-    Ok(())
 }
 
 /// Where the last whole packet of any track ends.
@@ -287,22 +288,33 @@ mod tests {
         Ok(())
     }
 
+    /// A `recording.arec` that is a link, even one pointing nowhere, is left as it is.
+    #[test]
+    fn a_dangling_link_is_not_replaced() -> eyre::Result<()> {
+        let folder =
+            std::env::temp_dir().join(format!("screenyap-write-link-{}", std::process::id()));
+        std::fs::create_dir_all(&folder)?;
+        let path = folder.join(arec::DOCUMENT_FILE);
+        std::os::unix::fs::symlink(folder.join("nowhere"), &path)?;
+        assert!(write_new(&folder, "document").is_err());
+        assert!(std::fs::symlink_metadata(&path)?.file_type().is_symlink());
+        assert!(!folder.join("nowhere").exists());
+        std::fs::remove_dir_all(&folder)?;
+        Ok(())
+    }
+
     /// The document is written once, and a second write leaves the first one as it was.
     #[test]
     fn a_document_is_never_replaced() -> eyre::Result<()> {
         let folder =
             std::env::temp_dir().join(format!("screenyap-write-new-{}", std::process::id()));
         std::fs::create_dir_all(&folder)?;
-        std::fs::write(folder.join(arec::VIDEO_FILE), "")?;
-        let claim = Claim::take(&folder)?;
-        // A partial document left by a crash is written over.
-        std::fs::write(folder.join(PARTIAL_DOCUMENT_FILE), "cut sh")?;
-        write_new(&folder, "first", &claim)?;
-        assert!(write_new(&folder, "second", &claim).is_err());
+        write_new(&folder, "first")?;
+        assert!(write_new(&folder, "second").is_err());
         let path = folder.join(arec::DOCUMENT_FILE);
         assert_eq!(std::fs::read_to_string(&path)?, "first");
-        // Nothing but the video and the document is left behind.
-        assert_eq!(std::fs::read_dir(&folder)?.count(), 2);
+        // Nothing but the document is left behind.
+        assert_eq!(std::fs::read_dir(&folder)?.count(), 1);
         std::fs::remove_dir_all(&folder)?;
         Ok(())
     }
