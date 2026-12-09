@@ -121,6 +121,28 @@ impl Timing {
         Some(running - paused)
     }
 
+    /// Where running time `running` lands in the file, or inside a pause, where the pause
+    /// began: the last time the file keeps at or before it.
+    #[allow(
+        dead_code,
+        reason = "only the macOS writer ends its file at a cut itself; GStreamer's ends at its \
+                  last buffer"
+    )]
+    pub fn kept_until(&self, running: u64) -> u64 {
+        let mut cut_before = 0;
+        for pause in self.pauses.lock().iter() {
+            if pause.contains(running) {
+                return pause.from - cut_before;
+            }
+            if let Some(until) = pause.until
+                && until <= running
+            {
+                cut_before += until - pause.from;
+            }
+        }
+        running - cut_before
+    }
+
     /// Time zero of the file, as a running time, once known.
     pub fn origin(&self) -> Option<u64> {
         let origin = self.origin.load(Ordering::Acquire);
@@ -197,6 +219,19 @@ impl Timing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A time inside a pause keeps up to where the pause began, moved back by the pauses before
+    /// it; a time outside one lands where `unpaused` puts it.
+    #[test]
+    fn a_time_inside_a_pause_keeps_up_to_its_start() {
+        let timing = Timing::new();
+        timing.pause(100);
+        timing.resume(150);
+        timing.pause(300);
+        assert_eq!(timing.kept_until(120), 100);
+        assert_eq!(timing.kept_until(200), 150);
+        assert_eq!(timing.kept_until(400), 250);
+    }
 
     #[test]
     fn time_zero_is_the_first_audio_after_the_screen_started() {

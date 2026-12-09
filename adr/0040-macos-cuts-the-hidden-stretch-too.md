@@ -11,7 +11,10 @@ macOS kept recording, because its `AVAssetWriter` took every sample at its host-
 
 On macOS the capture's timeline owns the cuts as on Linux: `Capture::pause` and `resume` mark them at the host clock's time, and the writer gets every time moved back by the cuts before it.
 
-- A screen image from inside a cut is dropped, and the last image repeats only outside one, so the video track has no frame from a cut and the stop while hidden ends the video at the cut.
+- A screen image from inside a cut is never written, and never pushes out an earlier one still waiting for the writer; the newest one is written when the cut ends, since the screen may have changed meanwhile and stay idle after.
+  The last image repeats only outside a cut.
+- A stop while hidden ends the file at the start of the cut, with the audio before it, rather than at the last frame.
+- A cut is read off the clock and set while the capture queue writes nothing, so no sample written before it starts after it.
 - A microphone sample from inside a cut, or reaching into one, is dropped whole, which loses a few milliseconds of sound at each edge of a cut; a later sample is copied with its time moved back.
 
 ## Consequences

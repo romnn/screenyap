@@ -237,6 +237,10 @@ impl Capture {
     /// Cuts everything from now on out of the video and the audio until [`Capture::resume`], and
     /// returns where the cut starts in the video; `None` before time zero.
     pub fn pause(&self) -> Option<Duration> {
+        // The cut is read off the clock and set while the capture queue writes nothing, so no
+        // sample written before it can come after its start; nothing written under this lock
+        // waits on the encoder.
+        let _writing = self.recorder.writing.lock();
         let now = clock::now().as_nanos();
         let at = self.recorder.timing.position(now);
         self.recorder.timing.pause(now);
@@ -358,6 +362,9 @@ struct Writing {
     /// The last image the writer took, which repeats while the screen is idle, and the time it
     /// was written at.
     last: Option<(Image, u64)>,
+    /// The newest image from inside a cut, which the video shows once the cut ends, since the
+    /// screen may have changed meanwhile and stay idle after.
+    hidden: Option<Image>,
     /// The file, removed when the capture is discarded.
     path: PathBuf,
 }
@@ -413,8 +420,15 @@ impl Recorder {
             // Before time zero this only records that the screen started.
             self.timing.admit_video(captured);
         }
-        // A newer image replaces one the writer has not taken yet.
-        writing.waiting = Some((image, captured));
+        if self.timing.unpaused(captured).is_some() {
+            // A newer image replaces one the writer has not taken yet.
+            writing.waiting = Some((image, captured));
+            writing.hidden = None;
+        } else {
+            // An image from inside a cut never pushes out one from before it; the newest is
+            // shown once the cut ends.
+            writing.hidden = Some(image);
+        }
         let frame = self.write_waiting(writing);
         drop(guard);
         self.publish(frame);
@@ -511,20 +525,29 @@ impl Recorder {
         let Some(writing) = guard.as_mut() else {
             return false;
         };
+        let now = clock::now().as_nanos();
+        if self.timing.unpaused(now).is_some()
+            && writing.waiting.is_none()
+            && let Some(image) = writing.hidden.take()
+        {
+            writing.waiting = Some((image, now));
+        }
         let mut frame = self.write_waiting(writing);
-        if frame.is_none() && writing.waiting.is_none() {
-            frame = self.repeat(writing, clock::now().as_nanos());
+        if frame.is_none()
+            && writing.waiting.is_none()
+            && let Some(now) = self.timing.unpaused(now)
+        {
+            frame = self.repeat(writing, now);
         }
         drop(guard);
         self.publish(frame);
         true
     }
 
-    /// Writes the last image again at `now`, on the millisecond grid, once a frame interval has
-    /// passed since the last frame; nothing inside a cut.
+    /// Writes the last image again at `now`, a time on the cut timeline, on the millisecond
+    /// grid, once a frame interval has passed since the last frame.
     fn repeat(&self, writing: &mut Writing, now: u64) -> Option<Frame> {
         let start = writing.start?;
-        let now = self.timing.unpaused(now)?;
         let last_at = writing.last.as_ref().map(|(_, at)| *at)?;
         if now < last_at + frame_interval() {
             return None;
@@ -625,12 +648,14 @@ impl Recorder {
         reason = "ending a session and finishing a writer are FFI calls objc2 marks unsafe"
     )]
     fn finish(&self, stopped: u64, done: oneshot::Sender<eyre::Result<()>>) {
+        // The file ends at the stop, or at the start of the cut the stop is in.
+        let kept = self.timing.kept_until(stopped);
         let mut guard = self.writing.lock();
         if let Some(writing) = guard.as_mut() {
             let frame = self.write_waiting(writing);
             self.publish(frame);
-            // A last repeat a frame before the stop makes the file reach it.
-            let frame = self.repeat(writing, stopped.saturating_sub(frame_interval()));
+            // A last repeat a frame before the end makes the video reach it.
+            let frame = self.repeat(writing, kept.saturating_sub(frame_interval()));
             self.publish(frame);
         }
         let Some(writing) = guard.take() else {
@@ -643,10 +668,11 @@ impl Recorder {
             return;
         };
         drop(guard);
+        // Audio taken before the end is kept even when the last frame came earlier.
         let end = writing
             .last
             .as_ref()
-            .map(|(_, at)| at + frame_interval())
+            .map(|(_, at)| (at + frame_interval()).max(kept))
             .and_then(cm_time);
         if let Some(end) = end {
             // SAFETY: the session started, and `end` is past every sample's time.
@@ -955,6 +981,7 @@ impl Writing {
             start: None,
             waiting: None,
             last: None,
+            hidden: None,
             path: path.to_owned(),
         })
     }
