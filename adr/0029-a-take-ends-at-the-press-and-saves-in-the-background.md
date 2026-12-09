@@ -1,6 +1,6 @@
 # 29. A take ends at the press and saves in the background
 
-**Status:** accepted · **Date:** 2026-12-07 · **Amends:** [ADR 21](0021-a-chime-marks-a-recordings-start-and-stop.md)
+**Status:** accepted; the macOS chime amended by [ADR 40](0040-macos-cuts-the-hidden-stretch-too.md), whose cut leaves it out · **Date:** 2026-12-07 · **Amends:** [ADR 21](0021-a-chime-marks-a-recordings-start-and-stop.md)
 
 ## Context
 

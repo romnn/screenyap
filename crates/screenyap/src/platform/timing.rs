@@ -60,10 +60,6 @@ impl Timing {
 
     /// Leaves out everything from running time `at` until [`Timing::resume`]; does nothing while
     /// already paused.
-    #[allow(
-        dead_code,
-        reason = "only the Linux capture cuts yet; macOS keeps recording while hidden (#26)"
-    )]
     pub fn pause(&self, at: u64) {
         let mut pauses = self.pauses.lock();
         if pauses.last().is_none_or(|last| last.until.is_some()) {
@@ -75,10 +71,6 @@ impl Timing {
     }
 
     /// Ends the pause at running time `at`; does nothing when not paused.
-    #[allow(
-        dead_code,
-        reason = "only the Linux capture cuts yet; macOS keeps recording while hidden (#26)"
-    )]
     pub fn resume(&self, at: u64) {
         if let Some(last) = self.pauses.lock().last_mut()
             && last.until.is_none()
@@ -89,10 +81,6 @@ impl Timing {
 
     /// The stretches of the running times `from..until` the file keeps, in order; empty when a
     /// cut covers all of it.
-    #[allow(
-        dead_code,
-        reason = "only the Linux capture cuts yet; macOS keeps recording while hidden (#26)"
-    )]
     pub fn kept(&self, from: u64, until: u64) -> Vec<(u64, u64)> {
         let mut kept = Vec::new();
         let mut start = from;

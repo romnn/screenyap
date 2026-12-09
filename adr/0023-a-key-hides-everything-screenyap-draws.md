@@ -1,6 +1,6 @@
 # 23. A key hides everything screenyap draws
 
-**Status:** accepted; the default key superseded by [ADR 25](0025-a-double-tap-of-alt-records-the-screen.md) · **Date:** 2026-12-05 · **Amends:** the keys in [ADR 1](0001-record-talk-and-draw-feedback-into-one-folder-for-agents.md)
+**Status:** accepted; the default key superseded by [ADR 25](0025-a-double-tap-of-alt-records-the-screen.md); the macOS recording amended by [ADR 40](0040-macos-cuts-the-hidden-stretch-too.md), which cuts the hidden stretch there too · **Date:** 2026-12-05 · **Amends:** the keys in [ADR 1](0001-record-talk-and-draw-feedback-into-one-folder-for-agents.md)
 
 ## Context
 

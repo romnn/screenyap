@@ -12,6 +12,7 @@
 //! [`Timing`]; a stream on another clock ends the capture.
 
 use std::path::PathBuf;
+use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,7 +32,7 @@ use objc2_core_audio_types::kAudioFormatMPEG4AAC;
 use objc2_core_foundation::{
     CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
 };
-use objc2_core_media::{CMClock, CMSampleBuffer, CMTime};
+use objc2_core_media::{CMClock, CMSampleBuffer, CMSampleTimingInfo, CMTime, kCMTimeInvalid};
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow,
     CVPixelBufferGetHeight, CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress,
@@ -233,22 +234,19 @@ impl Capture {
         self.frames.clone()
     }
 
-    /// Would cut everything from now on out of the video; macOS keeps recording instead, since
-    /// its writer takes host-clock times, so there is no cut and this returns `None`.
-    #[expect(
-        clippy::unused_self,
-        reason = "the platform API is a method everywhere; Linux cuts its own capture"
-    )]
+    /// Cuts everything from now on out of the video and the audio until [`Capture::resume`], and
+    /// returns where the cut starts in the video; `None` before time zero.
     pub fn pause(&self) -> Option<Duration> {
-        None
+        let now = clock::now().as_nanos();
+        let at = self.recorder.timing.position(now);
+        self.recorder.timing.pause(now);
+        at
     }
 
-    /// Would end the cut [`Capture::pause`] began; macOS makes none.
-    #[expect(
-        clippy::unused_self,
-        reason = "the platform API is a method everywhere; Linux cuts its own capture"
-    )]
-    pub fn resume(&self) {}
+    /// Ends the cut [`Capture::pause`] began.
+    pub fn resume(&self) {
+        self.recorder.timing.resume(clock::now().as_nanos());
+    }
 
     /// Where host-clock instant `at` lands in the video; `None` before time zero.
     #[must_use]
@@ -345,7 +343,8 @@ struct Recorder {
 
 /// The writer, its inputs and the video's frames, used only on the capture queue.
 ///
-/// Every time here is on the host clock, in nanoseconds; the writer gets the same times.
+/// Every time here is on the host clock, in nanoseconds, and the writer gets the times moved
+/// back by the cuts before them ([`Timing::unpaused`]), so the file leaves the cuts out.
 struct Writing {
     writer: Retained<AVAssetWriter>,
     video: Retained<AVAssetWriterInput>,
@@ -356,7 +355,8 @@ struct Writing {
     /// The newest image not written yet, with its capture time: before time zero, or while the
     /// writer is busy.
     waiting: Option<(Image, u64)>,
-    /// The last image the writer took, which repeats while the screen is idle, and its time.
+    /// The last image the writer took, which repeats while the screen is idle, and the time it
+    /// was written at.
     last: Option<(Image, u64)>,
     /// The file, removed when the capture is discarded.
     path: PathBuf,
@@ -446,6 +446,24 @@ impl Recorder {
             unsafe { writing.writer.startSessionAtSourceTime(time) };
             writing.start = Some(at);
         }
+        // A sample inside a cut, or reaching into one, is left out, a few milliseconds of sound at
+        // most; a later one moves back by the cuts before it.
+        let end = at.saturating_add(sample_length(sample));
+        let Some(unpaused) = self.timing.unpaused(at) else {
+            return;
+        };
+        if self.timing.kept(at, end) != [(at, end)] {
+            return;
+        }
+        let moved = if unpaused == at {
+            None
+        } else {
+            let Some(moved) = retimed(sample, unpaused) else {
+                return;
+            };
+            Some(moved)
+        };
+        let sample = moved.as_deref().unwrap_or(sample);
         // SAFETY: the input belongs to a writer that is writing, and the sample is valid.
         let appended = unsafe {
             writing.audio.isReadyForMoreMediaData() && writing.audio.appendSampleBuffer(sample)
@@ -462,11 +480,16 @@ impl Recorder {
     }
 
     /// Writes the waiting image, if the writer can take it, at its capture time on the
-    /// millisecond grid, or a millisecond after the last frame when that is later.
+    /// millisecond grid, or a millisecond after the last frame when that is later; an image
+    /// from inside a cut is dropped.
     fn write_waiting(&self, writing: &mut Writing) -> Option<Frame> {
         let start = writing.start?;
         let captured = writing.waiting.as_ref().map(|(_, captured)| *captured)?;
-        let at = start + captured.saturating_sub(start).div_ceil(MILLISECOND) * MILLISECOND;
+        let Some(unpaused) = self.timing.unpaused(captured) else {
+            writing.waiting = None;
+            return None;
+        };
+        let at = start + unpaused.saturating_sub(start).div_ceil(MILLISECOND) * MILLISECOND;
         let at = match &writing.last {
             Some((_, last)) => at.max(last + MILLISECOND),
             None => at,
@@ -498,9 +521,10 @@ impl Recorder {
     }
 
     /// Writes the last image again at `now`, on the millisecond grid, once a frame interval has
-    /// passed since the last frame.
+    /// passed since the last frame; nothing inside a cut.
     fn repeat(&self, writing: &mut Writing, now: u64) -> Option<Frame> {
         let start = writing.start?;
+        let now = self.timing.unpaused(now)?;
         let last_at = writing.last.as_ref().map(|(_, at)| *at)?;
         if now < last_at + frame_interval() {
             return None;
@@ -534,7 +558,7 @@ impl Recorder {
         }
         self.timing.admit_video(at);
         Some(Frame {
-            at: self.timing.position(at)?,
+            at: self.timing.file_position(at)?,
             width: image.width,
             height: image.height,
             stride: image.stride,
@@ -669,6 +693,58 @@ impl Recorder {
             Err(err) => tracing::warn!(?err, "failed to remove the video of a failed capture"),
         }
     }
+}
+
+/// How long `sample` plays, in nanoseconds; zero when it does not say.
+#[expect(
+    unsafe_code,
+    reason = "reading a sample's duration is an FFI call objc2 marks unsafe"
+)]
+fn sample_length(sample: &CMSampleBuffer) -> u64 {
+    // SAFETY: the sample is valid for the call.
+    let duration = unsafe { sample.duration() };
+    clock::nanos(duration)
+        .and_then(|nanos| u64::try_from(nanos).ok())
+        .unwrap_or(0)
+}
+
+/// A copy of `sample` that starts at host-clock time `at`.
+#[expect(
+    unsafe_code,
+    reason = "reading and copying a sample's timing are FFI calls objc2 marks unsafe"
+)]
+fn retimed(sample: &CMSampleBuffer, at: u64) -> Option<CFRetained<CMSampleBuffer>> {
+    // SAFETY: the invalid time is a constant.
+    let invalid = unsafe { kCMTimeInvalid };
+    let mut timing = CMSampleTimingInfo {
+        duration: invalid,
+        presentationTimeStamp: invalid,
+        decodeTimeStamp: invalid,
+    };
+    // SAFETY: the sample is valid, and `timing` is a valid place for its first entry.
+    if unsafe { sample.sample_timing_info(0, NonNull::from(&mut timing)) } != 0 {
+        return None;
+    }
+    timing.presentationTimeStamp = cm_time(at)?;
+    timing.decodeTimeStamp = invalid;
+    let mut copy = std::ptr::null_mut();
+    // SAFETY: one timing entry applies to every sample, as it does in the original, and `copy`
+    // is a valid place for the new sample.
+    let status = unsafe {
+        CMSampleBuffer::create_copy_with_new_timing(
+            None,
+            sample,
+            1,
+            &raw const timing,
+            NonNull::from(&mut copy),
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let copy = NonNull::new(copy)?;
+    // SAFETY: on success the caller owns the new sample, once.
+    Some(unsafe { CFRetained::from_raw(copy) })
 }
 
 /// A host-clock time in nanoseconds as a `CMTime`.
