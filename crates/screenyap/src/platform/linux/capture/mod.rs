@@ -204,7 +204,8 @@ impl Capture {
         guard: Option<pipeline::ScreenGuard>,
         encoder: pipeline::Encoder,
     ) -> eyre::Result<Self> {
-        let description = pipeline::description(source, &request.video, encoder);
+        let description =
+            pipeline::description(source, pipeline::MICROPHONE, &request.video, encoder);
         tracing::debug!(%description, "starting capture pipeline");
         let pipeline = gst::parse::launch(&description)
             .wrap_err("failed to build the capture pipeline")?
@@ -218,7 +219,8 @@ impl Capture {
         pipeline::start_tracks_together(&pipeline, &timing)?;
         pipeline::report_sources_ending(&pipeline)?;
         let frames = pipeline::forward_frames(&pipeline, &timing)?;
-        let first_output = pipeline::first_encoded(&pipeline)?;
+        let first_frame = pipeline::first_output(&pipeline, "encoder")?;
+        let first_audio = pipeline::first_output(&pipeline, "mic")?;
         let progress = pipeline::watch_bus(&pipeline)?;
         let screen_watch = guard
             .map(|guard| pipeline::end_on_change(&pipeline, guard))
@@ -231,7 +233,7 @@ impl Capture {
 
         let started = tokio::time::timeout(
             START_TIMEOUT,
-            pipeline::wait_for_start(mapping, first_output, &timing, progress.clone()),
+            pipeline::wait_for_start(mapping, first_frame, first_audio, &timing, progress.clone()),
         )
         .await;
         let mapping = match started {
@@ -341,7 +343,12 @@ impl Capture {
         // Sending the event can block while the sources are busy, so it runs off the runtime.
         let sent = tokio::task::spawn_blocking({
             let pipeline = pipeline.clone();
-            move || pipeline.send_event(gst::event::Eos::new())
+            move || {
+                if let Err(err) = pipeline::end_microphone(&pipeline) {
+                    tracing::warn!(?err, "failed to end the microphone's stream");
+                }
+                pipeline.send_event(gst::event::Eos::new())
+            }
         })
         .await;
         if !matches!(sent, Ok(true)) {

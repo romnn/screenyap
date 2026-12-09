@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **On Linux, a microphone that stops delivering no longer holds back the video or the stop; its stretch plays as silence.**
 - **What you say away from every drawing gets a frame of the screen too, linked from its transcript line, so a remark about a scroll or an animation has a picture of what it refers to.**
 - **On Linux with an NVIDIA GPU, the video is encoded on the GPU, so recording takes far less CPU and keeps up while the machine is busy.** Without one, or when it cannot encode, screenyap encodes with x264 as before.
 - **Each drawing also gets its still cropped around it at full resolution, and its frame strip shows that region from the second before and the second after the drawing, so the strip is legible and the drawing stands out from other red boxes on the screen.** The moment's `crop_url` names the crop.
