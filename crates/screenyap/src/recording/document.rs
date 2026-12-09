@@ -148,30 +148,26 @@ fn started(folder: &Path) -> eyre::Result<jiff::Timestamp> {
 /// than replace one.
 ///
 /// The document is written to a new file of this attempt's own beside it, synced, and only then
-/// linked into place, so a crash or a full disk leaves no document for `recover` to refuse.
-/// Linking fails when a document exists, whoever put it there, and follows no link at either name.
+/// moved into place by a rename that refuses an existing name, or a link where the filesystem has
+/// no such rename, so a crash or a full disk leaves no document for `recover` to refuse.
 fn write_new(folder: &Path, contents: &str) -> eyre::Result<()> {
     let path = folder.join(arec::DOCUMENT_FILE);
-    let partial = folder.join(format!(
-        ".{}.{}.partial",
-        arec::DOCUMENT_FILE,
-        std::process::id()
-    ));
-    let mut file = File::create_new(&partial)
-        .wrap_err_with(|| format!("failed to create {}", partial.display()))?;
-    let published = file
+    let failed = || format!("failed to write {}", path.display());
+    let mut partial = tempfile::Builder::new()
+        .prefix(".recording.arec.")
+        .suffix(".partial")
+        .tempfile_in(folder)
+        .wrap_err_with(failed)?;
+    partial
         .write_all(contents.as_bytes())
-        .and_then(|()| file.sync_all())
-        .and_then(|()| std::fs::hard_link(&partial, &path));
-    if let Err(err) = std::fs::remove_file(&partial) {
-        tracing::warn!(?err, path = %partial.display(), "failed to remove a partial document");
-    }
-    match published {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+        .and_then(|()| partial.as_file().sync_all())
+        .wrap_err_with(failed)?;
+    match partial.persist_noclobber(&path) {
+        Ok(_) => Ok(()),
+        Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
             eyre::bail!("{} already exists; it was left as it is", path.display())
         }
-        Err(err) => Err(err).wrap_err_with(|| format!("failed to write {}", path.display())),
+        Err(err) => Err(err.error).wrap_err_with(failed),
     }
 }
 
