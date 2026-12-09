@@ -20,15 +20,17 @@ The text in a crop of the same frame reads the same in all but the second.
 
 ## Decision
 
-On Linux the capture encodes with NVIDIA's `nvautogpuh264enc` when it works on the machine, and with `x264enc` as [ADR 20](0020-linux-encodes-at-constant-quality-without-a-rate-cap.md) describes otherwise.
+On Linux each take starts with NVIDIA's `nvautogpuh264enc` when its plugin, in `gstreamer1.0-plugins-bad`, is installed, and with `x264enc` as [ADR 20](0020-linux-encodes-at-constant-quality-without-a-rate-cap.md) describes otherwise.
 
 - It encodes at constant quality, QP 20, without a rate cap, from `NV12` made by `videoconvert`, with no B-frames and a keyframe every 10 seconds.
-- Whether it works is found once per daemon, by encoding two small frames: the plugin, in `gstreamer1.0-plugins-bad`, can be installed where no GPU, driver or free encoding session lets it encode.
-  The daemon logs which encoder it chose.
+- A take counts as started only once its encoder has put out a frame.
+  When the start fails with the GPU's encoder, for want of a driver, a free encoding session or support for the take's size, the take starts again with `x264enc`, so the choice is tried with the take's own settings every time.
+  The daemon logs which encoder each take started with.
 
 ## Consequences
 
 On a machine with an NVIDIA GPU, recording takes a fraction of the CPU, so other load no longer makes the encoder drop frames.
 Its video is slightly less faithful than `x264enc`'s at the same size, which does not show in text.
 Intel and AMD GPUs are not used; their encoders need GStreamer plugins the supported systems do not install by default.
-An encoding session the GPU loses during a take fails the capture as any encoder error does; the video plays up to its last fragment.
+A failed start with the GPU's encoder delays that take's start by the time the failure takes to show.
+An encoding session the GPU loses later in a take fails the capture as any encoder error does; the video plays up to its last fragment.

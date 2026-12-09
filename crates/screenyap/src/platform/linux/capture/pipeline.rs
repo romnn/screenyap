@@ -85,7 +85,7 @@ fn x11_crop(area: Rect) -> [u32; 4] {
 
 /// What ends an X11 capture: the area its source was asked to read, and the counter of screen
 /// changes taken before the screen was measured.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct ScreenGuard {
     pub(super) area: Rect,
     pub(super) changes: watch::Receiver<u64>,
@@ -148,81 +148,64 @@ fn whole_pixels(coordinate: f64) -> u32 {
     coordinate.round().clamp(0.0, f64::from(u16::MAX)) as u32
 }
 
-/// NVIDIA's hardware encoder, which takes almost no CPU, so a busy machine cannot hold it back.
-///
-/// It encodes at constant quality without a rate cap, as `x264enc` does, from `NV12` that
-/// `videoconvert` makes: given `BGRx` it converts the colors itself, worse.
-/// At quantizer 20 a real recording's text reads as sharply as with `x264enc`, at 53 dB PSNR
-/// against 57 dB and about the same size, and a keyframe comes every 10 seconds, as there.
-const NVENC: &str = "videoconvert n-threads=4 ! video/x-raw,format=NV12 \
-    ! nvautogpuh264enc name=encoder preset=p4 tune=low-latency rc-mode=constqp \
-        qp-const-i=20 qp-const-p=20 bframes=0 gop-size=600";
-
-/// `x264enc` at constant quality, quantizer 20, which keeps text sharp.
-///
-/// In that mode it also caps the rate at its `bitrate`, 2 Mbit/s unless set, which turns moving
-/// text into blocks, so `vbv-buf-capacity=0` switches the cap off.
-/// Its default keyframe interval, 10 seconds at 60 frames per second, keeps a still screen cheap.
-/// Four threads: with `zerolatency`, the default wakes about two dozen slice threads every frame
-/// at 2560×1440, which on a 48-core machine took 2.7 times the CPU of four threads and encoded
-/// slower, starving XWayland and the compositor that draw the ink.
-const X264: &str = "videoconvert n-threads=4 ! video/x-raw,format=I420 \
-    ! x264enc name=encoder tune=zerolatency speed-preset=veryfast pass=qual quantizer=20 \
-        threads=4 vbv-buf-capacity=0";
-
-/// The video encoder for this machine: [`NVENC`] when it encodes here, and [`X264`] otherwise.
-///
-/// The answer is found once, by encoding two small frames, since the plugin can be installed
-/// where no GPU, driver or free encoding session lets it work.
-fn video_encoder() -> &'static str {
-    static ENCODER: OnceLock<&'static str> = OnceLock::new();
-    ENCODER.get_or_init(|| {
-        let encoder = if nvenc_works() { NVENC } else { X264 };
-        tracing::info!(
-            hardware = std::ptr::eq(encoder, NVENC),
-            "chose the video encoder"
-        );
-        encoder
-    })
+/// The H.264 encoders a capture can use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Encoder {
+    /// NVIDIA's hardware encoder, which takes almost no CPU, so other load rarely holds it back.
+    Nvenc,
+    /// `x264enc`, on the CPU.
+    X264,
 }
 
-/// Whether NVIDIA's encoder encodes two small frames.
-fn nvenc_works() -> bool {
-    if gst::ElementFactory::find("nvautogpuh264enc").is_none() {
-        return false;
+impl Encoder {
+    /// The encoders to try for a capture, in order: NVIDIA's where its plugin is installed, then
+    /// `x264enc`, which every installation has.
+    pub(super) fn candidates() -> Vec<Self> {
+        let nvenc = gst::ElementFactory::find("nvautogpuh264enc").is_some();
+        [Self::Nvenc, Self::X264]
+            .into_iter()
+            .filter(|encoder| *encoder == Self::X264 || nvenc)
+            .collect()
     }
-    let Ok(Ok(trial)) = gst::parse::launch(
-        "videotestsrc num-buffers=2 ! video/x-raw,format=NV12,width=320,height=240 \
-         ! nvautogpuh264enc ! fakesink",
-    )
-    .map(gst::Element::downcast::<gst::Pipeline>) else {
-        return false;
-    };
-    let Some(bus) = trial.bus() else {
-        return false;
-    };
-    let ended = trial.set_state(gst::State::Playing).is_ok()
-        && bus
-            .timed_pop_filtered(
-                gst::ClockTime::from_seconds(10),
-                &[gst::MessageType::Eos, gst::MessageType::Error],
-            )
-            .is_some_and(|message| matches!(message.view(), gst::MessageView::Eos(_)));
-    if let Err(err) = trial.set_state(gst::State::Null) {
-        tracing::debug!(?err, "failed to stop the hardware encoder's trial");
+
+    /// The pipeline from raw frames to the encoder, which is named `encoder`.
+    fn description(self) -> &'static str {
+        match self {
+            // Constant quality without a rate cap, as with `x264enc`, from `NV12` that
+            // `videoconvert` makes: given `BGRx` it converts the colors itself, worse.
+            // A keyframe every 10 seconds, as `x264enc` sets by default.
+            Self::Nvenc => {
+                "videoconvert n-threads=4 ! video/x-raw,format=NV12 \
+                 ! nvautogpuh264enc name=encoder preset=p4 tune=low-latency rc-mode=constqp \
+                     qp-const-i=20 qp-const-p=20 bframes=0 gop-size=600"
+            }
+            // Constant quality, quantizer 20, which keeps text sharp.
+            // In that mode `x264enc` also caps the rate at its `bitrate`, 2 Mbit/s unless set,
+            // which turns moving text into blocks, so `vbv-buf-capacity=0` switches the cap off.
+            // Its default keyframe interval, 10 seconds at 60 frames per second, keeps a still
+            // screen cheap.
+            // Four threads: with `zerolatency`, the default wakes about two dozen slice threads
+            // every frame at 2560×1440, which on a 48-core machine took 2.7 times the CPU of
+            // four threads and encoded slower, starving XWayland and the compositor that draw
+            // the ink.
+            Self::X264 => {
+                "videoconvert n-threads=4 ! video/x-raw,format=I420 \
+                 ! x264enc name=encoder tune=zerolatency speed-preset=veryfast pass=qual \
+                     quantizer=20 threads=4 vbv-buf-capacity=0"
+            }
+        }
     }
-    ended
 }
 
 /// The whole pipeline, from `source` to the MP4 at `video`.
-pub(super) fn description(source: &str, video: &Path) -> String {
+pub(super) fn description(source: &str, video: &Path, encoder: Encoder) -> String {
     let audio_encoder = if gst::ElementFactory::find("avenc_aac").is_some() {
         "avenc_aac"
     } else {
         "voaacenc"
     };
     let video = video.display().to_string().replace('"', "\\\"");
-    let video_encoder = video_encoder();
+    let video_encoder = encoder.description();
     // The microphone's queues are unbounded, so the microphone never waits on the video encoder,
     // which `mp4mux` interleaves it with: a blocked `pulsesrc` overruns and loses speech.
     // The backlog waits after the AAC encoder, at about 10 KB a second.
@@ -564,6 +547,24 @@ pub(super) fn watch_bus(pipeline: &gst::Pipeline) -> eyre::Result<watch::Receive
     Ok(receiver)
 }
 
+/// Resolves once the encoder has put out its first frame, so a take counts as started only
+/// once its video is being written, and an encoder that cannot work here fails the start.
+pub(super) fn first_encoded(pipeline: &gst::Pipeline) -> eyre::Result<oneshot::Receiver<()>> {
+    let output = static_pad(&element(pipeline, "encoder")?, "src")?;
+    let (sender, receiver) = oneshot::channel();
+    // Probes run as `Fn`, so the one-shot sender is taken out from behind a lock.
+    let sender = parking_lot::Mutex::new(Some(sender));
+    output.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+        if let Some(sender) = sender.lock().take()
+            && sender.send(()).is_err()
+        {
+            tracing::debug!("capture start was abandoned");
+        }
+        gst::PadProbeReturn::Remove
+    });
+    Ok(receiver)
+}
+
 /// Publishes every scaled frame for the still-image search.
 ///
 /// The buffer is shared, not copied, so frames nobody looks at cost nothing.
@@ -612,6 +613,7 @@ fn frame_from_sample(sample: &gst::Sample, timing: &Timing) -> Option<Frame> {
 /// capture ends first.
 pub(super) async fn wait_for_start(
     mapping: oneshot::Receiver<VideoMapping>,
+    encoded: oneshot::Receiver<()>,
     timing: &Timing,
     mut progress: watch::Receiver<Progress>,
 ) -> eyre::Result<VideoMapping> {
@@ -624,6 +626,9 @@ pub(super) async fn wait_for_start(
             .wait_for(|started| *started)
             .await
             .wrap_err("the capture stopped before it started")?;
+        encoded
+            .await
+            .wrap_err("the capture stopped before it encoded a frame")?;
         eyre::Ok(mapping)
     };
     tokio::select! {
@@ -678,38 +683,40 @@ mod tests {
 
     use super::*;
 
-    /// The encoder chosen for this machine turns frames into High profile H.264 that the MP4
-    /// holds and the frame reader decodes, at their times.
+    /// Each encoder this machine has turns frames into High profile H.264 that the MP4 holds and
+    /// the frame reader decodes, at their times.
     #[test]
-    fn the_chosen_encoder_writes_a_video_the_reader_decodes() -> eyre::Result<()> {
+    fn every_encoder_here_writes_a_video_the_reader_decodes() -> eyre::Result<()> {
         gst::init()?;
         let folder = std::env::temp_dir().join(format!("screenyap-encoder-{}", std::process::id()));
         std::fs::create_dir_all(&folder)?;
-        let video = folder.join("encoded.mp4");
-        let pipeline = gst::parse::launch(&format!(
-            "videotestsrc num-buffers=120 pattern=ball \
-             ! video/x-raw,width=640,height=360,framerate={FRAMES_PER_SECOND}/1 \
-             ! {encoder} ! video/x-h264,profile=high ! h264parse \
-             ! mp4mux ! filesink location=\"{path}\"",
-            encoder = video_encoder(),
-            path = video.display(),
-        ))?;
-        pipeline.set_state(gst::State::Playing)?;
-        let bus = pipeline.bus().ok_or_eyre("the pipeline has no bus")?;
-        let ended = bus.timed_pop_filtered(
-            gst::ClockTime::from_seconds(60),
-            &[gst::MessageType::Eos, gst::MessageType::Error],
-        );
-        pipeline.set_state(gst::State::Null)?;
-        assert!(
-            ended.is_some_and(|message| matches!(message.view(), gst::MessageView::Eos(_))),
-            "the encoder did not finish"
-        );
+        for encoder in Encoder::candidates() {
+            let video = folder.join(format!("{encoder:?}.mp4"));
+            let pipeline = gst::parse::launch(&format!(
+                "videotestsrc num-buffers=120 pattern=ball \
+                 ! video/x-raw,width=640,height=360,framerate={FRAMES_PER_SECOND}/1 \
+                 ! {encoder} ! video/x-h264,profile=high ! h264parse \
+                 ! mp4mux fragment-duration=1000 ! filesink location=\"{path}\"",
+                encoder = encoder.description(),
+                path = video.display(),
+            ))?;
+            pipeline.set_state(gst::State::Playing)?;
+            let bus = pipeline.bus().ok_or_eyre("the pipeline has no bus")?;
+            let ended = bus.timed_pop_filtered(
+                gst::ClockTime::from_seconds(60),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            );
+            pipeline.set_state(gst::State::Null)?;
+            assert!(
+                ended.is_some_and(|message| matches!(message.view(), gst::MessageView::Eos(_))),
+                "{encoder:?} did not finish"
+            );
 
-        let wanted = [Duration::from_millis(500), Duration::from_millis(1_500)];
-        let frames = crate::platform::read_frames(&video, &wanted, 640)?;
-        let at: Vec<Duration> = frames.iter().map(|frame| frame.at).collect();
-        assert_eq!(at, wanted);
+            let wanted = [Duration::from_millis(500), Duration::from_millis(1_500)];
+            let frames = crate::platform::read_frames(&video, &wanted, 640)?;
+            let at: Vec<Duration> = frames.iter().map(|frame| frame.at).collect();
+            assert_eq!(at, wanted, "{encoder:?}");
+        }
         std::fs::remove_dir_all(&folder)?;
         Ok(())
     }
