@@ -93,22 +93,15 @@ fn transcribe_blocking(
         offset,
     } in pieces
     {
-        let speech = detector
-            .as_mut()
-            .and_then(|detector| {
-                detector
-                    .speech(&samples)
-                    .inspect_err(|err| {
-                        tracing::warn!(
-                            ?err,
-                            "speech detection failed; transcribing all of the piece"
-                        );
-                    })
-                    .ok()
-            })
-            .unwrap_or_default();
+        let detected = detector.as_mut().map(|detector| detector.speech(&samples));
+        let speech = to_transcribe(detected, samples.len());
+        if speech.is_empty() {
+            // Whisper writes text into noise raised to the level of speech.
+            tracing::debug!(at = ?offset, "no speech detected in a piece of audio");
+            continue;
+        }
         prepare(&mut samples, &speech);
-        for slice in slices(&speech, samples.len()) {
+        for slice in slices(&speech) {
             let Some(audio) = samples.get(slice.clone()) else {
                 continue;
             };
@@ -126,21 +119,33 @@ fn transcribe_blocking(
     })
 }
 
+/// The stretches of a piece of `len` samples to transcribe: the speech detection `detected`,
+/// none when it found none, or all of the piece when there was no detection or it failed.
+fn to_transcribe(
+    detected: Option<eyre::Result<Vec<Range<usize>>>>,
+    len: usize,
+) -> Vec<Range<usize>> {
+    match detected {
+        Some(Ok(speech)) => speech,
+        Some(Err(err)) => {
+            tracing::warn!(
+                ?err,
+                "speech detection failed; transcribing all of the piece"
+            );
+            std::iter::once(0..len).collect()
+        }
+        None => std::iter::once(0..len).collect(),
+    }
+}
+
 /// The slices of a piece of `len` samples whisper decodes, each at most [`LONGEST_SLICE`] long.
 ///
 /// Stretches of `speech` close enough together share a slice, cut at the pauses between them;
 /// what lies between two slices is silence and not decoded.
-/// A stretch longer than a slice, or the whole piece without speech detected, is cut into slices
-/// of that length.
-fn slices(speech: &[Range<usize>], len: usize) -> Vec<Range<usize>> {
-    let whole = 0..len;
-    let stretches = if speech.is_empty() {
-        std::slice::from_ref(&whole)
-    } else {
-        speech
-    };
+/// A stretch longer than a slice is cut into slices of that length.
+fn slices(speech: &[Range<usize>]) -> Vec<Range<usize>> {
     let mut joined: Vec<Range<usize>> = Vec::new();
-    for stretch in stretches {
+    for stretch in speech {
         match joined.last_mut() {
             Some(slice) if stretch.end.saturating_sub(slice.start) <= LONGEST_SLICE => {
                 slice.end = slice.end.max(stretch.end);
@@ -161,14 +166,7 @@ fn slices(speech: &[Range<usize>], len: usize) -> Vec<Range<usize>> {
 
 /// Mutes everything in `samples` that is not speech and brings each stretch of speech to the
 /// level of normal speech.
-///
-/// Without speech detection, or when it finds none, all of the piece counts as speech, so a
-/// stretch Silero misses still reaches Whisper.
 fn prepare(samples: &mut [f32], stretches: &[Range<usize>]) {
-    if stretches.is_empty() {
-        loudness::normalize(samples);
-        return;
-    }
     let kept: usize = stretches.iter().map(ExactSizeIterator::len).sum();
     tracing::debug!(
         stretches = stretches.len(),
@@ -217,6 +215,24 @@ mod tests {
         }
     }
 
+    /// A piece in which detection found no speech is not transcribed, while a piece detection
+    /// could not judge is transcribed whole.
+    #[test]
+    fn only_a_piece_detection_heard_nothing_in_is_left_out() {
+        let speech = std::iter::once(10..20).collect::<Vec<_>>();
+        let whole = std::iter::once(0..100).collect::<Vec<_>>();
+        assert_eq!(
+            to_transcribe(Some(Ok(Vec::new())), 100),
+            Vec::<Range<usize>>::new()
+        );
+        assert_eq!(to_transcribe(Some(Ok(speech.clone())), 100), speech);
+        assert_eq!(to_transcribe(None, 100), whole);
+        assert_eq!(
+            to_transcribe(Some(Err(eyre::eyre!("inference failed"))), 100),
+            whole
+        );
+    }
+
     /// Stretches of speech share a slice while it stays within one window, and a new slice
     /// starts at the pause before a stretch that would make it longer.
     #[test]
@@ -228,18 +244,18 @@ mod tests {
             30 * second..33 * second,
         ];
         assert_eq!(
-            slices(&speech, 40 * second),
+            slices(&speech),
             [second..10 * second, 30 * second..33 * second]
         );
     }
 
-    /// Without detected speech the whole piece is decoded, and continuous speech longer than a
-    /// window is cut at the window's length, so no call holds more than one.
+    /// Continuous speech longer than a window is cut at the window's length, so no call holds
+    /// more than one.
     #[test]
     fn audio_without_pauses_is_cut_at_the_window_length() {
         let second = SAMPLE_RATE as usize;
         assert_eq!(
-            slices(&[], 60 * second),
+            slices(std::slice::from_ref(&(0..60 * second))),
             [
                 0..28 * second,
                 28 * second..56 * second,
@@ -247,20 +263,8 @@ mod tests {
             ]
         );
         assert_eq!(
-            slices(
-                std::slice::from_ref(&(2 * second..42 * second)),
-                50 * second
-            ),
+            slices(std::slice::from_ref(&(2 * second..42 * second))),
             [2 * second..30 * second, 30 * second..42 * second]
         );
-    }
-
-    /// When Silero finds no speech, nothing is muted and all of the piece is raised, so a
-    /// reply Silero missed is not lost.
-    #[test]
-    fn a_piece_without_detected_speech_is_kept_whole() {
-        let mut samples = vec![0.004; 10];
-        prepare(&mut samples, &[]);
-        assert!(samples.iter().all(|sample| *sample > 0.1), "{samples:?}");
     }
 }

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **The built-in Whisper no longer writes lines nobody said into a silent or noisy stretch.** Audio in which speech detection finds no speech is not transcribed.
 - **A crash while a recording's `recording.arec` is written no longer leaves a cut-off document that `screenyap recover` refuses to replace.**
 - **Names and terms you list are far more likely to be transcribed as you spell them, and the language can be fixed instead of detected.** `transcription.vocabulary` and `transcription.language`, given to the endpoint and to the built-in Whisper.
 - **Each drawing also gets a frame strip: eight small frames from a second before it to a second after it, so layout shifts and flicker show without the video.**
