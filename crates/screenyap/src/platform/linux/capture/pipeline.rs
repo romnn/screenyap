@@ -549,6 +549,12 @@ pub(super) fn watch_bus(pipeline: &gst::Pipeline) -> eyre::Result<watch::Receive
     Ok(receiver)
 }
 
+/// Whether the MP4 at `video` holds any video: a fragment, which `mp4mux` starts with a `moof`
+/// box, rather than the header alone.
+pub(super) fn holds_video(video: &Path) -> bool {
+    std::fs::read(video).is_ok_and(|bytes| bytes.windows(4).any(|window| window == b"moof"))
+}
+
 /// Resolves once the encoder has put out its first frame, so a take counts as started only
 /// once its video is being written, and an encoder that cannot work here fails the start.
 pub(super) fn first_encoded(pipeline: &gst::Pipeline) -> eyre::Result<oneshot::Receiver<()>> {
@@ -717,11 +723,18 @@ mod tests {
                 "{encoder:?} did not finish"
             );
 
+            assert!(holds_video(&video), "{encoder:?}");
             let wanted = [Duration::from_millis(500), Duration::from_millis(1_500)];
             let frames = crate::platform::read_frames(&video, &wanted, 640)?;
             let at: Vec<Duration> = frames.iter().map(|frame| frame.at).collect();
             assert_eq!(at, wanted, "{encoder:?}");
         }
+        // A file without fragments, such as a header a failed start left, holds no video.
+        std::fs::write(
+            folder.join("header.mp4"),
+            b"\0\0\0\x18ftypisom\0\0\0\0isommp41",
+        )?;
+        assert!(!holds_video(&folder.join("header.mp4")));
         std::fs::remove_dir_all(&folder)?;
         Ok(())
     }
