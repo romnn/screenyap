@@ -16,11 +16,11 @@ use symphonia::core::formats::{FormatOptions, FormatReader};
 use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 
-use super::FOLDER_NAME;
+use super::{FOLDER_NAME, FRAMES_DIR, speech_frames};
 
 use crate::arec::{self, Evidence, Recording, VideoInfo};
 use crate::platform::FRAMES_PER_SECOND;
-use crate::transcribe::Transcriber;
+use crate::transcribe::{Transcriber, TranscriptOutcome};
 
 /// The sole right to finish a recording folder, held by the daemon from a take's start until its
 /// document is written, or by `recover`.
@@ -82,6 +82,28 @@ pub(super) async fn publish(
     })
     .await??;
     let (transcript, evidence) = tokio::join!(transcriber.transcribe(&video_path), evidence);
+    let speech_frames = match &transcript {
+        TranscriptOutcome::Transcribed(transcript) => {
+            let moments = match &evidence {
+                Evidence::Captured { moments, .. } => moments.as_slice(),
+                Evidence::VideoOnly => &[],
+            };
+            let starts = speech_frames::uncovered(&transcript.segments, moments);
+            let frames_dir = folder.join(FRAMES_DIR);
+            tokio::task::spawn_blocking(move || {
+                if let Err(err) = std::fs::create_dir_all(&frames_dir) {
+                    tracing::warn!(?err, "failed to create the frames folder");
+                }
+                speech_frames::save(&video_path, &frames_dir, &starts)
+            })
+            .await
+            .unwrap_or_else(|err| {
+                tracing::warn!(?err, "the frames of the speech failed");
+                Vec::new()
+            })
+        }
+        TranscriptOutcome::Failed { .. } => Vec::new(),
+    };
     let document = Recording {
         created,
         duration: video.duration,
@@ -92,6 +114,7 @@ pub(super) async fn publish(
         },
         transcript,
         evidence,
+        speech_frames,
     }
     .render();
     write_new(folder, &document)

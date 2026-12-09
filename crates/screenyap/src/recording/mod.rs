@@ -17,6 +17,7 @@ use crate::transcribe::Transcriber;
 use stills::FRAMES_DIR;
 
 mod document;
+mod speech_frames;
 mod stills;
 mod strips;
 
