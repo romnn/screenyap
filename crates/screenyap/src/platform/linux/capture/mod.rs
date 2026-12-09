@@ -219,8 +219,7 @@ impl Capture {
         pipeline::start_tracks_together(&pipeline, &timing)?;
         pipeline::report_sources_ending(&pipeline)?;
         let frames = pipeline::forward_frames(&pipeline, &timing)?;
-        let first_frame = pipeline::first_output(&pipeline, "encoder")?;
-        let first_audio = pipeline::first_output(&pipeline, "mic")?;
+        let first_output = pipeline::first_encoded(&pipeline)?;
         let progress = pipeline::watch_bus(&pipeline)?;
         let screen_watch = guard
             .map(|guard| pipeline::end_on_change(&pipeline, guard))
@@ -233,7 +232,7 @@ impl Capture {
 
         let started = tokio::time::timeout(
             START_TIMEOUT,
-            pipeline::wait_for_start(mapping, first_frame, first_audio, &timing, progress.clone()),
+            pipeline::wait_for_start(mapping, first_output, &timing, progress.clone()),
         )
         .await;
         let mapping = match started {
@@ -343,15 +342,10 @@ impl Capture {
         // Sending the event can block while the sources are busy, so it runs off the runtime.
         let sent = tokio::task::spawn_blocking({
             let pipeline = pipeline.clone();
-            move || {
-                if let Err(err) = pipeline::end_microphone(&pipeline) {
-                    tracing::warn!(?err, "failed to end the microphone's stream");
-                }
-                pipeline.send_event(gst::event::Eos::new())
-            }
+            move || pipeline::end_streams(&pipeline)
         })
         .await;
-        if !matches!(sent, Ok(true)) {
+        if !matches!(sent, Ok(Ok(true))) {
             tracing::debug!(?sent, "the pipeline was already ending");
         }
         let finished = progress

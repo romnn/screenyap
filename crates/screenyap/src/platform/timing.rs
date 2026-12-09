@@ -133,7 +133,8 @@ impl Timing {
         Some(running - paused)
     }
 
-    fn origin(&self) -> Option<u64> {
+    /// Time zero of the file, as a running time, once known.
+    pub fn origin(&self) -> Option<u64> {
         let origin = self.origin.load(Ordering::Acquire);
         (origin != UNSET).then_some(origin)
     }

@@ -222,8 +222,11 @@ pub(super) fn description(
     // The microphone is mixed over a live silent source, so the audio track goes on when the
     // microphone stops delivering without ending, and `mp4mux`, which interleaves the tracks by
     // time, keeps writing the video's fragments instead of waiting for audio that does not come.
-    // The mixer waits 2 s for microphone audio that comes late, which happens only when the
-    // microphone queue's thread is starved, since `pulsesrc` stamps a buffer when it delivers it.
+    // The mixer waits up to 3 s for the microphone's audio, which `pulsesrc` stamps with the time
+    // it was captured, so only audio whose thread was starved for longer is lost, and while the
+    // microphone stalls the video reaches the disk 3 s late.
+    // It places every buffer at its own time rather than smoothing over a jump, so the cuts and
+    // time zero see the microphone's own times.
     // The screen's frames wait for the encoder in a queue of 3 s of video that drops new frames
     // when full, so a slow encoder never blocks the screen source, which would capture nothing
     // while `videorate` filled the stall with the nearest frame.
@@ -252,9 +255,10 @@ pub(super) fn description(
          {microphone} ! audioconvert ! audioresample \
              ! audio/x-raw,rate=48000,channels=1 \
              ! queue name=audio max-size-time=0 max-size-buffers=0 max-size-bytes=0 ! speech. \
-         audiotestsrc is-live=true wave=silence ! audio/x-raw,rate=48000,channels=1 \
-             ! queue max-size-time=0 max-size-buffers=0 max-size-bytes=0 ! speech. \
-         audiomixer name=speech latency=2000000000 ! audio/x-raw,rate=48000,channels=1 \
+         audiotestsrc name=silence is-live=true wave=silence \
+             ! audio/x-raw,rate=48000,channels=1 ! speech. \
+         audiomixer name=speech latency=3000000000 discont-wait=0 \
+             ! audio/x-raw,rate=48000,channels=1 \
              ! queue max-size-time=0 max-size-buffers=0 max-size-bytes=0 \
              ! {audio_encoder} name=audio_encoder \
              ! queue max-size-time=0 max-size-buffers=0 max-size-bytes=0 ! mux. \
@@ -379,6 +383,16 @@ pub(super) fn start_tracks_together(
             gst::PadProbeReturn::Drop
         }
     });
+    // Time zero is the microphone's first audio after the screen started, not the mixer's, which
+    // may come out late with silence stamped from before the microphone started.
+    let heard = Arc::clone(timing);
+    static_pad(&element(pipeline, "mic")?, "src")?.add_probe(
+        gst::PadProbeType::BUFFER,
+        move |_, info| match info.buffer().and_then(|buffer| buffer.pts()) {
+            Some(running) if heard.admit_audio(running.nseconds()) => gst::PadProbeReturn::Remove,
+            _ => gst::PadProbeReturn::Ok,
+        },
+    );
     let microphone = static_pad(&element(pipeline, "audio_encoder")?, "sink")?;
     let audio_timing = Arc::clone(timing);
     let layout = OnceLock::new();
@@ -411,7 +425,7 @@ enum Cut {
     Replace(gst::Buffer),
 }
 
-/// Keeps the samples of `buffer` outside the cuts, on the cut timeline.
+/// Keeps the samples of `buffer` from time zero on and outside the cuts, on the cut timeline.
 fn cut_audio(buffer: Option<&gst::Buffer>, layout: &gst_audio::AudioInfo, timing: &Timing) -> Cut {
     let Some(buffer) = buffer else {
         return Cut::Drop;
@@ -419,9 +433,9 @@ fn cut_audio(buffer: Option<&gst::Buffer>, layout: &gst_audio::AudioInfo, timing
     let Some(running) = buffer.pts().map(gst::ClockTime::nseconds) else {
         return Cut::Drop;
     };
-    if !timing.admit_audio(running) {
+    let Some(origin) = timing.origin() else {
         return Cut::Drop;
-    }
+    };
     let rate = u64::from(layout.rate());
     let frame = usize::try_from(layout.bpf()).unwrap_or(0);
     if rate == 0 || frame == 0 {
@@ -435,7 +449,7 @@ fn cut_audio(buffer: Option<&gst::Buffer>, layout: &gst_audio::AudioInfo, timing
         |time: u64| (u128::from(time - running) * u128::from(rate)).div_ceil(1_000_000_000);
     let until = at(u64::try_from(samples).unwrap_or(u64::MAX));
     let ranges: Vec<(usize, usize)> = timing
-        .kept(running, until)
+        .kept(running.max(origin), until)
         .into_iter()
         .filter_map(|(start, end)| {
             let first = usize::try_from(first_at(start)).ok()?;
@@ -572,30 +586,25 @@ pub(super) fn holds_video(video: &Path) -> bool {
     std::fs::read(video).is_ok_and(|bytes| bytes.windows(4).any(|window| window == b"moof"))
 }
 
-/// Ends the microphone's stream behind everything it has delivered, so the stop never waits on
-/// a microphone that stalled: the pipeline's end of stream reaches the microphone only when it
-/// delivers again.
+/// Ends every stream but the microphone's own source, so the muxer finalizes the file; returns
+/// whether every part took the end.
 ///
-/// Its queue takes the end of stream after the audio already waiting there; what the microphone
-/// has not delivered yet is after the stop's cut, which the file leaves out.
-pub(super) fn end_microphone(pipeline: &gst::Pipeline) -> eyre::Result<()> {
-    let input = static_pad(&element(pipeline, "audio")?, "sink")?;
-    if !input.send_event(gst::event::Eos::new()) {
-        tracing::debug!("the microphone's stream had already ended");
-    }
-    Ok(())
+/// A stalled `pulsesrc` holds its streaming lock while it waits for audio, so an end of stream
+/// sent to it, as one sent to the whole pipeline is, would wait as long as the stall lasts.
+/// The microphone's queue takes the end instead, behind the audio already waiting there; what
+/// the microphone delivers after it comes after the stop and is left out.
+pub(super) fn end_streams(pipeline: &gst::Pipeline) -> eyre::Result<bool> {
+    let screen = element(pipeline, "src")?.send_event(gst::event::Eos::new());
+    let silence = element(pipeline, "silence")?.send_event(gst::event::Eos::new());
+    let microphone =
+        static_pad(&element(pipeline, "audio")?, "sink")?.send_event(gst::event::Eos::new());
+    Ok(screen && silence && microphone)
 }
 
-/// Resolves once the element `name` has put out its first buffer.
-///
-/// A take counts as started only once the encoder has put out a frame, so an encoder that
-/// cannot work here fails the start, and once the microphone has delivered audio, since the
-/// silence it is mixed over would start the audio track without it.
-pub(super) fn first_output(
-    pipeline: &gst::Pipeline,
-    name: &str,
-) -> eyre::Result<oneshot::Receiver<()>> {
-    let output = static_pad(&element(pipeline, name)?, "src")?;
+/// Resolves once the encoder has put out its first frame, so a take counts as started only
+/// once its video is being written, and an encoder that cannot work here fails the start.
+pub(super) fn first_encoded(pipeline: &gst::Pipeline) -> eyre::Result<oneshot::Receiver<()>> {
+    let output = static_pad(&element(pipeline, "encoder")?, "src")?;
     let (sender, receiver) = oneshot::channel();
     // Probes run as `Fn`, so the one-shot sender is taken out from behind a lock.
     let sender = parking_lot::Mutex::new(Some(sender));
@@ -659,7 +668,6 @@ fn frame_from_sample(sample: &gst::Sample, timing: &Timing) -> Option<Frame> {
 pub(super) async fn wait_for_start(
     mapping: oneshot::Receiver<VideoMapping>,
     encoded: oneshot::Receiver<()>,
-    heard: oneshot::Receiver<()>,
     timing: &Timing,
     mut progress: watch::Receiver<Progress>,
 ) -> eyre::Result<VideoMapping> {
@@ -675,9 +683,6 @@ pub(super) async fn wait_for_start(
         encoded
             .await
             .wrap_err("the capture stopped before it encoded a frame")?;
-        heard
-            .await
-            .wrap_err("the capture stopped before the microphone delivered audio")?;
         eyre::Ok(mapping)
     };
     // A start that came with a failure counts as a start, so a retry follows only a failure
@@ -780,8 +785,9 @@ mod tests {
         Ok(())
     }
 
-    /// A microphone that stops delivering without ending its stream does not hold back the
-    /// video: its fragments keep reaching the disk, and the audio track goes on in silence.
+    /// A microphone whose thread is stuck, as a stalled `pulsesrc` is in its read, does not hold
+    /// back the video: its fragments keep reaching the disk, the stop finishes, and the video
+    /// runs through the stall.
     #[test]
     fn a_stalled_microphone_does_not_hold_back_the_video() -> eyre::Result<()> {
         gst::init()?;
@@ -790,37 +796,60 @@ mod tests {
         let video = folder.join("stalled.mp4");
         let pipeline = gst::parse::launch(&description(
             "videotestsrc name=src is-live=true ! video/x-raw,width=320,height=180",
-            "audiotestsrc name=mic is-live=true ! valve name=stall",
+            "audiotestsrc name=mic is-live=true",
             &video,
             Encoder::X264,
         ))?
         .downcast::<gst::Pipeline>()
         .map_err(|_| eyre::eyre!("not a pipeline"))?;
+        let timing = Arc::new(Timing::new());
+        start_tracks_together(&pipeline, &timing)?;
         // Nothing takes the frames here, which the appsink would otherwise wait for at the end.
         element(&pipeline, "frames")?.set_property("wait-on-eos", false);
+        // From 2 s on, the microphone's thread waits until the test lets it go.
+        let stall = Arc::new((parking_lot::Mutex::new(true), parking_lot::Condvar::new()));
+        let held = Arc::clone(&stall);
+        static_pad(&element(&pipeline, "mic")?, "src")?.add_probe(
+            gst::PadProbeType::BUFFER,
+            move |_, info| {
+                if info
+                    .buffer()
+                    .and_then(|buffer| buffer.pts())
+                    .is_some_and(|pts| pts.seconds() >= 2)
+                {
+                    let (stalled, release) = &*held;
+                    let mut stalled = stalled.lock();
+                    while *stalled {
+                        release.wait(&mut stalled);
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            },
+        );
         pipeline.set_state(gst::State::Playing)?;
-        std::thread::sleep(Duration::from_secs(2));
-        element(&pipeline, "stall")?.set_property("drop", true);
-        std::thread::sleep(Duration::from_millis(2_500));
+        // The mixer fills the stall with silence 3 s late, so the file grows again from 5 s on.
+        std::thread::sleep(Duration::from_millis(5_500));
         let during = std::fs::metadata(&video)?.len();
         std::thread::sleep(Duration::from_millis(2_500));
         let later = std::fs::metadata(&video)?.len();
-        end_microphone(&pipeline)?;
-        pipeline.send_event(gst::event::Eos::new());
+        end_streams(&pipeline)?;
         let bus = pipeline.bus().ok_or_eyre("the pipeline has no bus")?;
         let ended = bus.timed_pop_filtered(
             gst::ClockTime::from_seconds(30),
             &[gst::MessageType::Eos, gst::MessageType::Error],
         );
+        let (stalled, release) = &*stall;
+        *stalled.lock() = false;
+        release.notify_all();
         pipeline.set_state(gst::State::Null)?;
-        assert!(
-            later > during,
-            "the video stopped growing at {during} bytes"
-        );
+        assert!(later > during, "the file stopped growing at {during} bytes");
         assert!(
             ended.is_some_and(|message| matches!(message.view(), gst::MessageView::Eos(_))),
             "the capture did not finish"
         );
+        let wanted = [Duration::from_secs(7)];
+        let late = crate::platform::read_frames(&video, &wanted, |_, frame| frame.at)?;
+        assert_eq!(late.len(), 1, "the video ends before the stall did");
         std::fs::remove_dir_all(&folder)?;
         Ok(())
     }
