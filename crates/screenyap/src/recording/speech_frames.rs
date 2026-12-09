@@ -1,6 +1,7 @@
 //! Frames of the screen for speech that no drawing covers, so a remark about the screen, such as
 //! "look at these here" while scrolling, has a picture of what it refers to.
 
+use std::ops::RangeInclusive;
 use std::path::Path;
 use std::time::Duration;
 
@@ -13,61 +14,92 @@ use crate::transcribe::Segment;
 /// small enough that a take with many remarks stays light to read.
 const LONG_EDGE: u32 = 1280;
 
-/// How far before a drawing starts and after it ends its moment's pictures reach, as its strip
-/// does, so speech in that stretch is covered.
-const REACH: Duration = Duration::from_secs(1);
+/// Free space a recording's folder keeps for its document: no frame of speech is written that
+/// would leave less, since the frames are optional and `recording.arec` is not.
+const RESERVE_BYTES: u64 = 256 * 1024 * 1024;
 
-/// The starts of the `segments` that no moment's pictures cover.
-pub fn uncovered(segments: &[Segment], moments: &[DrawMoment]) -> Vec<Duration> {
+/// A transcript segment that no moment's pictures cover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Uncovered {
+    /// The segment's place in the transcript, counting from one, which names its frame.
+    pub number: usize,
+    pub start: Duration,
+}
+
+/// The `segments` that no moment's pictures cover: none of them falls between the first and
+/// the last picture of a moment, its still and strip.
+pub fn uncovered(segments: &[Segment], moments: &[DrawMoment]) -> Vec<Uncovered> {
+    let pictured: Vec<RangeInclusive<Duration>> = moments
+        .iter()
+        .filter_map(|moment| {
+            let times = moment.still.iter().map(|still| still.at).chain(
+                moment
+                    .strip
+                    .iter()
+                    .flat_map(|strip| strip.at.iter().copied()),
+            );
+            let first = times.clone().min()?;
+            let last = times.max()?;
+            Some(first..=last)
+        })
+        .collect();
     segments
         .iter()
-        .filter(|segment| {
-            !moments.iter().any(|moment| {
-                segment.start <= moment.finished + REACH
-                    && moment.started.saturating_sub(REACH) <= segment.end
-            })
+        .zip(1..)
+        .filter(|(segment, _)| {
+            !pictured
+                .iter()
+                .any(|span| segment.start <= *span.end() && *span.start() <= segment.end)
         })
-        .map(|segment| segment.start)
+        .map(|(segment, number)| Uncovered {
+            number,
+            start: segment.start,
+        })
         .collect()
 }
 
-/// Saves the frame of `video` at each of `starts`, in order, in `frames_dir`, and returns those
-/// it saved.
+/// Saves the frame of `video` on screen at the start of each `wanted` segment in `frames_dir`,
+/// one at a time as each is read, and returns those it saved.
 ///
-/// A frame that cannot be read or written is left out; the reason is logged.
-pub fn save(video: &Path, frames_dir: &Path, starts: &[Duration]) -> Vec<SpeechFrame> {
-    let frames = match platform::read_frames(video, starts, |frame| frame.shrink(LONG_EDGE)) {
-        Ok(frames) => frames,
-        Err(err) => {
-            tracing::warn!(?err, "failed to read the frames of the speech");
-            return Vec::new();
+/// A frame that cannot be read or written is left out, and the reason logged; so is every frame
+/// once the disk is nearly full.
+pub fn save(video: &Path, frames_dir: &Path, wanted: &[Uncovered]) -> Vec<SpeechFrame> {
+    let starts: Vec<Duration> = wanted.iter().map(|segment| segment.start).collect();
+    let mut saved = Vec::new();
+    let read = platform::read_frames(video, &starts, |start, frame| {
+        let Some(segment) = wanted.iter().find(|segment| segment.start == start) else {
+            return;
+        };
+        if !has_room(frames_dir) {
+            tracing::warn!("the disk is nearly full, so speech gets no frame of the screen");
+            return;
         }
-    };
-    // A frame shows the screen from its time to the next one's, so each start takes the last
-    // frame read at or before it, a frame being read for each start that has one.
-    let half_frame = Duration::from_secs(1) / (2 * platform::FRAMES_PER_SECOND);
-    starts
-        .iter()
-        .filter_map(|&start| {
-            let frame = frames
-                .iter()
-                .rev()
-                .find(|frame| frame.at <= start + half_frame)?;
-            let name = format!("{:012}-speech.png", start.as_millis());
-            write_png(frame, &frames_dir.join(&name))
-                .inspect_err(|err| tracing::warn!(?err, "failed to save a frame of the speech"))
-                .ok()?;
-            Some(SpeechFrame {
+        let name = format!("{:012}-{}-speech.png", start.as_millis(), segment.number);
+        match write_png(&frame.shrink(LONG_EDGE), &frames_dir.join(&name)) {
+            Ok(()) => saved.push(SpeechFrame {
                 start,
                 file: format!("{}/{name}", super::FRAMES_DIR),
-            })
-        })
-        .collect()
+            }),
+            Err(err) => tracing::warn!(?err, "failed to save a frame of the speech"),
+        }
+    });
+    if let Err(err) = read {
+        tracing::warn!(?err, "failed to read the frames of the speech");
+    }
+    saved
+}
+
+/// Whether the disk holding `folder` keeps [`RESERVE_BYTES`] free.
+fn has_room(folder: &Path) -> bool {
+    rustix::fs::statvfs(folder).map_or(true, |stats| {
+        stats.f_bavail.saturating_mul(stats.f_frsize) >= RESERVE_BYTES
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arec::{Still, Strip};
     use crate::drawing::Shape;
     use crate::geometry::Rect;
 
@@ -79,16 +111,23 @@ mod tests {
         }
     }
 
-    /// Speech during a drawing, or within a second of it, is covered by its moment; speech
-    /// further away gets a frame of its own.
+    /// Speech while a moment's pictures were taken is covered by it; speech outside them, and
+    /// speech near a drawing that has no pictures, gets a frame of its own.
     #[test]
-    fn speech_away_from_every_drawing_is_uncovered() {
-        let moment = DrawMoment {
+    fn speech_outside_every_moments_pictures_is_uncovered() {
+        let moment = |still: Option<u64>, strip: &[u64]| DrawMoment {
             shape: Shape::Rectangle,
             started: Duration::from_secs(10),
             finished: Duration::from_secs(12),
-            still: None,
-            strip: None,
+            still: still.map(|at| Still {
+                file: String::new(),
+                crop: None,
+                at: Duration::from_millis(at),
+            }),
+            strip: (!strip.is_empty()).then(|| Strip {
+                file: String::new(),
+                at: strip.iter().copied().map(Duration::from_millis).collect(),
+            }),
             bounds: Rect {
                 x: 0.0,
                 y: 0.0,
@@ -96,42 +135,49 @@ mod tests {
                 height: 0.1,
             },
         };
+        // The strip was cut short at 12.2 s, so speech from 12.4 s on is not pictured.
+        let pictured = moment(Some(12_050), &[9_100, 9_900, 12_100, 12_150]);
+        let unpictured = moment(None, &[]);
         let segments = [
             segment(0, 5_000),
             segment(5_000, 9_500),
-            segment(12_500, 20_000),
+            segment(12_400, 20_000),
             segment(21_000, 25_000),
         ];
-        assert_eq!(
-            uncovered(&segments, std::slice::from_ref(&moment)),
-            [Duration::ZERO, Duration::from_secs(21)]
-        );
+        let starts: Vec<(usize, u128)> = uncovered(&segments, &[pictured, unpictured])
+            .into_iter()
+            .map(|segment| (segment.number, segment.start.as_millis()))
+            .collect();
+        assert_eq!(starts, [(1, 0), (3, 12_400), (4, 21_000)]);
     }
 
-    /// Each uncovered start in a real video gets its frame, named after the start.
+    /// Each wanted start in a real video gets the frame on screen then, named after its line,
+    /// and a start past the end of the video gets none rather than an earlier frame.
     #[test]
-    fn each_start_gets_a_frame_of_the_video() {
+    fn each_start_gets_its_own_frame_of_the_video() {
         let video =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("src/recording/fixtures/three-seconds.mp4");
         let frames_dir =
             std::env::temp_dir().join(format!("screenyap-speech-{}", std::process::id()));
         std::fs::create_dir_all(&frames_dir).unwrap();
+        let wanted = [(1, 500), (2, 2_000), (3, 3_200)].map(|(number, start)| Uncovered {
+            number,
+            start: Duration::from_millis(start),
+        });
 
-        let saved = save(
-            &video,
-            &frames_dir,
-            &[Duration::from_millis(500), Duration::from_millis(2_000)],
-        );
+        let saved = save(&video, &frames_dir, &wanted);
 
         let files: Vec<&str> = saved.iter().map(|frame| frame.file.as_str()).collect();
         assert_eq!(
             files,
             [
-                "frames/000000000500-speech.png",
-                "frames/000000002000-speech.png"
+                "frames/000000000500-1-speech.png",
+                "frames/000000002000-2-speech.png"
             ]
         );
-        assert!(frames_dir.join("000000002000-speech.png").exists());
+        let first = std::fs::read(frames_dir.join("000000000500-1-speech.png")).unwrap();
+        let second = std::fs::read(frames_dir.join("000000002000-2-speech.png")).unwrap();
+        assert_ne!(first, second);
         std::fs::remove_dir_all(&frames_dir).unwrap();
     }
 }

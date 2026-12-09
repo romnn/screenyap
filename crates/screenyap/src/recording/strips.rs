@@ -75,7 +75,7 @@ fn strip(
     // after the drawing never stands in for the time before it.
     let mut frames = Vec::new();
     for stretch in [&window.before, &window.after] {
-        let read = platform::read_frames(video, &times(stretch), |frame| {
+        let read = platform::read_frames(video, &times(stretch), |_, frame| {
             let crop = frame.crop(PixelRect::around(
                 &drawing.bounds,
                 frame.width,
@@ -302,7 +302,7 @@ mod tests {
     fn a_time_inside_a_gap_reads_the_frame_before_it() {
         let video = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/recording/fixtures/gap.mp4");
         let wanted = [1_250, 1_600, 1_700].map(Duration::from_millis);
-        let frames = platform::read_frames(&video, &wanted, |frame| frame).unwrap();
+        let frames = platform::read_frames(&video, &wanted, |_, frame| frame).unwrap();
         let at: Vec<u128> = frames.iter().map(|frame| frame.at.as_millis()).collect();
         assert_eq!(at, [983, 1600, 1700]);
     }

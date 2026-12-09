@@ -16,20 +16,20 @@ use objc2_foundation::{NSString, NSURL};
 use super::clock;
 use crate::video::Frame;
 
-/// The frames of `video` at `times`, which are in order, each as `each` makes it of the decoded
-/// frame; a time past the end of the video gets no frame.
+/// What `each` makes of the frame of `video` on screen at each of `times`, which are in order,
+/// given the time it was wanted for; a time past the end of the video gets no frame.
 ///
-/// Only what `each` returns is kept, so a reader that wants a small part of each frame never
-/// holds several whole ones.
+/// Only what `each` returns is kept, so a reader that wants a small part of each frame, or saves
+/// each one as it comes, never holds several whole ones.
 ///
 /// # Errors
 ///
 /// Returns an error when the video's path is not UTF-8 or a decoded frame cannot be drawn.
-pub fn read_frames(
+pub fn read_frames<T>(
     video: &Path,
     times: &[Duration],
-    each: impl FnMut(Frame) -> Frame,
-) -> eyre::Result<Vec<Frame>> {
+    each: impl FnMut(Duration, Frame) -> T,
+) -> eyre::Result<Vec<T>> {
     // The reading runs on a blocking thread with no pool of its own, so the Objective-C objects
     // it makes are released here rather than piling up take after take.
     autoreleasepool(|_| read(video, times, each))
@@ -39,11 +39,11 @@ pub fn read_frames(
     unsafe_code,
     reason = "AVFoundation's image generator is reached through calls objc2 marks unsafe"
 )]
-fn read(
+fn read<T>(
     video: &Path,
     times: &[Duration],
-    mut each: impl FnMut(Frame) -> Frame,
-) -> eyre::Result<Vec<Frame>> {
+    mut each: impl FnMut(Duration, Frame) -> T,
+) -> eyre::Result<Vec<T>> {
     let path = video.to_str().ok_or_eyre("the video's path is not UTF-8")?;
     let url = NSURL::fileURLWithPath(&NSString::from_str(path));
     // SAFETY: the URL is a file URL and no options are passed.
@@ -77,7 +77,7 @@ fn read(
         let at = clock::nanos(actual)
             .and_then(|nanos| u64::try_from(nanos).ok())
             .map_or(time, Duration::from_nanos);
-        frames.push(each(bitmap(&image, at)?));
+        frames.push(each(time, bitmap(&image, at)?));
     }
     Ok(frames)
 }

@@ -88,19 +88,23 @@ pub(super) async fn publish(
                 Evidence::Captured { moments, .. } => moments.as_slice(),
                 Evidence::VideoOnly => &[],
             };
-            let starts = speech_frames::uncovered(&transcript.segments, moments);
+            let wanted = speech_frames::uncovered(&transcript.segments, moments);
             let frames_dir = folder.join(FRAMES_DIR);
-            tokio::task::spawn_blocking(move || {
-                if let Err(err) = std::fs::create_dir_all(&frames_dir) {
-                    tracing::warn!(?err, "failed to create the frames folder");
-                }
-                speech_frames::save(&video_path, &frames_dir, &starts)
-            })
-            .await
-            .unwrap_or_else(|err| {
-                tracing::warn!(?err, "the frames of the speech failed");
+            if wanted.is_empty() {
                 Vec::new()
-            })
+            } else {
+                tokio::task::spawn_blocking(move || {
+                    if let Err(err) = std::fs::create_dir_all(&frames_dir) {
+                        tracing::warn!(?err, "failed to create the frames folder");
+                    }
+                    speech_frames::save(&video_path, &frames_dir, &wanted)
+                })
+                .await
+                .unwrap_or_else(|err| {
+                    tracing::warn!(?err, "the frames of the speech failed");
+                    Vec::new()
+                })
+            }
         }
         TranscriptOutcome::Failed { .. } => Vec::new(),
     };

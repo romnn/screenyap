@@ -11,8 +11,9 @@ A reader then had the words without the screen they referred to, and either gues
 ## Decision
 
 Each transcript segment that no moment's pictures cover gets a frame of the screen at the segment's start, read back from the finished `recording.mp4` once the transcript is made.
-A segment is covered when it overlaps a drawing or the second before or after it, which the drawing's strip shows.
-The frame is `<start>-speech.png` in `frames/`, at most 1280 pixels on its long edge, so a page's headings and layout stay legible while a take with many remarks stays light, and the transcript line links it as `[screen]`.
+A segment is covered when it overlaps the stretch from a moment's first picture to its last, its still and its strip as they were saved; a moment without pictures covers nothing.
+The frame is `<start>-<line>-speech.png` in `frames/`, named after the line's place in the transcript, at most 1280 pixels on its long edge, so a page's headings and layout stay legible while a take with many remarks stays light, and the transcript line links it as `[screen]`.
+Each frame is saved as it is read, so a long take never holds many in memory, and none is written that would leave less than 256 MB free on the disk, which `recording.arec` needs more.
 `screenyap recover` makes these frames too, for every segment, since it knows no drawings.
 A frame that cannot be read or written is left out and logged.
 
