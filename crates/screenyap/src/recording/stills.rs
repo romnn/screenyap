@@ -114,10 +114,11 @@ fn file_name(at: Duration) -> String {
     format!("{:012}.png", at.as_millis())
 }
 
-/// The file name of the crop of the still taken at `at`, which sorts beside the still.
+/// The file name of the crop for the drawing finished at `finished`, named after the drawing
+/// rather than its frame, since two drawings can share a frame but not their crops.
 #[must_use]
-fn crop_name(at: Duration) -> String {
-    format!("{:012}-crop.png", at.as_millis())
+fn crop_name(finished: Duration) -> String {
+    format!("{:012}-crop.png", finished.as_millis())
 }
 
 /// Writes `frame` as an RGB PNG.
@@ -181,7 +182,7 @@ pub async fn find_still(
         );
         return None;
     };
-    save_still(frame, bounds, frames_dir).await
+    save_still(frame, bounds, not_before, frames_dir).await
 }
 
 /// The first frame the search sees that shows the drawing, as [`find_still`] bounds it.
@@ -219,20 +220,30 @@ async fn first_showing(
     }
 }
 
-async fn save_still(frame: Arc<Frame>, bounds: Rect, frames_dir: PathBuf) -> Option<Still> {
-    let (name, crop) = (file_name(frame.at), crop_name(frame.at));
+/// Saves `frame` and its region around the drawing's `bounds`; a crop that cannot be written
+/// leaves the still without one.
+async fn save_still(
+    frame: Arc<Frame>,
+    bounds: Rect,
+    finished: Duration,
+    frames_dir: PathBuf,
+) -> Option<Still> {
+    let (name, crop) = (file_name(frame.at), crop_name(finished));
     let at = frame.at;
     let (path, crop_path) = (frames_dir.join(&name), frames_dir.join(&crop));
     let written = tokio::task::spawn_blocking(move || {
         write_png(&frame, &path)?;
         let region = PixelRect::around(&bounds, frame.width, frame.height);
-        write_png(&frame.crop(region), &crop_path)
+        let cropped = write_png(&frame.crop(region), &crop_path)
+            .inspect_err(|err| tracing::warn!(?err, "failed to save the crop of a still"))
+            .is_ok();
+        Ok::<_, StillError>(cropped)
     })
     .await;
     match written {
-        Ok(Ok(())) => Some(Still {
+        Ok(Ok(cropped)) => Some(Still {
             file: format!("{FRAMES_DIR}/{name}"),
-            crop: format!("{FRAMES_DIR}/{crop}"),
+            crop: cropped.then(|| format!("{FRAMES_DIR}/{crop}")),
             at,
         }),
         Ok(Err(err)) => {
@@ -364,7 +375,9 @@ mod tests {
         frames.send_replace(Some(frame_at(Duration::from_millis(2_400))));
         let still = still.await?.ok_or_else(|| eyre::eyre!("no still"))?;
         assert_eq!(still.at, Duration::from_millis(2_400));
-        assert!(frames_dir.join("000000002400-crop.png").exists());
+        // The crop is named after the drawing, finished at one second.
+        assert_eq!(still.crop.as_deref(), Some("frames/000000001000-crop.png"));
+        assert!(frames_dir.join("000000001000-crop.png").exists());
         std::fs::remove_dir_all(&frames_dir)?;
         Ok(())
     }

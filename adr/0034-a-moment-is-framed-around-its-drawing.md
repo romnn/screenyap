@@ -12,10 +12,10 @@ A whole frame can also hold earlier drawings still on screen and red boxes the p
 
 Each moment's region is its drawing's bounds with half their size added on each side, at least 240 pixels on a side, moved inside the frame.
 
-- Beside its still, each moment gets the still's region at full resolution, `<time>-crop.png`, cut from the same captured frame, and named in the moment as `crop_url`.
-  The whole frame stays, for context.
-- The strip shows the same region, four frames from the second before the drawing started and four from the second after it was finished, none from while it was drawn, each at most 480 pixels on its long edge, so a region around a drawing usually keeps the video's own resolution.
-  It still stays between the hide cuts around the drawing and within the video.
+- Beside its still, each moment gets the still's region at full resolution, `<time>-crop.png` named after the drawing's time, cut from the same captured frame, and named in the moment as `crop_url`.
+  The whole frame stays, for context, and stands in where the crop cannot be written.
+- The strip shows the same region, up to four frames from the second before the drawing started and up to four from the second after it was finished, none from while it was drawn, each at most 480 pixels on its long edge, so a region around a drawing usually keeps the video's own resolution.
+  It stays between the hide cuts around the drawing and within the video, so a drawing near a cut or the end has fewer frames, and each half keeps only frames from its own side of the drawing.
 
 The platforms' frame readers hand each decoded frame to the strip, which crops and scales it, so a reader never holds several whole frames.
 

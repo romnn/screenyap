@@ -56,21 +56,26 @@ pub fn strips(
 /// The strip of the frames of `video` in `window`, of the region around `drawing`, named after
 /// the drawing's moment.
 fn strip(video: &Path, frames_dir: &Path, drawing: &Drawing, window: &Window) -> Option<Strip> {
-    let frames = platform::read_frames(video, &times(window), |frame| {
-        frame
-            .crop(PixelRect::around(
+    // Each side is read on its own and keeps only its own frames, so a frame read for the time
+    // after the drawing never stands in for the time before it.
+    let mut frames = Vec::new();
+    for stretch in [&window.before, &window.after] {
+        let read = platform::read_frames(video, &times(stretch), |frame| {
+            let crop = frame.crop(PixelRect::around(
                 &drawing.bounds,
                 frame.width,
                 frame.height,
-            ))
-            .shrink(LONG_EDGE)
-    })
-    .inspect_err(|err| tracing::warn!(?err, "failed to read the frames of a strip"))
-    .ok()?;
-    let mut frames: Vec<Frame> = frames
-        .into_iter()
-        .filter(|frame| window.before.contains(&frame.at) || window.after.contains(&frame.at))
-        .collect();
+            ));
+            if crop.width.max(crop.height) <= LONG_EDGE {
+                crop
+            } else {
+                crop.shrink(LONG_EDGE)
+            }
+        })
+        .inspect_err(|err| tracing::warn!(?err, "failed to read the frames of a strip"))
+        .ok()?;
+        frames.extend(read.into_iter().filter(|frame| stretch.contains(&frame.at)));
+    }
     frames.dedup_by_key(|frame| frame.at);
     if frames.len() < 2 {
         tracing::debug!(?window, "too few frames around a drawing for a strip");
@@ -107,22 +112,22 @@ fn window(drawing: &Drawing, cuts: &[Duration], length: Option<Duration>) -> Win
         .into_iter()
         .flatten()
         .fold(finished + AFTER, Duration::min);
+    let length = length.unwrap_or(Duration::MAX);
     Window {
-        before: start..started,
+        before: start..started.min(length),
         after: finished..end,
     }
 }
 
-/// The middles of `FRAMES / 2` equal parts of each stretch of `window` that has any length.
-fn times(window: &Window) -> Vec<Duration> {
+/// The middles of `FRAMES / 2` equal parts of `stretch`, none when it has no length.
+fn times(stretch: &Range<Duration>) -> Vec<Duration> {
+    if stretch.is_empty() {
+        return Vec::new();
+    }
     let parts = FRAMES / 2;
-    [&window.before, &window.after]
-        .into_iter()
-        .filter(|stretch| !stretch.is_empty())
-        .flat_map(|stretch| {
-            let span = stretch.end.saturating_sub(stretch.start);
-            (0..parts).map(move |part| stretch.start + span * (2 * part + 1) / (2 * parts))
-        })
+    let span = stretch.end.saturating_sub(stretch.start);
+    (0..parts)
+        .map(|part| stretch.start + span * (2 * part + 1) / (2 * parts))
         .collect()
 }
 
@@ -186,7 +191,8 @@ mod tests {
     /// after it, none from while it is drawn.
     #[test]
     fn a_strip_shows_the_second_before_and_after_its_drawing() {
-        let times = times(&window(&drawing(10_000, 12_000), &[], None));
+        let window = window(&drawing(10_000, 12_000), &[], None);
+        let times = [times(&window.before), times(&window.after)].concat();
         let millis: Vec<u128> = times.iter().map(Duration::as_millis).collect();
         assert_eq!(millis, [9125, 9375, 9625, 9875, 12125, 12375, 12625, 12875]);
     }
@@ -212,9 +218,17 @@ mod tests {
                 .end,
             length
         );
-        let first = times(&window(&drawing(0, 500), &[], None));
-        assert_eq!(first.len(), 4);
-        assert!(first.iter().all(|at| *at > Duration::from_millis(500)));
+        let first = window(&drawing(0, 500), &[], None);
+        assert_eq!(times(&first.before), []);
+        assert_eq!(times(&first.after).len(), 4);
+        // A drawing begun after the last frame that reached the file asks for none past it.
+        let late = window(&drawing(3_900, 4_000), &[], Some(Duration::from_secs(3)));
+        assert!(
+            times(&late.before)
+                .iter()
+                .all(|at| *at < Duration::from_secs(3))
+        );
+        assert_eq!(times(&late.after), []);
     }
 
     /// A drawing in a real video gets a strip of eight frames of the region around it, read
@@ -275,6 +289,31 @@ mod tests {
         let frames = platform::read_frames(&video, &wanted, |frame| frame).unwrap();
         let at: Vec<u128> = frames.iter().map(|frame| frame.at.as_millis()).collect();
         assert_eq!(at, [983, 1600, 1700]);
+    }
+
+    /// Where the encoder dropped frames after a drawing, the frame on screen then is from before
+    /// it and is left out, so the after half never shows the screen from before the drawing.
+    #[test]
+    fn a_strip_keeps_each_half_to_its_side_of_the_drawing() {
+        let video = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/recording/fixtures/gap.mp4");
+        let frames_dir =
+            std::env::temp_dir().join(format!("screenyap-strip-sides-{}", std::process::id()));
+        std::fs::create_dir_all(&frames_dir).unwrap();
+
+        let strips = strips(&video, &frames_dir, &[drawing(1_000, 1_250)], &[], None);
+
+        let strip = strips[0].as_ref().expect("the drawing has a strip");
+        let (before, after): (Vec<Duration>, Vec<Duration>) = strip
+            .at
+            .iter()
+            .partition(|at| **at < Duration::from_millis(1_000));
+        assert_eq!(before.len(), 4, "{:?}", strip.at);
+        assert!(
+            after.iter().all(|at| *at >= Duration::from_millis(1_250)),
+            "{:?}",
+            strip.at
+        );
+        std::fs::remove_dir_all(&frames_dir).unwrap();
     }
 
     /// Eight frames make two rows of four, with a dark line between them.
