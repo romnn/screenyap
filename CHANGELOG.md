@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Clicks are logged on macOS and in X11 sessions: each is a moment in `recording.arec`, with its position, and marked in the transcript.**
 - **Clicks are logged: each mouse button press is a moment in `recording.arec`, with its position, and marked in the transcript.** On Linux, run `screenyap setup` again to let screenyap read the mouse.
 - **On macOS, hiding the drawings now cuts the hidden stretch out of the video and the audio, as on Linux, and the stop chime is no longer recorded.**
 - **On a busy Linux machine the video now starts with the audio and runs up to the stop, and a moment's frame strip no longer shows a frame from before a skipped stretch as one inside it.**

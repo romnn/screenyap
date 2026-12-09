@@ -13,7 +13,7 @@ mod x11;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use color_eyre::eyre;
 use tokio::sync::{mpsc, oneshot};
@@ -24,10 +24,9 @@ pub use frames::read_frames;
 pub use input::setup;
 pub use sound::play;
 
-use crate::clock::MonotonicTime;
 use crate::drawing::{FinishedDrawing, Tool};
 use crate::keys::{Action, KeyTracker};
-use crate::platform::{CaptureRequest, Click, ClickPosition, DesktopEvents, TakeId, WindowInfo};
+use crate::platform::{CaptureRequest, DesktopEvents, TakeId, WindowInfo};
 use x11::Overlay;
 
 /// Runs `future` on `runtime` to its end.
@@ -79,9 +78,6 @@ struct Overlays {
     extension: Option<gnome_shell::Extension>,
     /// Whether the extension draws the current take, as [`Desktop::prepare_take`] chose.
     extension_draws: AtomicBool,
-    /// Whether the X server sees the pointer everywhere, as in an X11 session; under XWayland
-    /// it sees the pointer only over X11 windows.
-    x11_sees_pointer: bool,
 }
 
 impl Overlays {
@@ -109,28 +105,6 @@ impl Overlays {
         match self.drawing_extension() {
             Some(extension) => extension.set_hidden(hidden).await,
             None => self.x11.set_hidden(hidden).await,
-        }
-    }
-
-    /// Where the pointer is now, from the extension drawing the take or an X11 session's X
-    /// server, which a click just pressed is near; `None` where neither can say.
-    async fn pointer(&self) -> Option<ClickPosition> {
-        let point = if let Some(extension) = self.drawing_extension() {
-            extension.pointer().await
-        } else if self.x11_sees_pointer {
-            self.x11.pointer().await.map(Some)
-        } else {
-            Ok(None)
-        };
-        match point {
-            Ok(point) => point.map(|point| ClickPosition {
-                point,
-                exact: false,
-            }),
-            Err(err) => {
-                tracing::debug!(?err, "failed to read where the pointer is");
-                None
-            }
         }
     }
 
@@ -173,7 +147,7 @@ enum Drawing {
 /// Arming, tool changes and disarming all pass through this one task, so they apply in order.
 async fn route_keys(
     mut tracker: KeyTracker,
-    mut keys: mpsc::UnboundedReceiver<input::Input>,
+    mut keys: mpsc::UnboundedReceiver<input::TimedKeyEvent>,
     mut requests: mpsc::UnboundedReceiver<Drawing>,
     overlays: Arc<Overlays>,
     events: DesktopEvents,
@@ -183,16 +157,13 @@ async fn route_keys(
     let mut hidden = false;
     // The tool whose chord is held, armed or not, so arming applies a chord held through the
     // start.
-    let mut held = HeldTool::default();
+    let mut held = None;
     // Whether the armed take shows the recording pill.
     let mut pill = false;
     // Turns the X11 overlay's pill over while it shows; the extension times its own.
     let mut pill_clock: Option<tokio::time::Interval> = None;
     loop {
-        // Input waiting is handled before a request, so the presses before a disarm are clicks of
-        // the take it ends.
         let delivered = tokio::select! {
-            biased;
             _ = async {
                 match pill_clock.as_mut() {
                     Some(clock) => clock.tick().await,
@@ -204,35 +175,33 @@ async fn route_keys(
                 }
                 true
             }
-            input = keys.recv() => match input {
-                None => return,
-                // A press with a tool's chord held draws, and the hidden stretch is cut out.
-                Some(input::Input::Press { at, kernel }) => {
-                    !armed || hidden || held.at(kernel).is_some()
-                        || report_click(&overlays, &events.clicks, at).await
-                }
-                Some(input::Input::Key { event, at, kernel }) => {
+            key = keys.recv() => {
+                let Some(key) = key else { return };
                 let mut delivered = true;
-                for action in tracker.handle(event, at) {
+                for action in tracker.handle(key.event, key.at) {
                     delivered &= match action {
                         Action::Toggle(toggle) => events.toggles.send(toggle).is_ok(),
                         Action::SetTool(tool) => {
-                            held.set(tool, kernel);
+                            held = tool;
                             !armed || hidden || switch_tool(&overlays, tool, &events.drawings).await
                         }
                     };
                 }
                 delivered
-                }
-            },
+            }
             request = requests.recv() => match request {
                 Some(Drawing::Arm { done, pill: shows_pill }) => {
                     armed = true;
                     hidden = false;
                     pill = shows_pill;
                     let x11_pill = pill && overlays.drawing_extension().is_none();
-                    pill_clock = x11_pill.then(pill_ticks);
-                    let delivered = take_held(&overlays, held.now(), &events.drawings).await;
+                    pill_clock = x11_pill.then(|| {
+                        // A few ticks a second, so the time turns over close to each whole second.
+                        let mut clock = tokio::time::interval(PILL_TICK);
+                        clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        clock
+                    });
+                    let delivered = take_held(&overlays, held, &events.drawings).await;
                     if done.send(()).is_err() {
                         tracing::debug!("nobody waited for the drawing to start");
                     }
@@ -274,8 +243,7 @@ async fn route_keys(
                 Some(Drawing::Resume { done }) => {
                     hidden = false;
                     // A chord held through the show takes the pointer again.
-                    let delivered =
-                        !armed || take_held(&overlays, held.now(), &events.drawings).await;
+                    let delivered = !armed || take_held(&overlays, held, &events.drawings).await;
                     if done.send(()).is_err() {
                         tracing::debug!("nobody waited for drawing to resume");
                     }
@@ -287,60 +255,6 @@ async fn route_keys(
         if !delivered {
             return;
         }
-    }
-}
-
-/// The clock the X11 overlay's pill turns over by: a few ticks a second, so the time turns over
-/// close to each whole second.
-fn pill_ticks() -> tokio::time::Interval {
-    let mut clock = tokio::time::interval(PILL_TICK);
-    clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    clock
-}
-
-/// The tool whose chord is held, and the one held before it changed.
-///
-/// Each input device is read on its own, so a press can be read after a chord change it came
-/// before; it is judged by the chord held when it happened, by the kernel's clock.
-#[derive(Debug, Default)]
-struct HeldTool {
-    now: Option<Tool>,
-    /// When the tool last changed, and the one held before.
-    changed: Option<(SystemTime, Option<Tool>)>,
-}
-
-impl HeldTool {
-    fn now(&self) -> Option<Tool> {
-        self.now
-    }
-
-    /// The tool held when the kernel saw an event at `kernel`.
-    fn at(&self, kernel: SystemTime) -> Option<Tool> {
-        match self.changed {
-            Some((when, before)) if kernel < when => before,
-            _ => self.now,
-        }
-    }
-
-    /// Holds `tool` from the event at `kernel` on.
-    fn set(&mut self, tool: Option<Tool>, kernel: SystemTime) {
-        if tool != self.now {
-            self.changed = Some((kernel, self.now));
-            self.now = tool;
-        }
-    }
-}
-
-/// Sends a press that reached the apps as a click, where the pointer is now; a press whose
-/// place no one can say is left out. False once the daemon is gone.
-async fn report_click(
-    overlays: &Overlays,
-    clicks: &mpsc::UnboundedSender<Click>,
-    at: MonotonicTime,
-) -> bool {
-    match overlays.pointer().await {
-        Some(position) => clicks.send(Click { at, position }).is_ok(),
-        None => true,
     }
 }
 
@@ -393,7 +307,11 @@ impl Desktop {
         tracing::info!(?session, "connecting to the desktop");
         let connection = zbus::Connection::session().await?;
         let notifier = notify::Notifier::start(&connection).await?;
-        let overlay = Overlay::connect(drawings.clone(), session == Session::X11)?;
+        let overlay = Overlay::connect(
+            drawings.clone(),
+            events.clicks.clone(),
+            session == Session::X11,
+        )?;
         // The extension makes up for what Wayland keeps from X11 clients, which an X11 session
         // does not.
         let on_gnome = std::env::var("XDG_CURRENT_DESKTOP")
@@ -410,7 +328,6 @@ impl Desktop {
             x11: overlay,
             extension,
             extension_draws: AtomicBool::new(false),
-            x11_sees_pointer: session == Session::X11,
         });
         let (keys, key_events) = mpsc::unbounded_channel();
         input::spawn(keys)?;
@@ -675,34 +592,5 @@ impl Desktop {
         folder: Option<&std::path::Path>,
     ) -> eyre::Result<()> {
         self.notifier.send(summary, body, folder).await
-    }
-}
-
-/// Now on `CLOCK_MONOTONIC`, the clock the capture pipeline runs on.
-fn monotonic_now() -> MonotonicTime {
-    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
-    let seconds = u64::try_from(now.tv_sec).unwrap_or(0);
-    let nanos = u64::try_from(now.tv_nsec).unwrap_or(0);
-    MonotonicTime::from_nanos(seconds.saturating_mul(1_000_000_000).saturating_add(nanos))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A press read after a chord change it came before is judged by the chord held then, and
-    /// one after the change by the chord held now.
-    #[test]
-    fn a_press_is_judged_by_the_chord_held_when_it_happened() {
-        let at = |millis| SystemTime::UNIX_EPOCH + Duration::from_millis(millis);
-        let mut held = HeldTool::default();
-        held.set(Some(Tool::Pen), at(100));
-        held.set(None, at(500));
-        assert_eq!(held.at(at(400)), Some(Tool::Pen));
-        assert_eq!(held.at(at(600)), None);
-        assert_eq!(held.now(), None);
-        // A change to the same tool keeps the last real change.
-        held.set(None, at(700));
-        assert_eq!(held.at(at(400)), Some(Tool::Pen));
     }
 }

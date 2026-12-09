@@ -378,7 +378,7 @@ impl Recording {
 
             - Only the microphone is recorded, not the computer's own sound.
             - Scrolling and typing are not logged; they show only in the video.
-            - Clicks are logged only where screenyap can see them: a mouse's buttons, not a touchpad tap on Linux, and on Linux only with read access to the mouse and, under Wayland, GNOME Shell's extension drawing the take; no click moments does not mean nothing was clicked.
+            - Clicks are logged only on macOS and in X11 sessions, not under Wayland, so no click moments does not mean nothing was clicked.
             - Erasing and clearing drawings are not moments; the video shows their effect.
             - A drawing stays where it was drawn on the screen, so when the page scrolls or changes under it, later frames show it around other content.
         "});

@@ -32,7 +32,7 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::drawing::{FinishedDrawing, Tool};
 use crate::geometry::{Point, Rect};
-use crate::platform::WindowInfo;
+use crate::platform::{Click, WindowInfo};
 use pill::Pill;
 use setup::Setup;
 use state::State;
@@ -108,6 +108,7 @@ impl Overlay {
     /// Wayland compositor blends them.
     pub fn connect(
         drawings: mpsc::UnboundedSender<FinishedDrawing>,
+        clicks: mpsc::UnboundedSender<Click>,
         needs_compositing_manager: bool,
     ) -> eyre::Result<Self> {
         let (connection, screen) = x11rb::connect(None).wrap_err(
@@ -127,7 +128,7 @@ impl Overlay {
             stopped,
             screen,
         };
-        let state = State::new(connection, setup, receiver, drawings, screen_sender);
+        let state = State::new(connection, setup, receiver, drawings, clicks, screen_sender);
         std::thread::Builder::new()
             .name("overlay".to_owned())
             .spawn(move || {

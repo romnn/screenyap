@@ -5,25 +5,24 @@
 ## Context
 
 Feedback such as "when I click Settings, look at the layout change" is about what follows a click, but clicks were not recorded, so an agent had to scan the video frame by frame to find one ([#46](https://github.com/romnn/screenyap/issues/46)).
-A click is a moment the speaker chose, as a drawing is, and its time alone says where in the video to look.
-What each platform can see differs: macOS's event tap sees every press with its position; on Linux only evdev sees presses under every session, and it sees a mouse's buttons but not libinput's touchpad taps, and no position; GNOME Shell and an X11 session's X server can say where the pointer is, but only when asked, just after the press.
+A click is a moment the speaker chose, as a drawing is, and its time says where in the video to look.
+A click is a press the desktop delivered to an app; a press the overlay takes for drawing is none.
+Only the part of the desktop that delivers presses knows which is which: macOS's event tap routes every press itself, and in an X11 session the overlay knows whether its catch window holds the pointer when the X server reports a press.
+Under Wayland neither evdev, which sees every press but not where it went and orders it apart from the keys, nor GNOME Shell's extension, which sees only the presses its own layer takes, can tell.
 
 ## Decision
 
-Each press of a mouse button that reaches the apps during a take is a key moment with `source` `click`, at its time in the video, and is marked in the transcript among the lines of speech.
-Keystrokes stay unlogged, and a press made with a drawing tool's chord held draws and is no click.
+Each press of a mouse button that reaches an app during a take is a key moment with `source` `click`, at its time in the video and its place as fractions of the frame, and is marked in the transcript among the lines of speech.
+Keystrokes stay unlogged.
 
-- A click carries its position as fractions of the frame: macOS from the press itself; Linux from GNOME Shell's extension while it draws the take, or an X11 session's X server, read just after the press and marked `approximate`.
-  A press whose position no one can say, as under XWayland without the extension, whose X server sees the pointer only over its own windows, is left out, since it may have been on a monitor the video does not show.
+- macOS reports the presses its event tap passes to the apps, with each press's own position.
+- In an X11 session the overlay asks the X server for every press of buttons 1 to 3 (XInput 2.1 raw events on the root window, which arrive whatever holds the pointer) and reports one made while no tool's chord holds the pointer, with the pointer's position read just after it, marked `approximate`.
+- Under Wayland no clicks are logged, until the compositor can say which presses went to the apps.
 - A click from before time zero, inside a hidden stretch, or outside the recorded part of the screen is left out.
-- On Linux each input device is read on its own, so a press is judged by the chord held when the kernel saw it, which every device stamps on one clock, and presses already read are handled before a stop ends the take.
-- The extension tells where the pointer is only to the screenyap whose take it draws, so no other program on the session bus can follow the pointer through it.
 - The document says that clicks show only where screenyap can see them, so a take without click moments is not read as one without clicks.
-- On Linux `screenyap setup` lets screenyap read mice as well as keyboards; reading mice is optional, and without it clicks go unseen while keys work as before.
 
 ## Consequences
 
 An agent finds a click in the moments or the transcript and looks at the frames just after it.
-Under Wayland without GNOME Shell's extension, and until a login loads its update, Linux logs no clicks.
-On Linux an approximate position can name a neighboring control when the pointer moved on at once, and touchpad taps are missing; the document says both.
+In an X11 session a click's position can name a neighboring control when the pointer moved on at once, and a press in the moment the overlay takes or gives back the pointer can be judged wrongly.
 Clicks live in memory until the take is delivered, as drawings do, so a take recovered with `screenyap recover` has none.

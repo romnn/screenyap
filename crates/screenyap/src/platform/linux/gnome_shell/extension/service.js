@@ -8,7 +8,7 @@ import {Indicator} from './indicator.js';
 import {Overlay} from './overlay.js';
 
 // Bumped whenever the D-Bus interface changes, so screenyap never drives an older extension.
-const PROTOCOL_VERSION = 5;
+const PROTOCOL_VERSION = 4;
 
 const BUS_NAME = 'io.github.romnn.Screenyap.Overlay';
 const OBJECT_PATH = '/io/github/romnn/Screenyap/Overlay';
@@ -36,10 +36,6 @@ const INTERFACE = `
     <method name="FocusedWindow">
       <arg name="window" type="s" direction="out"/>
     </method>
-    <method name="Pointer">
-      <arg name="x" type="d" direction="out"/>
-      <arg name="y" type="d" direction="out"/>
-    </method>
     <method name="CopyToClipboard">
       <arg name="text" type="s" direction="in"/>
     </method>
@@ -56,8 +52,6 @@ export class Service {
     constructor() {
         this._overlay = null;
         this._indicator = null;
-        // The bus name of the screenyap whose take draws.
-        this._owner = null;
         this._ownerWatch = 0;
         this._dbus = Gio.DBusExportedObject.wrapJSObject(INTERFACE, this);
         this._dbus.export(Gio.DBus.session, OBJECT_PATH);
@@ -76,7 +70,6 @@ export class Service {
             if (![area?.x, area?.y, area?.width, area?.height].every(Number.isFinite))
                 throw new Error(`the recorded area ${areaJson} is not a rectangle`);
             this._end();
-            this._owner = invocation.get_sender();
             this._overlay = new Overlay(style, area, drawing => {
                 this._dbus.emit_signal('DrawingFinished', new GLib.Variant('(s)', [JSON.stringify(drawing)]));
             });
@@ -132,17 +125,6 @@ export class Service {
         return JSON.stringify({frame: {x, y, width, height}, title: window.get_title() ?? null});
     }
 
-    // Where the pointer is, told only to the screenyap whose take is drawing, so no other
-    // program on the session bus can follow the pointer through it.
-    PointerAsync(_params, invocation) {
-        if (!this._overlay || invocation.get_sender() !== this._owner) {
-            invocation.return_dbus_error('io.github.romnn.Screenyap.Error', 'no take is drawing for this caller');
-            return;
-        }
-        const [x, y] = global.get_pointer();
-        invocation.return_value(new GLib.Variant('(dd)', [x, y]));
-    }
-
     CopyToClipboard(text) {
         St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, text);
     }
@@ -160,7 +142,6 @@ export class Service {
         }
         this._overlay?.destroy();
         this._overlay = null;
-        this._owner = null;
         this.HideIndicator();
     }
 }

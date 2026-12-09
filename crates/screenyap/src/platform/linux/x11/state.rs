@@ -16,15 +16,16 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-use super::super::monotonic_now;
 use super::Command;
 use super::desktop;
 use super::ink;
 use super::pill::Pill;
 use super::setup::{OVERHANG, Setup, overhung};
+use crate::clock::MonotonicTime;
 use crate::drawing::stroke::Stroke;
 use crate::drawing::{FinishedDrawing, Shape, Tool};
 use crate::geometry::{Point, Rect};
+use crate::platform::{Click, ClickPosition};
 
 /// How long after connecting the overlay maps no 32-bit window.
 ///
@@ -71,6 +72,9 @@ pub(super) struct State {
     pub(super) setup: Setup,
     commands: std_mpsc::Receiver<Command>,
     drawings: mpsc::UnboundedSender<FinishedDrawing>,
+    /// Every press of a pointer button that reaches an app during a recording, in an X11
+    /// session.
+    clicks: mpsc::UnboundedSender<Click>,
     /// Counts the times the screen stopped being recordable as it was: its monitors changed, or
     /// the compositing manager went away.
     screen: watch::Sender<u64>,
@@ -91,6 +95,7 @@ impl State {
         setup: Setup,
         commands: std_mpsc::Receiver<Command>,
         drawings: mpsc::UnboundedSender<FinishedDrawing>,
+        clicks: mpsc::UnboundedSender<Click>,
         screen: watch::Sender<u64>,
     ) -> Self {
         Self {
@@ -98,6 +103,7 @@ impl State {
             setup,
             commands,
             drawings,
+            clicks,
             screen,
             ready_at: Instant::now() + SETTLE_TIME,
             mode: Mode::Hidden,
@@ -177,6 +183,7 @@ impl State {
                 self.compositor_lost()?;
             }
             // Requests to windows that went away, such as a clipboard requestor, fail harmlessly.
+            Event::XinputRawButtonPress(press) => self.report_click(press.detail),
             Event::Error(err) => tracing::debug!(?err, "X request failed"),
             _ => {}
         }
@@ -544,9 +551,41 @@ impl State {
     }
 }
 
+impl State {
+    /// Reports a press of pointer button `button` as a click, where the pointer is just after
+    /// it, when it goes to an app during a recording: no tool's chord holds the pointer for the
+    /// ink then. Buttons 4 to 7 are a wheel's steps, no clicks.
+    fn report_click(&self, button: u32) {
+        if !(1..=3).contains(&button) || !matches!(self.mode, Mode::Drawing { tool: None, .. }) {
+            return;
+        }
+        let at = monotonic_now();
+        match desktop::pointer(&self.connection, &self.setup) {
+            Ok(point) => {
+                let position = ClickPosition {
+                    point,
+                    exact: false,
+                };
+                if self.clicks.send(Click { at, position }).is_err() {
+                    tracing::debug!("the daemon stopped listening for clicks");
+                }
+            }
+            Err(err) => tracing::debug!(?err, "failed to read where the pointer is"),
+        }
+    }
+}
+
 fn root_point(x: i16, y: i16) -> Point {
     Point {
         x: f64::from(x),
         y: f64::from(y),
     }
+}
+
+/// Now on `CLOCK_MONOTONIC`, the clock the capture pipeline runs on.
+fn monotonic_now() -> MonotonicTime {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    let seconds = u64::try_from(now.tv_sec).unwrap_or(0);
+    let nanos = u64::try_from(now.tv_nsec).unwrap_or(0);
+    MonotonicTime::from_nanos(seconds.saturating_mul(1_000_000_000).saturating_add(nanos))
 }
