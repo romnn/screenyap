@@ -158,10 +158,12 @@ pub(super) enum Encoder {
 }
 
 impl Encoder {
-    /// The encoders to try for a capture, in order: NVIDIA's where its plugin is installed, then
+    /// The encoders to try for a capture, in order: NVIDIA's where its plugin can make one, then
     /// `x264enc`, which every installation has.
     pub(super) fn candidates() -> Vec<Self> {
-        let nvenc = gst::ElementFactory::find("nvautogpuh264enc").is_some();
+        let nvenc = gst::ElementFactory::make("nvautogpuh264enc")
+            .build()
+            .is_ok();
         [Self::Nvenc, Self::X264]
             .into_iter()
             .filter(|encoder| *encoder == Self::X264 || nvenc)
@@ -631,7 +633,10 @@ pub(super) async fn wait_for_start(
             .wrap_err("the capture stopped before it encoded a frame")?;
         eyre::Ok(mapping)
     };
+    // A start that came with a failure counts as a start, so a retry follows only a failure
+    // before the first encoded frame, when nothing has been written that a retry would replace.
     tokio::select! {
+        biased;
         mapping = ready => mapping,
         progress = progress.wait_for(|progress| !matches!(progress, Progress::Running)) => {
             match progress.as_deref() {
