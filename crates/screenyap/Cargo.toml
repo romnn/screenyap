@@ -87,3 +87,7 @@ exclude_features = { add = ["default"] }
 
 [package.metadata.cargo-fc.target.'cfg(all(target_os = "macos", cross))'.subcommands.clippy]
 exclude_features = { add = ["default"] }
+
+[dev-dependencies]
+# Paused time lets a test show that a search waits however long the capture takes.
+tokio = { version = "1.54.1", features = ["test-util"] }

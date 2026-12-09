@@ -168,11 +168,11 @@ pub(super) fn description(source: &str, video: &Path) -> String {
     // The microphone's queues are unbounded, so the microphone never waits on the video encoder,
     // which `mp4mux` interleaves it with: a blocked `pulsesrc` overruns and loses speech.
     // The backlog waits after the AAC encoder, at about 10 KB a second.
-    // The screen's raw frames wait at most 3 s for the encoder, and when it falls further behind
-    // the oldest are dropped, never the screen source blocked: a blocked source captures nothing,
-    // `videorate` fills the stall with the nearest frame, which shows the screen up to half the
-    // stall early or late, and the stills, fed by the same `tee`, starve.
+    // The screen's frames wait for the encoder in a queue of 3 s of video that drops its oldest
+    // when full, so a slow encoder never blocks the screen source, which would capture nothing
+    // while `videorate` filled the stall with the nearest frame.
     // A dropped frame leaves the one before it on screen longer, at the right time.
+    // The stills are taken after that queue, so a still is always a frame the video has.
     // `mp4mux` appends a fragment every second and `filesink` hands each one to the system as it
     // comes, so a file cut off at any point, by a crash or a stop that never finishes, plays up to
     // its last fragment.
@@ -183,12 +183,12 @@ pub(super) fn description(source: &str, video: &Path) -> String {
          ! videocrop name=crop \
          ! videoscale n-threads=4 ! capsfilter name=size \
          ! videorate name=rate ! video/x-raw,framerate={FRAMES_PER_SECOND}/1 \
+         ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=3000000000 leaky=downstream \
          ! tee name=split \
          split. ! queue max-size-buffers=2 leaky=downstream \
              ! videoconvert ! video/x-raw,format=BGRx \
              ! appsink name=frames max-buffers=1 drop=true sync=false \
-         split. ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=3000000000 leaky=downstream \
-             ! videoconvert n-threads=4 ! video/x-raw,format=I420 \
+         split. ! videoconvert n-threads=4 ! video/x-raw,format=I420 \
              ! x264enc name=encoder tune=zerolatency speed-preset=veryfast pass=qual quantizer=20 threads=4 \
                  vbv-buf-capacity=0 \
              ! video/x-h264,profile=high ! h264parse ! queue ! mux. \
@@ -308,15 +308,18 @@ pub(super) fn start_tracks_together(
     let encoder = static_pad(&element(pipeline, "encoder")?, "sink")?;
     let video_timing = Arc::clone(timing);
     encoder.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-        let admitted = info
-            .buffer()
-            .and_then(|buffer| buffer.pts())
-            .is_some_and(|unpaused| video_timing.admit_video(unpaused.nseconds()));
-        if admitted {
-            gst::PadProbeReturn::Ok
-        } else {
-            gst::PadProbeReturn::Drop
+        let Some(unpaused) = info.buffer().and_then(|buffer| buffer.pts()) else {
+            return gst::PadProbeReturn::Drop;
+        };
+        let Some(at) = video_timing.admit_video(unpaused.nseconds()) else {
+            return gst::PadProbeReturn::Drop;
+        };
+        if at != unpaused.nseconds()
+            && let Some(buffer) = info.buffer_mut()
+        {
+            buffer.make_mut().set_pts(gst::ClockTime::from_nseconds(at));
         }
+        gst::PadProbeReturn::Ok
     });
     let microphone = static_pad(&element(pipeline, "audio_encoder")?, "sink")?;
     let audio_timing = Arc::clone(timing);

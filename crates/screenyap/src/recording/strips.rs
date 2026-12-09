@@ -236,6 +236,17 @@ mod tests {
         std::fs::remove_dir_all(&frames_dir).unwrap();
     }
 
+    /// Where the encoder dropped frames, the frame read for a time inside the gap is the one
+    /// still on screen then, from before the gap.
+    #[test]
+    fn a_time_inside_a_gap_reads_the_frame_before_it() {
+        let video = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/recording/fixtures/gap.mp4");
+        let wanted = [Duration::from_millis(1_250), Duration::from_millis(1_700)];
+        let frames = platform::read_frames(&video, &wanted, LONG_EDGE).unwrap();
+        let at: Vec<u128> = frames.iter().map(|frame| frame.at.as_millis()).collect();
+        assert_eq!(at, [983, 1700]);
+    }
+
     /// Eight frames make two rows of four, with a dark line between them.
     #[test]
     fn eight_frames_make_two_rows_of_four() {

@@ -324,12 +324,6 @@ impl SavingRecording {
                     tracing::warn!(?err, "the still image search failed");
                     None
                 });
-                if still.is_none() {
-                    tracing::warn!(
-                        finished = ?drawing.finished,
-                        "no captured frame showed the drawing, so its moment has no still"
-                    );
-                }
                 moments.push(DrawMoment {
                     shape: drawing.shape,
                     started: drawing.started,

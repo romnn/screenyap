@@ -4,7 +4,7 @@
 
 - **The built-in Whisper no longer writes lines nobody said into a silent or noisy stretch.** Audio in which speech detection finds no speech is not transcribed.
 - **A crash while a recording's `recording.arec` is written no longer leaves a cut-off document that `screenyap recover` refuses to replace.**
-- **A recording made while the machine is busy keeps its full length and its times, and every drawing still gets its frame.** The video drops frames the encoder cannot keep up with instead of losing seconds, and a missed frame is logged as a warning.
+- **A recording made while the machine is busy keeps its full length and its times, and its drawings' stills are no longer missed while the capture catches up.** The video drops frames the encoder cannot keep up with instead of losing seconds, and a drawing left without a still is logged as a warning.
 - **Names and terms you list are far more likely to be transcribed as you spell them, and the language can be fixed instead of detected.** `transcription.vocabulary` and `transcription.language`, given to the endpoint and to the built-in Whisper.
 - **Each drawing also gets a frame strip: eight small frames from a second before it to a second after it, so layout shifts and flicker show without the video.**
 - **Each drawing's caption quotes the words said while it was drawn, not the whole sentence around it, so drawings made during one sentence get their own words.**

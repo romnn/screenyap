@@ -75,6 +75,8 @@ fn read(
     let half_frame = Duration::from_secs(1) / (2 * crate::platform::FRAMES_PER_SECOND);
     let mut frames = Vec::new();
     let mut decoded: Option<Duration> = None;
+    // The latest frame decoded, which is on screen until the next one.
+    let mut shown: Option<(gst::Sample, Duration)> = None;
     for &time in times {
         // The first frame after a seek can carry the seek's time instead of its own, so the
         // seek goes a frame early and that frame is dropped.
@@ -90,6 +92,7 @@ fn read(
             settle(pipeline)?;
             pipeline.set_state(gst::State::Playing)?;
             sought = true;
+            shown = None;
         }
         loop {
             let Some(sample) = next_sample(pipeline, sink)? else {
@@ -104,9 +107,17 @@ fn read(
             let at = Duration::from_nanos(at.nseconds());
             decoded = Some(at);
             if at + half_frame >= time {
+                // Where the encoder dropped frames, the one before the gap is still on screen at
+                // `time`, so it stands for it rather than the first one after.
+                let (sample, at) = match shown.take() {
+                    Some((before, before_at)) if at > time + half_frame => (before, before_at),
+                    _ => (sample, at),
+                };
                 frames.push(shrink(&frame(&sample, at)?, long_edge));
+                shown = Some((sample, at));
                 break;
             }
+            shown = Some((sample, at));
         }
     }
     Ok(frames)
