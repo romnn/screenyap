@@ -13,7 +13,7 @@ A crash during such a stall lost the screen recorded since the microphone stoppe
 On Linux the microphone is mixed over a live silent source by `audiomixer` before the AAC encoder, so the audio track never stops.
 
 - The mixer waits up to 3 seconds for the microphone's audio before it fills the time with silence. `pulsesrc` stamps each buffer with the time it was captured, so only audio whose thread was starved for longer comes too late.
-- The mixer places every buffer at its own time (`discont-wait=0`) rather than smoothing over a jump in the microphone's timestamps, so the cuts see the times the audio was captured at.
+- The mixer places every buffer at its own time (`discont-wait=0`, `alignment-threshold=0`) rather than smoothing over a jump in the microphone's timestamps, so the cuts see the times the audio was captured at.
 - Time zero stays the microphone's first audio after the screen started, as before; the mixer's output from before it is left out, so silence the mixer stamps from before the microphone started never sets it.
 - A stop ends the screen source, the silent source and the microphone's queue, never `pulsesrc` itself, which holds its streaming lock while it waits for audio; the queue ends behind the audio already in it.
 

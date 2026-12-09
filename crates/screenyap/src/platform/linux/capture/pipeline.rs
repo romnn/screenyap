@@ -257,7 +257,7 @@ pub(super) fn description(
              ! queue name=audio max-size-time=0 max-size-buffers=0 max-size-bytes=0 ! speech. \
          audiotestsrc name=silence is-live=true wave=silence \
              ! audio/x-raw,rate=48000,channels=1 ! speech. \
-         audiomixer name=speech latency=3000000000 discont-wait=0 \
+         audiomixer name=speech latency=3000000000 discont-wait=0 alignment-threshold=0 \
              ! audio/x-raw,rate=48000,channels=1 \
              ! queue max-size-time=0 max-size-buffers=0 max-size-bytes=0 \
              ! {audio_encoder} name=audio_encoder \
@@ -832,6 +832,9 @@ mod tests {
         let during = std::fs::metadata(&video)?.len();
         std::thread::sleep(Duration::from_millis(2_500));
         let later = std::fs::metadata(&video)?.len();
+        // What reached the disk during the stall plays before the stop finalizes anything.
+        let snapshot = folder.join("snapshot.mp4");
+        std::fs::copy(&video, &snapshot)?;
         end_streams(&pipeline)?;
         let bus = pipeline.bus().ok_or_eyre("the pipeline has no bus")?;
         let ended = bus.timed_pop_filtered(
@@ -846,6 +849,14 @@ mod tests {
         assert!(
             ended.is_some_and(|message| matches!(message.view(), gst::MessageView::Eos(_))),
             "the capture did not finish"
+        );
+        // The stall began at 2 s, and the mixer fills it 3 s late, a fragment at a time.
+        let during_stall = [Duration::from_millis(3_500)];
+        let written = crate::platform::read_frames(&snapshot, &during_stall, |_, frame| frame.at)?;
+        assert_eq!(
+            written.len(),
+            1,
+            "no video from the stall reached the disk before the stop"
         );
         let wanted = [Duration::from_secs(7)];
         let late = crate::platform::read_frames(&video, &wanted, |_, frame| frame.at)?;
