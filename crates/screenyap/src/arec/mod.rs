@@ -46,8 +46,8 @@ pub struct Recording {
 /// A frame of the screen when a transcript segment began.
 #[derive(Clone, Debug)]
 pub struct SpeechFrame {
-    /// When the segment began.
-    pub start: Duration,
+    /// The segment's place in the transcript, counting from one.
+    pub line: usize,
     /// The path relative to the recording folder.
     pub file: String,
 }
@@ -456,17 +456,14 @@ impl Recording {
                 document.push_str("No speech was recognized.\n");
             }
             TranscriptOutcome::Transcribed(transcript) => {
-                for segment in &transcript.segments {
+                for (segment, line) in transcript.segments.iter().zip(1..) {
                     document.write_fmt(format_args!(
                         "- {}–{} {}",
                         clock(segment.start),
                         clock(segment.end),
                         segment.text.trim()
                     ));
-                    if let Some(frame) = self
-                        .speech_frames
-                        .iter()
-                        .find(|frame| frame.start == segment.start)
+                    if let Some(frame) = self.speech_frames.iter().find(|frame| frame.line == line)
                     {
                         document.write_fmt(format_args!(" ([screen]({}))", frame.file));
                     }
@@ -746,7 +743,7 @@ mod tests {
             }],
         }));
         recording.speech_frames = vec![SpeechFrame {
-            start: Duration::from_millis(21_800),
+            line: 1,
             file: "frames/000000021800-speech.png".to_owned(),
         }];
         let document = recording.render();

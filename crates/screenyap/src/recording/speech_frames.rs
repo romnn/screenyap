@@ -18,6 +18,9 @@ const LONG_EDGE: u32 = 1280;
 /// would leave less, since the frames are optional and `recording.arec` is not.
 const RESERVE_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Free files, inodes, a recording's folder keeps for its document, by the same reasoning.
+const RESERVE_FILES: u64 = 1024;
+
 /// A transcript segment that no moment's pictures cover.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Uncovered {
@@ -64,22 +67,31 @@ pub fn uncovered(segments: &[Segment], moments: &[DrawMoment]) -> Vec<Uncovered>
 /// A frame that cannot be read or written is left out, and the reason logged; so is every frame
 /// once the disk is nearly full.
 pub fn save(video: &Path, frames_dir: &Path, wanted: &[Uncovered]) -> Vec<SpeechFrame> {
-    let starts: Vec<Duration> = wanted.iter().map(|segment| segment.start).collect();
+    // The reader wants its times in order and once each; lines that start together share a
+    // frame.
+    let mut starts: Vec<Duration> = wanted.iter().map(|segment| segment.start).collect();
+    starts.sort_unstable();
+    starts.dedup();
     let mut saved = Vec::new();
     let read = platform::read_frames(video, &starts, |start, frame| {
-        let Some(segment) = wanted.iter().find(|segment| segment.start == start) else {
+        let lines: Vec<usize> = wanted
+            .iter()
+            .filter(|segment| segment.start == start)
+            .map(|segment| segment.number)
+            .collect();
+        let Some(&first) = lines.first() else {
             return;
         };
         if !has_room(frames_dir) {
             tracing::warn!("the disk is nearly full, so speech gets no frame of the screen");
             return;
         }
-        let name = format!("{:012}-{}-speech.png", start.as_millis(), segment.number);
+        let name = format!("{:012}-{first}-speech.png", start.as_millis());
         match write_png(&frame.shrink(LONG_EDGE), &frames_dir.join(&name)) {
-            Ok(()) => saved.push(SpeechFrame {
-                start,
+            Ok(()) => saved.extend(lines.into_iter().map(|line| SpeechFrame {
+                line,
                 file: format!("{}/{name}", super::FRAMES_DIR),
-            }),
+            })),
             Err(err) => tracing::warn!(?err, "failed to save a frame of the speech"),
         }
     });
@@ -89,10 +101,15 @@ pub fn save(video: &Path, frames_dir: &Path, wanted: &[Uncovered]) -> Vec<Speech
     saved
 }
 
-/// Whether the disk holding `folder` keeps [`RESERVE_BYTES`] free.
+/// Whether the disk holding `folder` keeps [`RESERVE_BYTES`] and [`RESERVE_FILES`] free; a disk
+/// that cannot say keeps the room for the document.
+///
+/// A filesystem without a fixed number of files, such as btrfs, reports none in all, and has no
+/// limit on them.
 fn has_room(folder: &Path) -> bool {
-    rustix::fs::statvfs(folder).map_or(true, |stats| {
+    rustix::fs::statvfs(folder).is_ok_and(|stats| {
         stats.f_bavail.saturating_mul(stats.f_frsize) >= RESERVE_BYTES
+            && (stats.f_files == 0 || stats.f_favail >= RESERVE_FILES)
     })
 }
 
@@ -160,19 +177,23 @@ mod tests {
         let frames_dir =
             std::env::temp_dir().join(format!("screenyap-speech-{}", std::process::id()));
         std::fs::create_dir_all(&frames_dir).unwrap();
-        let wanted = [(1, 500), (2, 2_000), (3, 3_200)].map(|(number, start)| Uncovered {
+        // The order the transcript gives, which need not be the order in time.
+        let wanted = [(2, 2_000), (1, 500), (3, 3_200)].map(|(number, start)| Uncovered {
             number,
             start: Duration::from_millis(start),
         });
 
         let saved = save(&video, &frames_dir, &wanted);
 
-        let files: Vec<&str> = saved.iter().map(|frame| frame.file.as_str()).collect();
+        let files: Vec<(usize, &str)> = saved
+            .iter()
+            .map(|frame| (frame.line, frame.file.as_str()))
+            .collect();
         assert_eq!(
             files,
             [
-                "frames/000000000500-1-speech.png",
-                "frames/000000002000-2-speech.png"
+                (1, "frames/000000000500-1-speech.png"),
+                (2, "frames/000000002000-2-speech.png")
             ]
         );
         let first = std::fs::read(frames_dir.join("000000000500-1-speech.png")).unwrap();
