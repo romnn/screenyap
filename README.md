@@ -75,6 +75,8 @@ sudo apt install gstreamer1.0-pipewire gstreamer1.0-plugins-good \
     gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
 ```
 
+With an NVIDIA GPU and its driver, screenyap encodes the video on the GPU, so a busy machine does not slow the recording down.
+
 <details>
 <summary><strong>Building from source</strong>, with the packages the build needs<br /></summary>
 <br />

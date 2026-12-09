@@ -1,6 +1,6 @@
 # 20. Linux encodes at constant quality without a rate cap
 
-**Status:** accepted · **Date:** 2026-12-04 · **Amends:** the Linux encoding in [ADR 6](0006-capture-with-the-portal-and-gstreamer-on-linux-and-screencapturekit-on-macos.md)
+**Status:** accepted; the encoder amended by [ADR 37](0037-linux-encodes-on-an-nvidia-gpu-when-it-can.md), which encodes on an NVIDIA GPU when it can · **Date:** 2026-12-04 · **Amends:** the Linux encoding in [ADR 6](0006-capture-with-the-portal-and-gstreamer-on-linux-and-screencapturekit-on-macos.md)
 
 ## Context
 

@@ -157,6 +157,10 @@ impl Capture {
 
     /// Builds and starts the pipeline from `source`; with `guard`, the source ends when the X
     /// screen changes, guarded from before the first frame on.
+    ///
+    /// Each encoder in [`pipeline::Encoder::candidates`] is tried in turn until a capture starts,
+    /// so a GPU that cannot encode this take, for want of a free session or for its size, leaves
+    /// it to `x264enc`.
     async fn launch(
         source: &str,
         request: &CaptureRequest,
@@ -167,7 +171,40 @@ impl Capture {
         if request.chime {
             chime::announce(Chime::Start).await;
         }
-        let description = pipeline::description(source, &request.video);
+        let mut encoders = pipeline::Encoder::candidates().into_iter().peekable();
+        while let Some(encoder) = encoders.next() {
+            let started =
+                Self::start_with(source, request, monitor, region, guard.clone(), encoder).await;
+            match started {
+                Ok(capture) => {
+                    tracing::info!(?encoder, "capture started");
+                    return Ok(capture);
+                }
+                // A retry writes the same file anew, so it follows only an attempt that left no
+                // video in it.
+                Err(err) if encoders.peek().is_some() && !pipeline::holds_video(&request.video) => {
+                    tracing::warn!(
+                        ?err,
+                        ?encoder,
+                        "the capture failed to start; trying the next encoder"
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        eyre::bail!("no video encoder is installed")
+    }
+
+    /// Builds and starts the pipeline from `source` with `encoder`.
+    async fn start_with(
+        source: &str,
+        request: &CaptureRequest,
+        monitor: Rect,
+        region: Rect,
+        guard: Option<pipeline::ScreenGuard>,
+        encoder: pipeline::Encoder,
+    ) -> eyre::Result<Self> {
+        let description = pipeline::description(source, &request.video, encoder);
         tracing::debug!(%description, "starting capture pipeline");
         let pipeline = gst::parse::launch(&description)
             .wrap_err("failed to build the capture pipeline")?
@@ -181,6 +218,7 @@ impl Capture {
         pipeline::start_tracks_together(&pipeline, &timing)?;
         pipeline::report_sources_ending(&pipeline)?;
         let frames = pipeline::forward_frames(&pipeline, &timing)?;
+        let first_output = pipeline::first_encoded(&pipeline)?;
         let progress = pipeline::watch_bus(&pipeline)?;
         let screen_watch = guard
             .map(|guard| pipeline::end_on_change(&pipeline, guard))
@@ -193,7 +231,7 @@ impl Capture {
 
         let started = tokio::time::timeout(
             START_TIMEOUT,
-            pipeline::wait_for_start(mapping, &timing, progress.clone()),
+            pipeline::wait_for_start(mapping, first_output, &timing, progress.clone()),
         )
         .await;
         let mapping = match started {
