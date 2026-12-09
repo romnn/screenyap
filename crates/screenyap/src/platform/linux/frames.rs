@@ -21,11 +21,11 @@ const STALL: gst::ClockTime = gst::ClockTime::from_seconds(30);
 /// A wanted time further than this after the last decoded frame is sought to, not decoded to.
 const SEEK_GAP: Duration = Duration::from_secs(2);
 
-/// The frames of `video` at `times`, which are in order, each as `each` makes it of the decoded
-/// frame; a time past the end of the video gets no frame.
+/// What `each` makes of the frame of `video` on screen at each of `times`, which are in order,
+/// given the time it was wanted for; a time past the end of the video gets no frame.
 ///
-/// Only what `each` returns is kept, so a reader that wants a small part of each frame never
-/// holds several whole ones.
+/// Only what `each` returns is kept, so a reader that wants a small part of each frame, or saves
+/// each one as it comes, never holds several whole ones.
 ///
 /// Each seek goes to the keyframe before a wanted time and decodes on from there, so every
 /// frame keeps its own time; wanted times close together share one decode.
@@ -33,11 +33,11 @@ const SEEK_GAP: Duration = Duration::from_secs(2);
 /// # Errors
 ///
 /// Returns an error when the video cannot be opened or decoded.
-pub fn read_frames(
+pub fn read_frames<T>(
     video: &Path,
     times: &[Duration],
-    each: impl FnMut(Frame) -> Frame,
-) -> eyre::Result<Vec<Frame>> {
+    each: impl FnMut(Duration, Frame) -> T,
+) -> eyre::Result<Vec<T>> {
     if times.is_empty() {
         return Ok(Vec::new());
     }
@@ -69,12 +69,12 @@ pub fn read_frames(
     frames
 }
 
-fn read(
+fn read<T>(
     pipeline: &gst::Pipeline,
     sink: &AppSink,
     times: &[Duration],
-    mut each: impl FnMut(Frame) -> Frame,
-) -> eyre::Result<Vec<Frame>> {
+    mut each: impl FnMut(Duration, Frame) -> T,
+) -> eyre::Result<Vec<T>> {
     pipeline.set_state(gst::State::Paused)?;
     settle(pipeline)?;
     // A frame stands for a wanted time up to half a frame before it.
@@ -120,11 +120,11 @@ fn read(
             if at > time + half_frame
                 && let Some((before, before_at)) = shown.take()
             {
-                frames.push(each(frame(&before, before_at)?));
+                frames.push(each(time, frame(&before, before_at)?));
                 shown = Some((before, before_at));
                 ahead = Some((sample, at));
             } else {
-                frames.push(each(frame(&sample, at)?));
+                frames.push(each(time, frame(&sample, at)?));
                 shown = Some((sample, at));
             }
             break;
