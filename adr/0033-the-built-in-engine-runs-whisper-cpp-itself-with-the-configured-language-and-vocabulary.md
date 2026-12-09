@@ -17,7 +17,8 @@ screenyap calls whisper.cpp through `whisper-rs-sys` itself, the same binding Si
 
 - **Slices.** Each piece of audio is muted outside its speech and raised to a normal level as ADR 31 says, then decoded in slices of at most 28 s: stretches of speech share a slice when they fit, cut at the pauses between them, and a longer stretch, or a piece without detected speech, is cut every 28 s.
   A slice shorter than 0.5 s gets silence after it, which whisper.cpp needs, and text it times into that silence is dropped.
-- **Conditioning.** Each window is conditioned on the prompt alone, never on text decoded before it: the prompt is carried into every window, and the text context is the prompt's size.
+- **Conditioning.** No window is conditioned on text decoded before it: the prompt is carried into each window, and the text context is the prompt's size.
+  whisper.cpp still leaves the prompt out of a window it retries at a high temperature and of a last window of 5 s or less, so the vocabulary is a hint, not a guarantee.
   The prompt names the vocabulary in order, its last terms left out when it would not fit the half of the text context Whisper keeps for one.
 - **Language and vocabulary.** `transcription.language`, a two-letter code, and `transcription.vocabulary`, a list of terms, go to the endpoint as `language` and `prompt`, and to whisper.cpp as its language and prompt.
   Without a language, whisper.cpp detects it in each slice.

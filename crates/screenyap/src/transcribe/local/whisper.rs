@@ -1,5 +1,6 @@
 //! Whisper through whisper.cpp: one loaded model that transcribes pieces of speech.
 
+use std::borrow::Cow;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_int;
 use std::path::Path;
@@ -11,6 +12,7 @@ use whisper_rs_sys as whisper;
 
 use super::download::Pinned;
 use crate::transcribe::Hints;
+use crate::transcribe::audio::{SAMPLE_RATE, Speech};
 
 /// The one model the built-in engine runs: Whisper small as ggml `q5_1`, at whisper.cpp's pinned
 /// commit, in the folder screenyap kept it in before.
@@ -19,10 +21,15 @@ pub const MODEL: Pinned = Pinned {
           5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small-q5_1.bin",
     path: "whisper-small/ggml-small-q5_1.bin",
     sha256: "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
+    bytes: 190_085_487,
 };
 
 /// The name `transcription.local_model` gives [`MODEL`].
 pub const MODEL_NAME: &str = "whisper-small";
+
+/// The shortest audio whisper.cpp is given: it reads past the end of anything much shorter, and
+/// skips it, so shorter audio gets silence after it.
+const SHORTEST: usize = SAMPLE_RATE as usize / 2;
 
 /// A loaded model, with what every piece of one take is decoded with.
 pub struct Whisper {
@@ -122,7 +129,7 @@ impl Whisper {
         Ok(Vec::new())
     }
 
-    /// What whisper hears in `samples`, 16 kHz mono.
+    /// What whisper hears in `samples`, 16 kHz mono, timed within them.
     ///
     /// Each 30 s window is conditioned on the prompt alone, never on the text decoded before
     /// it: a window that went wrong would otherwise seed the next with what it repeats or
@@ -136,6 +143,14 @@ impl Whisper {
         reason = "decoding is a series of FFI calls into whisper.cpp"
     )]
     pub fn decode(&self, samples: &[f32]) -> eyre::Result<Vec<Heard>> {
+        let length = Speech::duration_of(samples.len());
+        let samples = if samples.len() < SHORTEST {
+            let mut padded = samples.to_vec();
+            padded.resize(SHORTEST, 0.0);
+            Cow::Owned(padded)
+        } else {
+            Cow::Borrowed(samples)
+        };
         let count = c_int::try_from(samples.len())?;
         let prompt_tokens = c_int::try_from(self.prompt.len())?;
         // SAFETY: the default parameters take no input.
@@ -184,11 +199,12 @@ impl Whisper {
                         &NonNull::new(text.cast_mut())
                             .map(|text| CStr::from_ptr(text.as_ptr()).to_string_lossy())?,
                     )?;
-                    let start = whisper::whisper_full_get_segment_t0(context, index);
-                    let end = whisper::whisper_full_get_segment_t1(context, index).max(start);
-                    Some(Heard {
-                        start: centiseconds(start),
-                        end: centiseconds(end),
+                    let start = centiseconds(whisper::whisper_full_get_segment_t0(context, index));
+                    let end = centiseconds(whisper::whisper_full_get_segment_t1(context, index));
+                    // Whisper may time text past the audio it had, into the silence added after it.
+                    (start < length).then(|| Heard {
+                        start,
+                        end: end.clamp(start, length),
                         text,
                     })
                 })
@@ -210,24 +226,18 @@ impl Drop for Whisper {
     }
 }
 
-/// `text` without whisper's annotations of sounds, such as `[BLANK_AUDIO]` or `(music)`, or
-/// `None` when nothing spoken is left.
+/// `text` with its spacing tidied, or `None` when it is no speech: nothing but punctuation, or
+/// one annotation of a sound, such as `[BLANK_AUDIO]`, `(music)` or `*laughs*`.
 fn clean(text: &str) -> Option<String> {
-    let mut spoken = String::with_capacity(text.len());
-    let mut depth = 0_usize;
-    for character in text.chars() {
-        match character {
-            '[' => depth += 1,
-            ']' if depth > 0 => depth -= 1,
-            _ if depth == 0 => spoken.push(character),
-            _ => {}
-        }
-    }
-    let spoken = spoken.split_whitespace().collect::<Vec<_>>().join(" ");
-    let bare = spoken
-        .trim_matches(|character: char| !character.is_alphanumeric() && !"()*".contains(character));
-    let annotation = (bare.starts_with('(') && bare.ends_with(')'))
-        || (bare.len() > 1 && bare.starts_with('*') && bare.ends_with('*'));
+    let spoken = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let annotation = [('[', ']'), ('(', ')'), ('*', '*')]
+        .into_iter()
+        .any(|(open, close)| {
+            spoken
+                .strip_prefix(open)
+                .and_then(|rest| rest.strip_suffix(close))
+                .is_some_and(|inner| !inner.contains([open, close]))
+        });
     (!annotation && spoken.chars().any(char::is_alphanumeric)).then_some(spoken)
 }
 
@@ -240,7 +250,7 @@ fn centiseconds(value: i64) -> Duration {
 mod tests {
     use super::*;
 
-    /// Annotations of sounds are dropped, alone or within speech, and speech is kept.
+    /// A segment that is only an annotation of a sound is dropped, and speech is kept whole.
     #[test]
     fn only_spoken_text_is_kept() {
         assert_eq!(clean(" [BLANK_AUDIO]"), None);
@@ -248,12 +258,12 @@ mod tests {
         assert_eq!(clean(" *laughs*"), None);
         assert_eq!(clean(" ..."), None);
         assert_eq!(
-            clean(" So here [inaudible] this has more"),
-            Some("So here this has more".to_owned())
+            clean(" It (the panel)  moves."),
+            Some("It (the panel) moves.".to_owned())
         );
         assert_eq!(
-            clean(" It (the panel) moves."),
-            Some("It (the panel) moves.".to_owned())
+            clean(" (click Save) and (close the window)"),
+            Some("(click Save) and (close the window)".to_owned())
         );
     }
 }

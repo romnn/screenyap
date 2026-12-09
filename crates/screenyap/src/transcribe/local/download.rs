@@ -23,6 +23,8 @@ pub struct Pinned {
     pub path: &'static str,
     /// The SHA-256 of the file, in lowercase hex.
     pub sha256: &'static str,
+    /// The file's size, past which a download is stopped.
+    pub bytes: u64,
 }
 
 /// The file `pinned` names in `models`, downloaded and checked the first time it is needed.
@@ -86,12 +88,22 @@ async fn download(pinned: &Pinned, partial: &Path) -> eyre::Result<()> {
         .await
         .wrap_err_with(|| format!("failed to create {}", partial.display()))?;
     let mut hasher = Sha256::new();
+    let mut received = 0_u64;
     while let Some(chunk) = response.chunk().await.wrap_err_with(failed)? {
+        received += u64::try_from(chunk.len())?;
+        eyre::ensure!(
+            received <= pinned.bytes,
+            "{} is larger than its {} bytes",
+            pinned.url,
+            pinned.bytes
+        );
         hasher.update(&chunk);
         file.write_all(&chunk)
             .await
             .wrap_err_with(|| format!("failed to write {}", partial.display()))?;
     }
+    // A write tokio still has under way reports its error only to a flush.
+    file.flush().await?;
     file.sync_all().await?;
     let digest = format!("{:x}", hasher.finalize());
     eyre::ensure!(

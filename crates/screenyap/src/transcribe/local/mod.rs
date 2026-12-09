@@ -21,10 +21,6 @@ use whisper::Whisper;
 /// The longest slice decoded in one call, 28 s, under Whisper's 30 s window.
 const LONGEST_SLICE: usize = 28 * SAMPLE_RATE as usize;
 
-/// The shortest audio decoded: whisper.cpp skips anything much shorter, so a shorter slice gets
-/// silence after it.
-const SHORTEST_SLICE: usize = SAMPLE_RATE as usize / 2;
-
 /// Transcribes `pieces` on this machine with the configured model and `hints`.
 pub async fn transcribe(pieces: Vec<Speech>, model: &str, hints: &Hints) -> TranscriptOutcome {
     if model != whisper::MODEL_NAME {
@@ -116,19 +112,11 @@ fn transcribe_blocking(
             let Some(audio) = samples.get(slice.clone()) else {
                 continue;
             };
-            let length = Speech::duration_of(audio.len());
-            let mut audio = audio.to_vec();
-            if audio.len() < SHORTEST_SLICE {
-                audio.resize(SHORTEST_SLICE, 0.0);
-            }
             let start = offset + Speech::duration_of(slice.start);
-            segments.extend(whisper.decode(&audio)?.into_iter().filter_map(|heard| {
-                // Whisper may time text past the audio it had, into the silence added after it.
-                (heard.start < length).then(|| Segment {
-                    start: start + heard.start,
-                    end: start + heard.end.min(length),
-                    text: heard.text,
-                })
+            segments.extend(whisper.decode(audio)?.into_iter().map(|heard| Segment {
+                start: start + heard.start,
+                end: start + heard.end,
+                text: heard.text,
             }));
         }
     }

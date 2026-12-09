@@ -67,8 +67,8 @@ pub struct TranscriptionConfig {
     pub local_model: String,
     /// The language spoken, as an ISO 639-1 code such as `en`; detected when unset.
     pub language: Option<String>,
-    /// Terms the speech uses that a transcriber may not know, such as product names, so they
-    /// are written as listed.
+    /// Terms the speech uses that a transcriber may not know, such as product names, given as a
+    /// hint to write them as listed.
     pub vocabulary: Vec<String>,
 }
 

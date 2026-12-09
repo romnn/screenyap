@@ -122,7 +122,7 @@ impl Transcriber {
         );
         let hints = Hints::new(config)?;
         Ok(Self {
-            endpoint: Endpoint::new(&config.endpoint, &config.model, api_key, hints.clone())?,
+            endpoint: Endpoint::new(&config.endpoint, &config.model, api_key)?,
             local_model: config.local_model.clone(),
             hints,
         })
@@ -219,7 +219,7 @@ impl Transcriber {
     ) -> Result<Vec<Segment>, endpoint::EndpointError> {
         let mut segments = Vec::new();
         for piece in pieces {
-            segments.extend(self.endpoint.transcribe(piece).await?);
+            segments.extend(self.endpoint.transcribe(piece, &self.hints).await?);
         }
         Ok(segments)
     }
@@ -325,13 +325,8 @@ mod tests {
             ok,
         ]);
         let transcriber = Transcriber {
-            endpoint: Endpoint::new(
-                &format!("http://127.0.0.1:{port}/v1"),
-                "whisper-1",
-                None,
-                Hints::default(),
-            )
-            .unwrap(),
+            endpoint: Endpoint::new(&format!("http://127.0.0.1:{port}/v1"), "whisper-1", None)
+                .unwrap(),
             local_model: String::new(),
             hints: Hints::default(),
         };
