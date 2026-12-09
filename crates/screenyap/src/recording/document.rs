@@ -5,6 +5,7 @@
 
 use std::fs::{File, TryLockError};
 use std::io::Write as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::time::Duration;
 
@@ -153,9 +154,11 @@ fn started(folder: &Path) -> eyre::Result<jiff::Timestamp> {
 fn write_new(folder: &Path, contents: &str) -> eyre::Result<()> {
     let path = folder.join(arec::DOCUMENT_FILE);
     let failed = || format!("failed to write {}", path.display());
+    // Readable as any file the user writes, as the umask allows, not only by the user.
     let mut partial = tempfile::Builder::new()
         .prefix(".recording.arec.")
         .suffix(".partial")
+        .permissions(std::fs::Permissions::from_mode(0o666))
         .tempfile_in(folder)
         .wrap_err_with(failed)?;
     partial
@@ -311,6 +314,11 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path)?, "first");
         // Nothing but the document is left behind.
         assert_eq!(std::fs::read_dir(&folder)?.count(), 1);
+        // It may be read by whom the umask allows, like any file the user writes.
+        let plain = folder.join("plain");
+        std::fs::write(&plain, "")?;
+        let mode = |path: &Path| std::fs::metadata(path).map(|data| data.permissions().mode());
+        assert_eq!(mode(&path)?, mode(&plain)?);
         std::fs::remove_dir_all(&folder)?;
         Ok(())
     }
