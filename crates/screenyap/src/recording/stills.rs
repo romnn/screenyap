@@ -19,8 +19,8 @@ use crate::drawing::{INK, Rgb};
 use crate::geometry::Point;
 use crate::video::Frame;
 
-/// How long after a drawing is finished a captured frame may still show it first.
-const STILL_TIMEOUT: Duration = Duration::from_millis(1500);
+/// How long after a drawing is finished, in the video, a captured frame may still show it first.
+const STILL_WINDOW: Duration = Duration::from_millis(1500);
 
 /// The folder inside a recording that holds the still images.
 pub const FRAMES_DIR: &str = "frames";
@@ -154,31 +154,59 @@ pub(super) fn write_png(frame: &Frame, path: &Path) -> Result<(), StillError> {
 /// Watches the frames from `not_before` on and saves the first one it sees that shows the
 /// drawing; the search sees the newest frame each time it looks, so it can skip some.
 ///
-/// It stops at the first of the `cuts` after `not_before`: the frames after a cut may show other
-/// things under the same ink.
+/// The search is bounded in video time, not wall time, so a capture that falls behind still
+/// gets its look at every drawing.
+/// It stops at the frame [`STILL_WINDOW`] after `not_before`, at the first of the `cuts` after
+/// `not_before`, since the frames after a cut may show other things under the same ink, or when
+/// the `cuts` close, once the capture is finished and no frame comes after the newest one.
 pub async fn find_still(
-    mut frames: watch::Receiver<Option<Arc<Frame>>>,
+    frames: watch::Receiver<Option<Arc<Frame>>>,
     cuts: watch::Receiver<Vec<Duration>>,
     samples: Vec<Point>,
     not_before: Duration,
     frames_dir: PathBuf,
 ) -> Option<Still> {
-    let deadline = tokio::time::Instant::now() + STILL_TIMEOUT;
+    let Some(frame) = first_showing(frames, cuts, &samples, not_before).await else {
+        tracing::warn!(
+            finished = ?not_before,
+            "no captured frame showed the drawing, so its moment has no still"
+        );
+        return None;
+    };
+    save_still(frame, frames_dir).await
+}
+
+/// The first frame the search sees that shows the drawing, as [`find_still`] bounds it.
+async fn first_showing(
+    mut frames: watch::Receiver<Option<Arc<Frame>>>,
+    mut cuts: watch::Receiver<Vec<Duration>>,
+    samples: &[Point],
+    not_before: Duration,
+) -> Option<Arc<Frame>> {
+    let mut finished = false;
     loop {
         let frame = frames.borrow_and_update().clone();
-        let cut = cuts.borrow().iter().copied().find(|&cut| cut >= not_before);
+        let cut = cuts
+            .borrow_and_update()
+            .iter()
+            .copied()
+            .find(|&cut| cut >= not_before);
         if let Some(frame) = frame {
-            if cut.is_some_and(|cut| frame.at >= cut) {
+            if frame.at >= not_before + STILL_WINDOW || cut.is_some_and(|cut| frame.at >= cut) {
                 return None;
             }
-            if frame.at >= not_before && shows_ink(&frame, &samples, INK.color) {
-                return save_still(frame, frames_dir).await;
+            if frame.at >= not_before && shows_ink(&frame, samples, INK.color) {
+                return Some(frame);
             }
         }
-        match tokio::time::timeout_at(deadline, frames.changed()).await {
-            Ok(Ok(())) => {}
-            // The deadline passed or the capture ended without a frame showing the drawing.
-            Ok(Err(_)) | Err(_) => return None,
+        if finished {
+            return None;
+        }
+        // Once the capture is finished, the newest frame gets one last look.
+        tokio::select! {
+            biased;
+            changed = cuts.changed() => finished = changed.is_err(),
+            changed = frames.changed() => finished = changed.is_err(),
         }
     }
 }
@@ -271,6 +299,95 @@ mod tests {
             .map(|x| Point { x, y: 10.0 })
             .collect();
         assert!(shows_ink(&frame, &crossing, INK));
+    }
+
+    /// The frame with the line through row 10, captured at `at`.
+    fn frame_at(at: Duration) -> Arc<Frame> {
+        Arc::new(Frame {
+            at,
+            ..frame_with_line(64, 32)
+        })
+    }
+
+    /// Searches for the line through row 10 from one second on, as frames arrive.
+    fn search(
+        frames: &watch::Sender<Option<Arc<Frame>>>,
+        cuts: &watch::Sender<Vec<Duration>>,
+        frames_dir: &Path,
+    ) -> tokio::task::JoinHandle<Option<Still>> {
+        let samples = (0..10)
+            .map(|index| Point {
+                x: f64::from(index) * 6.0,
+                y: 10.0,
+            })
+            .collect();
+        tokio::spawn(find_still(
+            frames.subscribe(),
+            cuts.subscribe(),
+            samples,
+            Duration::from_secs(1),
+            frames_dir.to_owned(),
+        ))
+    }
+
+    /// A capture that falls behind delivers the drawing's frame long after it in wall time, but
+    /// at its time in the video, so the search still finds it.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_frame_inside_the_window_is_the_still() -> eyre::Result<()> {
+        let frames_dir =
+            std::env::temp_dir().join(format!("screenyap-late-still-{}", std::process::id()));
+        std::fs::create_dir_all(&frames_dir)?;
+        let frames = watch::Sender::new(Some(frame_at(Duration::from_millis(900))));
+        let cuts = watch::Sender::new(Vec::new());
+        let still = search(&frames, &cuts, &frames_dir);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        frames.send_replace(Some(frame_at(Duration::from_millis(2_400))));
+        let still = still.await?.ok_or_else(|| eyre::eyre!("no still"))?;
+        assert_eq!(still.at, Duration::from_millis(2_400));
+        std::fs::remove_dir_all(&frames_dir)?;
+        Ok(())
+    }
+
+    /// The frame at the end of the window is past it, so the search ends without a still.
+    #[tokio::test]
+    async fn the_search_ends_past_its_window() -> eyre::Result<()> {
+        let frames_dir =
+            std::env::temp_dir().join(format!("screenyap-past-still-{}", std::process::id()));
+        std::fs::create_dir_all(&frames_dir)?;
+        let frames = watch::Sender::new(None);
+        let cuts = watch::Sender::new(Vec::new());
+        let past = search(&frames, &cuts, &frames_dir);
+        frames.send_replace(Some(frame_at(Duration::from_millis(2_500))));
+        assert!(past.await?.is_none());
+        assert_eq!(std::fs::read_dir(&frames_dir)?.count(), 0);
+        std::fs::remove_dir_all(&frames_dir)?;
+        Ok(())
+    }
+
+    /// Once the capture is finished, the newest frame gets a last look: one that shows the
+    /// drawing is its still, and otherwise the search ends without one.
+    #[tokio::test]
+    async fn a_finished_capture_ends_the_search_after_its_last_frame() -> eyre::Result<()> {
+        let frames_dir =
+            std::env::temp_dir().join(format!("screenyap-last-still-{}", std::process::id()));
+        std::fs::create_dir_all(&frames_dir)?;
+        let frames = watch::Sender::new(Some(frame_at(Duration::from_millis(900))));
+        let cuts = watch::Sender::new(Vec::new());
+        let last = search(&frames, &cuts, &frames_dir);
+        // The search has looked at the frame before its drawing and waits.
+        tokio::task::yield_now().await;
+        frames.send_replace(Some(frame_at(Duration::from_millis(1_200))));
+        drop(cuts);
+        let still = last.await?.ok_or_else(|| eyre::eyre!("no still"))?;
+        assert_eq!(still.at, Duration::from_millis(1_200));
+
+        let frames = watch::Sender::new(Some(frame_at(Duration::from_millis(900))));
+        let cuts = watch::Sender::new(Vec::new());
+        let unfinished = search(&frames, &cuts, &frames_dir);
+        drop(cuts);
+        assert!(unfinished.await?.is_none());
+        std::fs::remove_dir_all(&frames_dir)?;
+        Ok(())
     }
 
     #[test]

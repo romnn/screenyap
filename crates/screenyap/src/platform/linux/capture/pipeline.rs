@@ -167,8 +167,15 @@ pub(super) fn description(source: &str, video: &Path) -> String {
     //
     // The microphone's queues are unbounded, so the microphone never waits on the video encoder,
     // which `mp4mux` interleaves it with: a blocked `pulsesrc` overruns and loses speech.
-    // The backlog waits after the AAC encoder, at about 10 KB a second, while the screen's raw
-    // frames stay bounded at 3 s and are dropped at the source, which `videorate` fills.
+    // The backlog waits after the AAC encoder, at about 10 KB a second.
+    // The screen's frames wait for the encoder in a queue of 3 s of video that drops new frames
+    // when full, so a slow encoder never blocks the screen source, which would capture nothing
+    // while `videorate` filled the stall with the nearest frame.
+    // A dropped frame leaves the one before it on screen longer, at the right time.
+    // The queue is nearly empty when the audio sets time zero, so the frames from then on reach
+    // the encoder and the video starts with the audio: `mp4mux` starts each track at its first
+    // frame.
+    // The stills are taken after that queue, so a still is always a frame the video has.
     // `mp4mux` appends a fragment every second and `filesink` hands each one to the system as it
     // comes, so a file cut off at any point, by a crash or a stop that never finishes, plays up to
     // its last fragment.
@@ -179,12 +186,12 @@ pub(super) fn description(source: &str, video: &Path) -> String {
          ! videocrop name=crop \
          ! videoscale n-threads=4 ! capsfilter name=size \
          ! videorate name=rate ! video/x-raw,framerate={FRAMES_PER_SECOND}/1 \
+         ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=3000000000 leaky=upstream \
          ! tee name=split \
          split. ! queue max-size-buffers=2 leaky=downstream \
              ! videoconvert ! video/x-raw,format=BGRx \
              ! appsink name=frames max-buffers=1 drop=true sync=false \
-         split. ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=3000000000 \
-             ! videoconvert n-threads=4 ! video/x-raw,format=I420 \
+         split. ! videoconvert n-threads=4 ! video/x-raw,format=I420 \
              ! x264enc name=encoder tune=zerolatency speed-preset=veryfast pass=qual quantizer=20 threads=4 \
                  vbv-buf-capacity=0 \
              ! video/x-h264,profile=high ! h264parse ! queue ! mux. \

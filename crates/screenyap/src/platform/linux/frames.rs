@@ -74,11 +74,12 @@ fn read(
     // A frame stands for a wanted time up to half a frame before it.
     let half_frame = Duration::from_secs(1) / (2 * crate::platform::FRAMES_PER_SECOND);
     let mut frames = Vec::new();
-    let mut decoded: Option<Duration> = None;
+    // Where the reader is: the frame on screen, and a frame decoded past a wanted time that the
+    // next wanted time may need.
+    let mut shown: Option<(gst::Sample, Duration)> = None;
+    let mut ahead: Option<(gst::Sample, Duration)> = None;
     for &time in times {
-        // The first frame after a seek can carry the seek's time instead of its own, so the
-        // seek goes a frame early and that frame is dropped.
-        let mut sought = false;
+        let decoded = ahead.as_ref().or(shown.as_ref()).map(|(_, at)| *at);
         if decoded.is_none_or(|decoded| time > decoded + SEEK_GAP) {
             let early = time.saturating_sub(half_frame * 2);
             pipeline
@@ -89,24 +90,38 @@ fn read(
                 .wrap_err("failed to seek in the video")?;
             settle(pipeline)?;
             pipeline.set_state(gst::State::Playing)?;
-            sought = true;
+            shown = None;
+            ahead = None;
         }
         loop {
-            let Some(sample) = next_sample(pipeline, sink)? else {
-                return Ok(frames);
+            let (sample, at) = if let Some(ahead) = ahead.take() {
+                ahead
+            } else {
+                let Some(sample) = next_sample(pipeline, sink)? else {
+                    return Ok(frames);
+                };
+                let Some(at) = sample.buffer().and_then(gst::BufferRef::pts) else {
+                    continue;
+                };
+                (sample, Duration::from_nanos(at.nseconds()))
             };
-            if std::mem::take(&mut sought) {
+            if at + half_frame < time {
+                shown = Some((sample, at));
                 continue;
             }
-            let Some(at) = sample.buffer().and_then(gst::BufferRef::pts) else {
-                continue;
-            };
-            let at = Duration::from_nanos(at.nseconds());
-            decoded = Some(at);
-            if at + half_frame >= time {
+            // Where the encoder dropped frames, the one before the gap is still on screen at
+            // `time`; the one after it waits for the next wanted time.
+            if at > time + half_frame
+                && let Some((before, before_at)) = shown.take()
+            {
+                frames.push(shrink(&frame(&before, before_at)?, long_edge));
+                shown = Some((before, before_at));
+                ahead = Some((sample, at));
+            } else {
                 frames.push(shrink(&frame(&sample, at)?, long_edge));
-                break;
+                shown = Some((sample, at));
             }
+            break;
         }
     }
     Ok(frames)
