@@ -107,8 +107,7 @@ pub struct DrawMoment {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClickMoment {
     pub at: Duration,
-    /// Where it was, where the desktop said.
-    pub position: Option<ClickPlace>,
+    pub position: ClickPlace,
 }
 
 /// Where a click was, as fractions of the frame.
@@ -169,10 +168,8 @@ struct MomentJson<'a> {
 struct ClickJson {
     t_ms: u64,
     caption: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    x: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    y: Option<f64>,
+    x: f64,
+    y: f64,
     /// Present, and true, where the position was read just after the press.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     approximate: bool,
@@ -347,7 +344,7 @@ impl Recording {
 
                 Resolve relative paths against this document's directory.
                 A moment whose `source` is `draw` is a drawing the speaker made on purpose, with a pen stroke or a rectangle, to point at something on screen.
-                A moment whose `source` is `click` is a press of a mouse button that reached the apps, also marked in the transcript; what it did shows in the frames just after `t_ms`. `x` and `y` give where it was as fractions of the frame, read just after the press where `approximate` is true, so the pointer may have moved on; a click without them was seen without a position. Clicks are seen from a mouse's buttons; on Linux a touchpad tap is not.
+                A moment whose `source` is `click` is a press of a mouse button that reached the apps, also marked in the transcript; what it did shows in the frames just after `t_ms`. `x` and `y` give where it was as fractions of the frame, read just after the press where `approximate` is true, so the pointer may have moved on.
                 A moment's frame is the first frame captured after the drawing was finished in which the drawing's color shows along most of its path; it is a candidate, so check that it shows the drawing.
                 A moment's crop (`crop_url`) is its frame's region around the drawing at full resolution, the drawing with half its size added on each side; open it first, since the whole frame (`frame_url`) can hold other drawings still on screen and marks of the page's own, and use the whole frame where a moment has no crop.
                 A moment's frame strip (`strip_url`, with each frame's time in `strip_at_ms`) holds frames of that region, up to four from the second before the drawing started and up to four from the second after it was finished, fewer near a cut or the end of the video, left to right and then top to bottom, so a change the speaker points at, such as a layout shift or a flicker, shows in it.
@@ -381,6 +378,7 @@ impl Recording {
 
             - Only the microphone is recorded, not the computer's own sound.
             - Scrolling and typing are not logged; they show only in the video.
+            - Clicks are logged only where screenyap can see them: a mouse's buttons, not a touchpad tap on Linux, and on Linux only with read access to the mouse and, under Wayland, GNOME Shell's extension drawing the take; no click moments does not mean nothing was clicked.
             - Erasing and clearing drawings are not moments; the video shows their effect.
             - A drawing stays where it was drawn on the screen, so when the page scrolls or changes under it, later frames show it around other content.
         "});
@@ -467,9 +465,9 @@ impl Recording {
                 KeyMomentJson::Click(ClickJson {
                     t_ms: millis(click.at),
                     caption: "Clicked.",
-                    x: click.position.map(|place| round(place.point.x)),
-                    y: click.position.map(|place| round(place.point.y)),
-                    approximate: click.position.is_some_and(|place| !place.exact),
+                    x: round(click.position.point.x),
+                    y: round(click.position.point.y),
+                    approximate: !click.position.exact,
                     source: "click",
                 })
             }))
@@ -529,6 +527,9 @@ impl Recording {
         match &self.transcript {
             TranscriptOutcome::Transcribed(transcript) if transcript.segments.is_empty() => {
                 document.push_str("No speech was recognized.\n");
+                for click in self.clicks() {
+                    Self::write_click(document, click);
+                }
             }
             TranscriptOutcome::Transcribed(transcript) => {
                 let mut clicks = self.clicks().peekable();
@@ -563,16 +564,14 @@ impl Recording {
 
     /// Marks a click among the transcript's lines.
     fn write_click(document: &mut String, click: &ClickMoment) {
-        document.write_fmt(format_args!("- {} click", clock(click.at)));
-        if let Some(ClickPlace { point, exact }) = click.position {
-            let near = if exact { "at" } else { "near" };
-            document.write_fmt(format_args!(
-                " {near} x {}, y {} of the frame",
-                round(point.x),
-                round(point.y)
-            ));
-        }
-        document.push('\n');
+        let ClickPlace { point, exact } = click.position;
+        let near = if exact { "at" } else { "near" };
+        document.write_fmt(format_args!(
+            "- {} click {near} x {}, y {} of the frame\n",
+            clock(click.at),
+            round(point.x),
+            round(point.y)
+        ));
     }
 
     /// Quotes what was said while a drawing was made, or says that nothing was.
@@ -856,26 +855,24 @@ mod tests {
     }
 
     /// Clicks are key moments among the drawings, in time order, and marked among the
-    /// transcript's lines, with their position where the desktop gave one; a click after the
-    /// end of the video is left out.
+    /// transcript's lines with their position; a click after the end of the video is left out.
     #[test]
     fn clicks_are_moments_and_marked_in_the_transcript() {
         let mut recording = recording(transcribed());
         let Evidence::Captured { clicks, .. } = &mut recording.evidence else {
             panic!("the fixture has captured evidence");
         };
-        let click = |at, place: Option<(f64, f64, bool)>| ClickMoment {
+        let click = |at, x, y, exact| ClickMoment {
             at: Duration::from_millis(at),
-            position: place.map(|(x, y, exact)| ClickPlace {
+            position: ClickPlace {
                 point: Point { x, y },
                 exact,
-            }),
+            },
         };
         *clicks = vec![
-            click(7_950, Some((0.25, 0.5, false))),
-            click(12_000, Some((0.5, 0.75, true))),
-            click(14_000, None),
-            click(31_000, None),
+            click(7_950, 0.25, 0.5, false),
+            click(12_000, 0.5, 0.75, true),
+            click(31_000, 0.5, 0.5, true),
         ];
         let document = recording.render();
 
@@ -884,7 +881,6 @@ mod tests {
             - 00:00:07.950 click near x 0.25, y 0.5 of the frame
             - 00:00:08.000–00:00:09.000 This header is way too heavy.
             - 00:00:12.000 click at x 0.5, y 0.75 of the frame
-            - 00:00:14.000 click
         "}));
         assert!(!document.contains("00:00:31.000"));
         let json = document
@@ -908,13 +904,11 @@ mod tests {
                 (7_950, "click"),
                 (8_410, "draw"),
                 (12_000, "click"),
-                (14_000, "click"),
                 (21_000, "draw")
             ]
         );
         assert_eq!(moments[0]["approximate"], true);
         assert!(moments[2].get("approximate").is_none());
-        assert!(moments[3].get("x").is_none());
     }
 
     /// A moment with a frame strip names it and its frames' times in the JSON and its section,

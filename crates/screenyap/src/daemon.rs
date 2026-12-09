@@ -104,11 +104,12 @@ pub async fn run(options: Options) -> eyre::Result<()> {
             () = saved(&mut saving) => {
                 saving = None;
             }
-            event = events.recv() => match (event, &mut recording) {
-                (Some(TakeEvent::Drawing(drawing)), Some(active)) => active.add_drawing(&drawing),
-                (Some(TakeEvent::Click(click)), Some(active)) => active.add_click(&click),
-                _ => {}
-            },
+            Some(drawing) = events.drawings.recv() => {
+                if let Some(active) = &mut recording { active.add_drawing(&drawing); }
+            }
+            Some(click) = events.clicks.recv() => {
+                if let Some(active) = &mut recording { active.add_click(&click); }
+            }
             () = capture_ended(recording.as_ref()) => {
                 if let Some(active) = recording.take() {
                     tracing::warn!("the capture ended on its own; finishing the recording");
@@ -225,23 +226,6 @@ async fn capture_ended(recording: Option<&ActiveRecording>) {
 struct TakeEvents {
     drawings: mpsc::UnboundedReceiver<FinishedDrawing>,
     clicks: mpsc::UnboundedReceiver<Click>,
-}
-
-/// One thing a take keeps.
-enum TakeEvent {
-    Drawing(FinishedDrawing),
-    Click(Click),
-}
-
-impl TakeEvents {
-    /// The next drawing or click; `None` once the desktop has gone.
-    async fn recv(&mut self) -> Option<TakeEvent> {
-        tokio::select! {
-            Some(drawing) = self.drawings.recv() => Some(TakeEvent::Drawing(drawing)),
-            Some(click) = self.clicks.recv() => Some(TakeEvent::Click(click)),
-            else => None,
-        }
-    }
 }
 
 /// Ends a take at once, with every drawing and click from before the stop, and finishes saving

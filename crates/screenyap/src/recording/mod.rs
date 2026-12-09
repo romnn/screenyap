@@ -239,23 +239,19 @@ impl ActiveRecording {
     }
 
     /// Places a click on the video, where it shows: a click from before time zero, inside a cut
-    /// or outside the recorded area is left out, and so is one without a position when only a
-    /// part of the screen is recorded, since it may have been anywhere.
+    /// or outside the recorded area is left out.
     pub fn add_click(&mut self, click: &Click) {
         let Some(at) = self.capture.media_time(click.at) else {
             return;
         };
-        let position = match click.position {
-            Some(ClickPosition { point, exact }) => {
-                let Some(point) = self.capture.mapping().normalize_point(point) else {
-                    return;
-                };
-                Some(ClickPlace { point, exact })
-            }
-            None if matches!(self.source, Source::Part { .. }) => return,
-            None => None,
+        let ClickPosition { point, exact } = click.position;
+        let Some(point) = self.capture.mapping().normalize_point(point) else {
+            return;
         };
-        self.clicks.push(ClickMoment { at, position });
+        self.clicks.push(ClickMoment {
+            at,
+            position: ClickPlace { point, exact },
+        });
     }
 
     /// Resolves when the capture ends on its own, such as when the user stops the sharing from

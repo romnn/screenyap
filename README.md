@@ -144,7 +144,7 @@ It runs on:
 `recording.arec` is a Markdown file that tells the agent how to read the folder.
 Each drawing is a moment with its time, its place on the screen, its still and the still's crop around the drawing, a strip of the frames around it, and what you said while you drew it.
 Whatever you said away from every drawing links a frame of the screen from when you began saying it, unless the disk is nearly full.
-Each click of a mouse button is a moment too, marked in the transcript, so the agent knows where to look for what it changed; on Linux its position is where the pointer was just after it, and a touchpad tap is not seen.
+Each click of a mouse button is a moment too, marked in the transcript, so the agent knows where to look for what it changed; on Linux its position is where the pointer was just after it, under Wayland only with the GNOME Shell extension, and a touchpad tap is not seen.
 
 If a take fails while it stops and its folder has no `recording.arec`, `screenyap recover <FOLDER>` transcribes its video and writes one.
 

@@ -9,7 +9,7 @@ mod access;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use color_eyre::eyre;
 use evdev::raw_stream::{EventStream, RawDevice};
@@ -23,12 +23,22 @@ use crate::keys::{DeviceId, Key, KeyEvent, Modifier, Side};
 pub use access::setup;
 
 /// What the input devices report, in the order screenyap reads it.
+///
+/// Each device is read on its own, so the order between devices can lag the order the events
+/// happened in; `kernel`, the kernel's time for each, which every device shares, says that.
 #[derive(Debug)]
 pub enum Input {
     /// A key event and when screenyap read it, which a double tap is timed by.
-    Key { event: KeyEvent, at: Instant },
+    Key {
+        event: KeyEvent,
+        at: Instant,
+        kernel: SystemTime,
+    },
     /// A pointer button went down; which one stays out, as keys do.
-    Press { at: MonotonicTime },
+    Press {
+        at: MonotonicTime,
+        kernel: SystemTime,
+    },
 }
 
 /// How often `/dev/input` is scanned for keyboards plugged in later.
@@ -134,7 +144,12 @@ async fn read_device(
                 tracing::debug!(?err, path = %path.display(), "keyboard went away");
                 // The reset goes out before the path may be opened again, so it never clears
                 // keys the reopened keyboard reports.
-                send(&events, KeyEvent::DeviceReset { device }, Instant::now());
+                send(
+                    &events,
+                    KeyEvent::DeviceReset { device },
+                    Instant::now(),
+                    SystemTime::now(),
+                );
                 opened.lock().remove(&path);
                 return;
             }
@@ -153,6 +168,7 @@ async fn read_device(
                 if events
                     .send(Input::Press {
                         at: super::monotonic_now(),
+                        kernel: event.timestamp(),
                     })
                     .is_err()
                 {
@@ -177,7 +193,7 @@ async fn read_device(
             let _key = tracing::debug_span!("key", age_us = age.as_micros()).entered();
             // Read as it arrives, before the queue the overlay's calls may hold it in; the
             // kernel's timestamp is wall-clock time, which can jump.
-            if !send(&events, key_event, Instant::now()) {
+            if !send(&events, key_event, Instant::now(), event.timestamp()) {
                 return;
             }
         }
@@ -185,8 +201,13 @@ async fn read_device(
 }
 
 /// Sends a key event that happened `at`, and says whether the daemon still listens.
-fn send(events: &mpsc::UnboundedSender<Input>, event: KeyEvent, at: Instant) -> bool {
-    events.send(Input::Key { event, at }).is_ok()
+fn send(
+    events: &mpsc::UnboundedSender<Input>,
+    event: KeyEvent,
+    at: Instant,
+    kernel: SystemTime,
+) -> bool {
+    events.send(Input::Key { event, at, kernel }).is_ok()
 }
 
 /// Whether a mouse opens, as the daemon opens it.

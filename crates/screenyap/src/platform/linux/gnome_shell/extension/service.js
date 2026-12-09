@@ -56,6 +56,8 @@ export class Service {
     constructor() {
         this._overlay = null;
         this._indicator = null;
+        // The bus name of the screenyap whose take draws.
+        this._owner = null;
         this._ownerWatch = 0;
         this._dbus = Gio.DBusExportedObject.wrapJSObject(INTERFACE, this);
         this._dbus.export(Gio.DBus.session, OBJECT_PATH);
@@ -74,6 +76,7 @@ export class Service {
             if (![area?.x, area?.y, area?.width, area?.height].every(Number.isFinite))
                 throw new Error(`the recorded area ${areaJson} is not a rectangle`);
             this._end();
+            this._owner = invocation.get_sender();
             this._overlay = new Overlay(style, area, drawing => {
                 this._dbus.emit_signal('DrawingFinished', new GLib.Variant('(s)', [JSON.stringify(drawing)]));
             });
@@ -129,9 +132,15 @@ export class Service {
         return JSON.stringify({frame: {x, y, width, height}, title: window.get_title() ?? null});
     }
 
-    Pointer() {
+    // Where the pointer is, told only to the screenyap whose take is drawing, so no other
+    // program on the session bus can follow the pointer through it.
+    PointerAsync(_params, invocation) {
+        if (!this._overlay || invocation.get_sender() !== this._owner) {
+            invocation.return_dbus_error('io.github.romnn.Screenyap.Error', 'no take is drawing for this caller');
+            return;
+        }
         const [x, y] = global.get_pointer();
-        return [x, y];
+        invocation.return_value(new GLib.Variant('(dd)', [x, y]));
     }
 
     CopyToClipboard(text) {
@@ -151,6 +160,7 @@ export class Service {
         }
         this._overlay?.destroy();
         this._overlay = null;
+        this._owner = null;
         this.HideIndicator();
     }
 }

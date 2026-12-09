@@ -390,7 +390,7 @@ impl Tap {
     fn click(&self, point: Point) {
         let click = Click {
             at: clock::now(),
-            position: Some(ClickPosition { point, exact: true }),
+            position: ClickPosition { point, exact: true },
         };
         if self.clicks.send(click).is_err() {
             tracing::debug!("the daemon stopped listening for clicks");

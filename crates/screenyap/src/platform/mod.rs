@@ -67,8 +67,8 @@ pub struct DesktopEvents {
     pub drawings: mpsc::UnboundedSender<FinishedDrawing>,
     /// A click on the recording indicator asked to stop the take it was shown for.
     pub stops: mpsc::UnboundedSender<TakeId>,
-    /// Every press of a pointer button that reached the apps, in order; presses that draw are
-    /// not clicks.
+    /// Every press of a pointer button that reached the apps, in order, where the desktop says
+    /// where it was; presses that draw are not clicks.
     pub clicks: mpsc::UnboundedSender<Click>,
 }
 
@@ -76,8 +76,8 @@ pub struct DesktopEvents {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Click {
     pub at: MonotonicTime,
-    /// Where the pointer was, in logical desktop coordinates, where the desktop says.
-    pub position: Option<ClickPosition>,
+    /// Where the pointer was, in logical desktop coordinates.
+    pub position: ClickPosition,
 }
 
 /// Where a click was.
