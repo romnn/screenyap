@@ -227,18 +227,12 @@ impl Drop for Whisper {
 }
 
 /// `text` with its spacing tidied, or `None` when it is no speech: nothing but punctuation, or
-/// one annotation of a sound, such as `[BLANK_AUDIO]`, `(music)` or `*laughs*`.
+/// one of whisper.cpp's markers, such as `[BLANK_AUDIO]`.
 fn clean(text: &str) -> Option<String> {
     let spoken = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let annotation = [('[', ']'), ('(', ')'), ('*', '*')]
-        .into_iter()
-        .any(|(open, close)| {
-            spoken
-                .strip_prefix(open)
-                .and_then(|rest| rest.strip_suffix(close))
-                .is_some_and(|inner| !inner.contains([open, close]))
-        });
-    (!annotation && spoken.chars().any(char::is_alphanumeric)).then_some(spoken)
+    let marker =
+        spoken.starts_with('[') && spoken.ends_with(']') && spoken.matches('[').count() == 1;
+    (!marker && spoken.chars().any(char::is_alphanumeric)).then_some(spoken)
 }
 
 /// A duration of `value` centiseconds, the unit whisper.cpp gives segment times in.
@@ -250,13 +244,12 @@ fn centiseconds(value: i64) -> Duration {
 mod tests {
     use super::*;
 
-    /// A segment that is only an annotation of a sound is dropped, and speech is kept whole.
+    /// A segment that is only a marker of whisper.cpp's is dropped, and speech is kept whole.
     #[test]
     fn only_spoken_text_is_kept() {
         assert_eq!(clean(" [BLANK_AUDIO]"), None);
-        assert_eq!(clean(" (music)"), None);
-        assert_eq!(clean(" *laughs*"), None);
         assert_eq!(clean(" ..."), None);
+        assert_eq!(clean(" (Eckdaten)"), Some("(Eckdaten)".to_owned()));
         assert_eq!(
             clean(" It (the panel)  moves."),
             Some("It (the panel) moves.".to_owned())
