@@ -204,7 +204,8 @@ impl Capture {
         guard: Option<pipeline::ScreenGuard>,
         encoder: pipeline::Encoder,
     ) -> eyre::Result<Self> {
-        let description = pipeline::description(source, &request.video, encoder);
+        let description =
+            pipeline::description(source, pipeline::MICROPHONE, &request.video, encoder);
         tracing::debug!(%description, "starting capture pipeline");
         let pipeline = gst::parse::launch(&description)
             .wrap_err("failed to build the capture pipeline")?
@@ -341,10 +342,10 @@ impl Capture {
         // Sending the event can block while the sources are busy, so it runs off the runtime.
         let sent = tokio::task::spawn_blocking({
             let pipeline = pipeline.clone();
-            move || pipeline.send_event(gst::event::Eos::new())
+            move || pipeline::end_streams(&pipeline)
         })
         .await;
-        if !matches!(sent, Ok(true)) {
+        if !matches!(sent, Ok(Ok(true))) {
             tracing::debug!(?sent, "the pipeline was already ending");
         }
         let finished = progress
