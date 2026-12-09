@@ -67,8 +67,12 @@ pub struct DesktopEvents {
     pub drawings: mpsc::UnboundedSender<FinishedDrawing>,
     /// A click on the recording indicator asked to stop the take it was shown for.
     pub stops: mpsc::UnboundedSender<TakeId>,
-    /// Every press of a pointer button that reached the apps, in order, where the desktop says
-    /// where it was; presses that draw are not clicks.
+    /// Every press of a pointer button that reached the apps, in order; presses that draw are
+    /// not clicks.
+    #[allow(
+        dead_code,
+        reason = "only macOS can tell which presses reach the apps; Linux logs no clicks (#83)"
+    )]
     pub clicks: mpsc::UnboundedSender<Click>,
 }
 

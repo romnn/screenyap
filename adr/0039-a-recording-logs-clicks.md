@@ -7,8 +7,7 @@
 Feedback such as "when I click Settings, look at the layout change" is about what follows a click, but clicks were not recorded, so an agent had to scan the video frame by frame to find one ([#46](https://github.com/romnn/screenyap/issues/46)).
 A click is a moment the speaker chose, as a drawing is, and its time says where in the video to look.
 A click is a press the desktop delivered to an app; a press the overlay takes for drawing is none.
-Only the part of the desktop that delivers presses knows which is which: macOS's event tap routes every press itself, and in an X11 session the overlay knows whether its catch window holds the pointer when the X server reports a press.
-Under Wayland neither evdev, which sees every press but not where it went and orders it apart from the keys, nor GNOME Shell's extension, which sees only the presses its own layer takes, can tell.
+Only the part of the desktop that delivers presses knows which is which, and macOS's event tap routes every press itself.
 
 ## Decision
 
@@ -16,13 +15,13 @@ Each press of a mouse button that reaches an app during a take is a key moment w
 Keystrokes stay unlogged.
 
 - macOS reports the presses its event tap passes to the apps, with each press's own position.
-- In an X11 session the overlay asks the X server for every press of buttons 1 to 3 (XInput 2.1 raw events on the root window, which arrive whatever holds the pointer) and reports one made while no tool's chord holds the pointer, with the pointer's position read just after it, marked `approximate`.
-- Under Wayland no clicks are logged, until the compositor can say which presses went to the apps.
+- Linux logs no clicks: neither evdev, which sees every press but not where it went, nor the X11 overlay's view of raw presses, which window-manager drags also produce, can tell, and under Wayland nothing can yet; recording the presses the X server delivers is [#83](https://github.com/romnn/screenyap/issues/83).
 - A click from before time zero, inside a hidden stretch, or outside the recorded part of the screen is left out.
+- At a stop the daemon takes the clicks already queued and no more, so a stream of clicks never holds the stop up.
 - The document says that clicks show only where screenyap can see them, so a take without click moments is not read as one without clicks.
 
 ## Consequences
 
 An agent finds a click in the moments or the transcript and looks at the frames just after it.
-In an X11 session a click's position can name a neighboring control when the pointer moved on at once, and a press in the moment the overlay takes or gives back the pointer can be judged wrongly.
+This has run only through CI, not on a Mac.
 Clicks live in memory until the take is delivered, as drawings do, so a take recovered with `screenyap recover` has none.

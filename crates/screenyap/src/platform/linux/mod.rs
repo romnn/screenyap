@@ -307,11 +307,7 @@ impl Desktop {
         tracing::info!(?session, "connecting to the desktop");
         let connection = zbus::Connection::session().await?;
         let notifier = notify::Notifier::start(&connection).await?;
-        let overlay = Overlay::connect(
-            drawings.clone(),
-            events.clicks.clone(),
-            session == Session::X11,
-        )?;
+        let overlay = Overlay::connect(drawings.clone(), session == Session::X11)?;
         // The extension makes up for what Wayland keeps from X11 clients, which an X11 session
         // does not.
         let on_gnome = std::env::var("XDG_CURRENT_DESKTOP")

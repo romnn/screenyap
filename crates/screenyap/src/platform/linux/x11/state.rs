@@ -25,7 +25,6 @@ use crate::clock::MonotonicTime;
 use crate::drawing::stroke::Stroke;
 use crate::drawing::{FinishedDrawing, Shape, Tool};
 use crate::geometry::{Point, Rect};
-use crate::platform::{Click, ClickPosition};
 
 /// How long after connecting the overlay maps no 32-bit window.
 ///
@@ -72,9 +71,6 @@ pub(super) struct State {
     pub(super) setup: Setup,
     commands: std_mpsc::Receiver<Command>,
     drawings: mpsc::UnboundedSender<FinishedDrawing>,
-    /// Every press of a pointer button that reaches an app during a recording, in an X11
-    /// session.
-    clicks: mpsc::UnboundedSender<Click>,
     /// Counts the times the screen stopped being recordable as it was: its monitors changed, or
     /// the compositing manager went away.
     screen: watch::Sender<u64>,
@@ -95,7 +91,6 @@ impl State {
         setup: Setup,
         commands: std_mpsc::Receiver<Command>,
         drawings: mpsc::UnboundedSender<FinishedDrawing>,
-        clicks: mpsc::UnboundedSender<Click>,
         screen: watch::Sender<u64>,
     ) -> Self {
         Self {
@@ -103,7 +98,6 @@ impl State {
             setup,
             commands,
             drawings,
-            clicks,
             screen,
             ready_at: Instant::now() + SETTLE_TIME,
             mode: Mode::Hidden,
@@ -183,7 +177,6 @@ impl State {
                 self.compositor_lost()?;
             }
             // Requests to windows that went away, such as a clipboard requestor, fail harmlessly.
-            Event::XinputRawButtonPress(press) => self.report_click(press.detail),
             Event::Error(err) => tracing::debug!(?err, "X request failed"),
             _ => {}
         }
@@ -547,30 +540,6 @@ impl State {
     fn settle(&self) {
         if let Some(remaining) = self.ready_at.checked_duration_since(Instant::now()) {
             std::thread::sleep(remaining);
-        }
-    }
-}
-
-impl State {
-    /// Reports a press of pointer button `button` as a click, where the pointer is just after
-    /// it, when it goes to an app during a recording: no tool's chord holds the pointer for the
-    /// ink then. Buttons 4 to 7 are a wheel's steps, no clicks.
-    fn report_click(&self, button: u32) {
-        if !(1..=3).contains(&button) || !matches!(self.mode, Mode::Drawing { tool: None, .. }) {
-            return;
-        }
-        let at = monotonic_now();
-        match desktop::pointer(&self.connection, &self.setup) {
-            Ok(point) => {
-                let position = ClickPosition {
-                    point,
-                    exact: false,
-                };
-                if self.clicks.send(Click { at, position }).is_err() {
-                    tracing::debug!("the daemon stopped listening for clicks");
-                }
-            }
-            Err(err) => tracing::debug!(?err, "failed to read where the pointer is"),
         }
     }
 }

@@ -5,7 +5,6 @@ use x11rb::connection::Connection as _;
 use x11rb::protocol::randr::{ConnectionExt as _, NotifyMask};
 use x11rb::protocol::shape::{self, ConnectionExt as _};
 use x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEventMask};
-use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     self, Atom, ChangeWindowAttributesAux, ClipOrdering, ColormapAlloc, ConnectionExt as _,
     CreateGCAux, CreateWindowAux, EventMask, Gcontext, Window, WindowClass,
@@ -207,8 +206,7 @@ fn crosshair_cursor(connection: &RustConnection) -> eyre::Result<xproto::Cursor>
 
 /// Subscribes to what can make the screen unrecordable as it was: a resize of the root window,
 /// a change of the monitor layout, and, where the overlay needs one, the compositing manager
-/// starting or stopping; and in an X11 session to every press of a pointer button, which the
-/// X server reports to the root window whoever it goes to, for clicks.
+/// starting or stopping.
 fn watch_screen(
     connection: &RustConnection,
     root: Window,
@@ -224,15 +222,6 @@ fn watch_screen(
     if !needs_compositing_manager {
         return Ok(());
     }
-    // Raw events reach the root window whatever holds the pointer from XInput 2.1 on.
-    connection.xinput_xi_query_version(2, 1)?.reply()?;
-    connection.xinput_xi_select_events(
-        root,
-        &[xinput::EventMask {
-            deviceid: u16::from(bool::from(xinput::Device::ALL_MASTER)),
-            mask: vec![xinput::XIEventMask::RAW_BUTTON_PRESS],
-        }],
-    )?;
     connection.xfixes_query_version(5, 0)?.reply()?;
     connection.xfixes_select_selection_input(
         control,

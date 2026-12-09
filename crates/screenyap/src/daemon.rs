@@ -250,8 +250,12 @@ async fn stop(
         active.add_drawing(&drawing);
     }
     // Clicks reach the daemon as they happen, so every one before the press is queued by now;
-    // the take leaves out any after its end.
-    while let Ok(click) = events.clicks.try_recv() {
+    // only those are taken, so clicks that keep coming never hold up the stop, and the take
+    // leaves out any after its end.
+    for _ in 0..events.clicks.len() {
+        let Ok(click) = events.clicks.try_recv() else {
+            break;
+        };
         active.add_click(&click);
     }
     let saving = active.stop(desktop).await;
