@@ -60,10 +60,6 @@ impl Timing {
 
     /// Leaves out everything from running time `at` until [`Timing::resume`]; does nothing while
     /// already paused.
-    #[allow(
-        dead_code,
-        reason = "only the Linux capture cuts yet; macOS keeps recording while hidden (#26)"
-    )]
     pub fn pause(&self, at: u64) {
         let mut pauses = self.pauses.lock();
         if pauses.last().is_none_or(|last| last.until.is_some()) {
@@ -75,10 +71,6 @@ impl Timing {
     }
 
     /// Ends the pause at running time `at`; does nothing when not paused.
-    #[allow(
-        dead_code,
-        reason = "only the Linux capture cuts yet; macOS keeps recording while hidden (#26)"
-    )]
     pub fn resume(&self, at: u64) {
         if let Some(last) = self.pauses.lock().last_mut()
             && last.until.is_none()
@@ -89,10 +81,6 @@ impl Timing {
 
     /// The stretches of the running times `from..until` the file keeps, in order; empty when a
     /// cut covers all of it.
-    #[allow(
-        dead_code,
-        reason = "only the Linux capture cuts yet; macOS keeps recording while hidden (#26)"
-    )]
     pub fn kept(&self, from: u64, until: u64) -> Vec<(u64, u64)> {
         let mut kept = Vec::new();
         let mut start = from;
@@ -131,6 +119,28 @@ impl Timing {
             }
         }
         Some(running - paused)
+    }
+
+    /// Where running time `running` lands in the file, or inside a pause, where the pause
+    /// began: the last time the file keeps at or before it.
+    #[allow(
+        dead_code,
+        reason = "only the macOS writer ends its file at a cut itself; GStreamer's ends at its \
+                  last buffer"
+    )]
+    pub fn kept_until(&self, running: u64) -> u64 {
+        let mut cut_before = 0;
+        for pause in self.pauses.lock().iter() {
+            if pause.contains(running) {
+                return pause.from - cut_before;
+            }
+            if let Some(until) = pause.until
+                && until <= running
+            {
+                cut_before += until - pause.from;
+            }
+        }
+        running - cut_before
     }
 
     /// Time zero of the file, as a running time, once known.
@@ -199,6 +209,10 @@ impl Timing {
     }
 
     /// How long the file is: up to the end of its last video frame.
+    #[allow(
+        dead_code,
+        reason = "the macOS writer reports the end it gave its file instead"
+    )]
     pub fn duration(&self) -> Duration {
         let frame = Duration::from_secs(1) / FRAMES_PER_SECOND;
         self.file_position(self.latest.load(Ordering::Acquire))
@@ -209,6 +223,19 @@ impl Timing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A time inside a pause keeps up to where the pause began, moved back by the pauses before
+    /// it; a time outside one lands where `unpaused` puts it.
+    #[test]
+    fn a_time_inside_a_pause_keeps_up_to_its_start() {
+        let timing = Timing::new();
+        timing.pause(100);
+        timing.resume(150);
+        timing.pause(300);
+        assert_eq!(timing.kept_until(120), 100);
+        assert_eq!(timing.kept_until(200), 150);
+        assert_eq!(timing.kept_until(400), 250);
+    }
 
     #[test]
     fn time_zero_is_the_first_audio_after_the_screen_started() {

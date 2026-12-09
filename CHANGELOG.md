@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **On macOS, hiding the drawings now cuts the hidden stretch out of the video and the audio, as on Linux, and the stop chime is no longer recorded.**
 - **On a busy Linux machine the video now starts with the audio and runs up to the stop, and a moment's frame strip no longer shows a frame from before a skipped stretch as one inside it.**
 - **On Linux, a microphone that stops delivering no longer holds back the video or the stop; its stretch plays as silence.**
 - **What you say away from every drawing gets a frame of the screen too, linked from its transcript line, so a remark about a scroll or an animation has a picture of what it refers to.**
