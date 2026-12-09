@@ -209,6 +209,10 @@ impl Timing {
     }
 
     /// How long the file is: up to the end of its last video frame.
+    #[allow(
+        dead_code,
+        reason = "the macOS writer reports the end it gave its file instead"
+    )]
     pub fn duration(&self) -> Duration {
         let frame = Duration::from_secs(1) / FRAMES_PER_SECOND;
         self.file_position(self.latest.load(Ordering::Acquire))
