@@ -297,21 +297,28 @@ mod tests {
     /// still on screen then, from before the gap, and the first frame after the gap stays for
     /// the times it shows.
     ///
-    /// The fixture's frames stop at 0.983 s, a keyframe a seek lands on, and resume at 1.6 s.
+    /// The fixture's frames stop at 0.983 s, a keyframe a seek lands on, and resume at 1.6 s,
+    /// in a plain MP4 and in the fragmented one the recorder writes, where a seek lands at the
+    /// time asked for rather than at the keyframe.
     #[test]
     fn a_time_inside_a_gap_reads_the_frame_before_it() {
-        let video = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/recording/fixtures/gap.mp4");
-        let wanted = [1_250, 1_600, 1_700].map(Duration::from_millis);
-        let frames = platform::read_frames(&video, &wanted, |_, frame| frame).unwrap();
-        let at: Vec<u128> = frames.iter().map(|frame| frame.at.as_millis()).collect();
-        assert_eq!(at, [983, 1600, 1700]);
+        for fixture in ["gap.mp4", "gap-fragmented.mp4"] {
+            let video = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src/recording/fixtures")
+                .join(fixture);
+            let wanted = [1_250, 1_600, 1_700].map(Duration::from_millis);
+            let frames = platform::read_frames(&video, &wanted, |_, frame| frame).unwrap();
+            let at: Vec<u128> = frames.iter().map(|frame| frame.at.as_millis()).collect();
+            assert_eq!(at, [983, 1600, 1700], "{fixture}");
+        }
     }
 
     /// Where the encoder dropped frames after a drawing, the frame on screen then is from before
     /// it and is left out, so the after half never shows the screen from before the drawing.
     #[test]
     fn a_strip_keeps_each_half_to_its_side_of_the_drawing() {
-        let video = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/recording/fixtures/gap.mp4");
+        let video =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/recording/fixtures/gap-fragmented.mp4");
         let frames_dir =
             std::env::temp_dir().join(format!("screenyap-strip-sides-{}", std::process::id()));
         std::fs::create_dir_all(&frames_dir).unwrap();

@@ -199,6 +199,28 @@ impl Encoder {
     }
 }
 
+/// The queue the screen's frames wait in for the encoder, named `backlog`: 3 s of video.
+///
+/// It waits for the encoder until the first frame has left it, which [`shed_oldest_once_started`]
+/// then makes it drop its oldest frames when full.
+pub(super) const BACKLOG: &str =
+    "queue name=backlog max-size-buffers=0 max-size-bytes=0 max-size-time=3000000000";
+
+/// Makes the backlog drop its oldest frames when full, once its first frame has left it.
+///
+/// A dropped frame leaves the one before it on screen longer, at the right time, and the newest
+/// frames are always kept, so the video runs up to the stop however far behind the encoder is.
+/// The first frame is never dropped, since `mp4mux` starts the video at it: until it has left,
+/// an encoder that is still starting holds back the screen instead.
+pub(super) fn shed_oldest_once_started(backlog: &gst::Element) -> eyre::Result<()> {
+    let queue = backlog.clone();
+    static_pad(backlog, "src")?.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+        queue.set_property_from_str("leaky", "downstream");
+        gst::PadProbeReturn::Remove
+    });
+    Ok(())
+}
+
 /// The microphone: the source the capture reads it from, named `mic`.
 pub(super) const MICROPHONE: &str = "pulsesrc name=mic do-timestamp=true";
 
@@ -227,13 +249,12 @@ pub(super) fn description(
     // microphone stalls the video reaches the disk 3 s late.
     // It places every buffer at its own time rather than smoothing over a jump, so the cuts and
     // time zero see the microphone's own times.
-    // The screen's frames wait for the encoder in a queue of 3 s of video that drops new frames
-    // when full, so a slow encoder never blocks the screen source, which would capture nothing
-    // while `videorate` filled the stall with the nearest frame.
-    // A dropped frame leaves the one before it on screen longer, at the right time.
-    // The queue is nearly empty when the audio sets time zero, so the frames from then on reach
-    // the encoder and the video starts with the audio: `mp4mux` starts each track at its first
-    // frame.
+    // The screen's frames wait for the encoder in the backlog, so a slow encoder never blocks
+    // the screen source, which would capture nothing while `videorate` filled the stall with the
+    // nearest frame.
+    // Frames from before time zero are dropped as they enter it, so a stalled encoder never
+    // fills it with them, and the video starts with the audio: `mp4mux` starts each track at its
+    // first frame.
     // The stills are taken after that queue, so a still is always a frame the video has.
     // `mp4mux` appends a fragment every second and `filesink` hands each one to the system as it
     // comes, so a file cut off at any point, by a crash or a stop that never finishes, plays up to
@@ -245,7 +266,7 @@ pub(super) fn description(
          ! videocrop name=crop \
          ! videoscale n-threads=4 ! capsfilter name=size \
          ! videorate name=rate ! video/x-raw,framerate={FRAMES_PER_SECOND}/1 \
-         ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=3000000000 leaky=upstream \
+         ! {BACKLOG} \
          ! tee name=split \
          split. ! queue max-size-buffers=2 leaky=downstream \
              ! videoconvert ! video/x-raw,format=BGRx \
@@ -370,9 +391,10 @@ pub(super) fn start_tracks_together(
         }
         gst::PadProbeReturn::Ok
     });
-    let encoder = static_pad(&element(pipeline, "encoder")?, "sink")?;
+    let backlog = element(pipeline, "backlog")?;
+    shed_oldest_once_started(&backlog)?;
     let video_timing = Arc::clone(timing);
-    encoder.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+    static_pad(&backlog, "sink")?.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
         let admitted = info
             .buffer()
             .and_then(|buffer| buffer.pts())
@@ -862,6 +884,48 @@ mod tests {
         let late = crate::platform::read_frames(&video, &wanted, |_, frame| frame.at)?;
         assert_eq!(late.len(), 1, "the video ends before the stall did");
         std::fs::remove_dir_all(&folder)?;
+        Ok(())
+    }
+
+    /// An encoder far behind the screen still gets the first frame and the newest ones, so the
+    /// video runs from time zero up to the stop, even when the encoder takes its time to start.
+    #[test]
+    fn a_slow_encoder_gets_the_first_and_the_newest_frames() -> eyre::Result<()> {
+        gst::init()?;
+        let pipeline = gst::parse::launch(&format!(
+            "videotestsrc num-buffers=600 ! video/x-raw,width=64,height=36,framerate=60/1 \
+             ! {BACKLOG} ! identity name=encoder sleep-time=2000 \
+             ! appsink name=frames sync=false"
+        ))?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| eyre::eyre!("not a pipeline"))?;
+        shed_oldest_once_started(&element(&pipeline, "backlog")?)?;
+        // The encoder starts slowly: the backlog is full before it takes the first frame, which
+        // waits behind the segment the encoder is still taking.
+        static_pad(&element(&pipeline, "encoder")?, "sink")?.add_probe(
+            gst::PadProbeType::EVENT_DOWNSTREAM,
+            |_, info| {
+                if matches!(
+                    info.event().map(|event| event.view()),
+                    Some(gst::EventView::Segment(_))
+                ) {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                gst::PadProbeReturn::Ok
+            },
+        );
+        let frames = element(&pipeline, "frames")?
+            .downcast::<gst_app::AppSink>()
+            .map_err(|_| eyre::eyre!("not an appsink"))?;
+        pipeline.set_state(gst::State::Playing)?;
+        let mut times = Vec::new();
+        while let Ok(sample) = frames.pull_sample() {
+            times.extend(sample.buffer().and_then(gst::BufferRef::pts));
+        }
+        pipeline.set_state(gst::State::Null)?;
+        let first = times.first().ok_or_eyre("no frame reached the encoder")?;
+        let last = times.last().ok_or_eyre("no frame reached the encoder")?;
+        assert_eq!((first.mseconds(), last.mseconds()), (0, 9_983));
         Ok(())
     }
 }
