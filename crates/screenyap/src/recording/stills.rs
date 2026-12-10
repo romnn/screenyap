@@ -1,12 +1,13 @@
-//! Still images of drawings: a captured frame that shows each one, saved as a PNG.
+//! Still images of drawings: a captured frame that shows each one, saved as a JPEG, and its
+//! region around the drawing, saved as a PNG.
 //!
 //! A drawing's still is the first frame the search sees that shows it.
 //! The ink reaches the screen a frame after the overlay draws it and the capture a frame or two
 //! later, and the user may have clicked on to the next page by then, so a frame taken at a fixed
 //! delay can miss it.
 
-use std::fs::File;
-use std::io::BufWriter;
+use std::io::Write as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -174,15 +175,16 @@ pub(super) fn write_jpeg(frame: &Frame, path: &Path) -> Result<(), StillError> {
     let (Ok(width), Ok(height)) = (u16::try_from(frame.width), u16::try_from(frame.height)) else {
         return Err(StillError::Truncated);
     };
-    let encode = |source| StillError::EncodeJpeg {
-        path: path.to_owned(),
-        source,
-    };
-    let mut encoder = jpeg_encoder::Encoder::new_file(path, JPEG_QUALITY).map_err(encode)?;
+    let mut bytes = Vec::new();
+    let mut encoder = jpeg_encoder::Encoder::new(&mut bytes, JPEG_QUALITY);
     encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::F_1_1);
     encoder
         .encode(&rgb, width, height, jpeg_encoder::ColorType::Rgb)
-        .map_err(encode)
+        .map_err(|source| StillError::EncodeJpeg {
+            path: path.to_owned(),
+            source,
+        })?;
+    publish(&bytes, path)
 }
 
 /// Writes `frame` as an RGB PNG, without loss.
@@ -192,11 +194,8 @@ pub(super) fn write_jpeg(frame: &Frame, path: &Path) -> Result<(), StillError> {
 /// Returns [`StillError`] when the file cannot be created or encoded.
 pub(super) fn write_png(frame: &Frame, path: &Path) -> Result<(), StillError> {
     let rgb = rgb(frame)?;
-    let file = File::create(path).map_err(|source| StillError::Create {
-        path: path.to_owned(),
-        source,
-    })?;
-    let mut encoder = png::Encoder::new(BufWriter::new(file), frame.width, frame.height);
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, frame.width, frame.height);
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
     // Fast compression keeps a 2560×1440 frame well under a tenth of a second.
@@ -207,7 +206,30 @@ pub(super) fn write_png(frame: &Frame, path: &Path) -> Result<(), StillError> {
     };
     let mut writer = encoder.write_header().map_err(encode)?;
     writer.write_image_data(&rgb).map_err(encode)?;
-    writer.finish().map_err(encode)
+    writer.finish().map_err(encode)?;
+    publish(&bytes, path)
+}
+
+/// Writes an encoded image to `path` whole or not at all: into a file beside it that replaces
+/// it only once every byte is written, so a full disk never leaves a cut-off image the
+/// document links.
+fn publish(bytes: &[u8], path: &Path) -> Result<(), StillError> {
+    let create = |source| StillError::Create {
+        path: path.to_owned(),
+        source,
+    };
+    let folder = path.parent().unwrap_or_else(|| Path::new("."));
+    // Hidden while it is written, and readable as any file the user writes, as the umask
+    // allows.
+    let mut partial = tempfile::Builder::new()
+        .prefix(".frame.")
+        .suffix(".partial")
+        .permissions(std::fs::Permissions::from_mode(0o666))
+        .tempfile_in(folder)
+        .map_err(create)?;
+    partial.write_all(bytes).map_err(create)?;
+    partial.persist(path).map_err(|err| create(err.error))?;
+    Ok(())
 }
 
 /// Watches the frames from when `drawing` was finished on and saves the first one it sees that
@@ -488,8 +510,15 @@ mod tests {
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("frame.png");
         write_png(&frame_with_line(16, 16), &path).unwrap();
+        // Only the finished image is left, with no partial file beside it.
+        let names: Vec<_> = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["frame.png"]);
 
-        let decoder = png::Decoder::new(std::io::BufReader::new(File::open(&path).unwrap()));
+        let decoder =
+            png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap()));
         let mut reader = decoder.read_info().unwrap();
         let mut buffer = vec![0; reader.output_buffer_size().unwrap()];
         reader.next_frame(&mut buffer).unwrap();
