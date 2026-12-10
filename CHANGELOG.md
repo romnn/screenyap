@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.2.0
+
 - **Breaking:** **A take's stills, frame strips and frames of speech are JPEG, so its `frames/` folder takes about a third of the space.** They are named `.jpg`; the crops stay `.png`.
 - **On macOS, clicks are logged: each is a moment in `recording.arec`, with its position, and marked in the transcript.**
 - **On macOS, hiding the drawings now cuts the hidden stretch out of the video and the audio, as on Linux, and the stop chime is no longer recorded.**
@@ -16,6 +18,7 @@
 - **Names and terms you list are far more likely to be transcribed as you spell them, and the language can be fixed instead of detected.** `transcription.vocabulary` and `transcription.language`, given to the endpoint and to the built-in Whisper.
 - **Each drawing also gets a frame strip: eight small frames from a second before it to a second after it, so layout shifts and flicker show without the video.**
 - **Each drawing's caption quotes the words said while it was drawn, not the whole sentence around it, so drawings made during one sentence get their own words.**
+
 ## v0.1.1
 
 - **The built-in Whisper transcribes a quiet microphone, and the stretches between speech are muted for it.** It downloads a 1 MB speech detection model the first time it runs.
