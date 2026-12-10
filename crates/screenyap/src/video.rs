@@ -216,6 +216,15 @@ impl VideoMapping {
         }
     }
 
+    /// Maps a desktop point to fractions of the frame; `None` outside what the video shows.
+    #[must_use]
+    pub fn normalize_point(&self, point: Point) -> Option<Point> {
+        self.source.contains(point).then(|| Point {
+            x: (point.x - self.source.x) / self.source.width,
+            y: (point.y - self.source.y) / self.source.height,
+        })
+    }
+
     /// Maps a desktop rectangle to fractions of the frame, clipped to what the video shows.
     ///
     /// Returns `None` when the rectangle lies entirely outside the video.
@@ -234,6 +243,25 @@ impl VideoMapping {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A point maps to fractions of what the video shows, and one outside it to nothing.
+    #[test]
+    fn a_point_maps_to_fractions_of_the_frame() {
+        let mapping = VideoMapping {
+            source: Rect {
+                x: 100.0,
+                y: 50.0,
+                width: 400.0,
+                height: 200.0,
+            },
+            video: VideoSize::fit(400, 200, 400),
+        };
+        assert_eq!(
+            mapping.normalize_point(Point { x: 200.0, y: 100.0 }),
+            Some(Point { x: 0.25, y: 0.25 })
+        );
+        assert_eq!(mapping.normalize_point(Point { x: 50.0, y: 100.0 }), None);
+    }
 
     #[test]
     fn fits_a_5k_monitor_into_2560_pixels_with_even_sides() {

@@ -124,7 +124,7 @@ It runs on:
 
     ```text
     ~/Videos/screenyap/2026-12-04_17-40-34/
-    ├── recording.arec           the transcript, and one moment per drawing
+    ├── recording.arec           the transcript, and one moment per drawing and click
     ├── recording.mp4            the video with your voice, drawings included
     └── frames/
         ├── 000000001876.png             the still for the rectangle
@@ -144,6 +144,7 @@ It runs on:
 `recording.arec` is a Markdown file that tells the agent how to read the folder.
 Each drawing is a moment with its time, its place on the screen, its still and the still's crop around the drawing, a strip of the frames around it, and what you said while you drew it.
 Whatever you said away from every drawing links a frame of the screen from when you began saying it, unless the disk is nearly full.
+Each click is a moment too, marked in the transcript, so the agent knows where to look for what it changed; clicks are logged on macOS, not yet on Linux.
 
 If a take fails while it stops and its folder has no `recording.arec`, `screenyap recover <FOLDER>` transcribes its video and writes one.
 

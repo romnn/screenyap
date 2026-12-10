@@ -59,12 +59,14 @@ impl Desktop {
             toggles,
             drawings,
             stops,
+            clicks,
         } = events;
-        let connected = input::spawn(tracker, Arc::clone(&routing), toggles).map(|()| Self {
-            routing,
-            drawings,
-            stops,
-        });
+        let connected =
+            input::spawn(tracker, Arc::clone(&routing), toggles, clicks).map(|()| Self {
+                routing,
+                drawings,
+                stops,
+            });
         std::future::ready(connected)
     }
 

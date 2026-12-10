@@ -10,7 +10,7 @@ use tokio::task::JoinHandle;
 use crate::drawing::FinishedDrawing;
 use crate::keys::KeyTracker;
 use crate::keys::{RecordingKind, Toggle};
-use crate::platform::{Desktop, DesktopEvents, TakeId};
+use crate::platform::{Click, Desktop, DesktopEvents, TakeId};
 use crate::recording::{ActiveRecording, StoppedRecording};
 use crate::transcribe::Transcriber;
 
@@ -42,8 +42,9 @@ pub async fn run(options: Options) -> eyre::Result<()> {
     } = options;
     let _instance = lock_instance()?;
     let (toggle_sender, mut toggles) = mpsc::unbounded_channel();
-    let (drawing_sender, mut drawings) = mpsc::unbounded_channel();
+    let (drawing_sender, drawings) = mpsc::unbounded_channel();
     let (stop_sender, mut stops) = mpsc::unbounded_channel();
+    let (click_sender, clicks) = mpsc::unbounded_channel();
     let desktop = Arc::new(
         Desktop::connect(
             keys,
@@ -51,10 +52,12 @@ pub async fn run(options: Options) -> eyre::Result<()> {
                 toggles: toggle_sender,
                 drawings: drawing_sender,
                 stops: stop_sender,
+                clicks: click_sender,
             },
         )
         .await?,
     );
+    let mut events = TakeEvents { drawings, clicks };
     let (deliveries, queue) = mpsc::unbounded_channel();
     let delivery = tokio::spawn(deliver_in_order(queue, Arc::clone(&desktop), transcriber));
     let mut recording: Option<ActiveRecording> = None;
@@ -78,7 +81,7 @@ pub async fn run(options: Options) -> eyre::Result<()> {
                         recording = start(&desktop, take, kind, &output_dir, sounds).await;
                     }
                     (Toggle::Recording(_), Some(active)) => {
-                        saving = Some(stop(active, &desktop, &mut drawings, &deliveries).await);
+                        saving = Some(stop(active, &desktop, &mut events, &deliveries).await);
                     }
                     (Toggle::Hidden, Some(mut active)) => {
                         active.toggle_hidden(&desktop).await;
@@ -93,7 +96,7 @@ pub async fn run(options: Options) -> eyre::Result<()> {
                 match recording.take() {
                     Some(active) if active.take() == take => {
                         tracing::info!("the recording indicator asked to stop the recording");
-                        saving = Some(stop(active, &desktop, &mut drawings, &deliveries).await);
+                        saving = Some(stop(active, &desktop, &mut events, &deliveries).await);
                     }
                     other => recording = other,
                 }
@@ -101,15 +104,16 @@ pub async fn run(options: Options) -> eyre::Result<()> {
             () = saved(&mut saving) => {
                 saving = None;
             }
-            drawing = drawings.recv() => {
-                if let (Some(drawing), Some(active)) = (drawing, &mut recording) {
-                    active.add_drawing(&drawing);
-                }
+            Some(drawing) = events.drawings.recv() => {
+                if let Some(active) = &mut recording { active.add_drawing(&drawing); }
+            }
+            Some(click) = events.clicks.recv() => {
+                if let Some(active) = &mut recording { active.add_click(&click); }
             }
             () = capture_ended(recording.as_ref()) => {
                 if let Some(active) = recording.take() {
                     tracing::warn!("the capture ended on its own; finishing the recording");
-                    saving = Some(stop(active, &desktop, &mut drawings, &deliveries).await);
+                    saving = Some(stop(active, &desktop, &mut events, &deliveries).await);
                 }
             }
             reason = desktop.overlay_stopped() => {
@@ -124,7 +128,7 @@ pub async fn run(options: Options) -> eyre::Result<()> {
 
     tracing::info!("stopping");
     if let Some(active) = recording.take() {
-        saving = Some(stop(active, &desktop, &mut drawings, &deliveries).await);
+        saving = Some(stop(active, &desktop, &mut events, &deliveries).await);
     }
     if let Some(task) = saving {
         finish_saving(task).await?;
@@ -218,12 +222,18 @@ async fn capture_ended(recording: Option<&ActiveRecording>) {
     }
 }
 
-/// Ends a take at once, with every drawing finished before the stop, and finishes saving it in
-/// the background, which then queues it for delivery.
+/// What the desktop reports during a take that the take keeps.
+struct TakeEvents {
+    drawings: mpsc::UnboundedReceiver<FinishedDrawing>,
+    clicks: mpsc::UnboundedReceiver<Click>,
+}
+
+/// Ends a take at once, with every drawing and click from before the stop, and finishes saving
+/// it in the background, which then queues it for delivery.
 async fn stop(
     mut active: ActiveRecording,
     desktop: &Arc<Desktop>,
-    drawings: &mut mpsc::UnboundedReceiver<FinishedDrawing>,
+    events: &mut TakeEvents,
     deliveries: &mpsc::UnboundedSender<StoppedRecording>,
 ) -> JoinHandle<()> {
     // The cut and the chime come before anything that waits on the desktop, so the take ends,
@@ -236,8 +246,17 @@ async fn stop(
     if let Err(err) = desktop.end_drawing().await {
         tracing::warn!(?err, "failed to put the drawing tool away");
     }
-    while let Ok(drawing) = drawings.try_recv() {
+    while let Ok(drawing) = events.drawings.try_recv() {
         active.add_drawing(&drawing);
+    }
+    // Clicks reach the daemon as they happen, so every one before the press is queued by now;
+    // only those are taken, so clicks that keep coming never hold up the stop, and the take
+    // leaves out any after its end.
+    for _ in 0..events.clicks.len() {
+        let Ok(click) = events.clicks.try_recv() else {
+            break;
+        };
+        active.add_click(&click);
     }
     let saving = active.stop(desktop).await;
     let task = tokio::spawn({
