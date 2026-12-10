@@ -680,7 +680,7 @@ mod tests {
                         started: Duration::from_millis(8_120),
                         finished: Duration::from_millis(8_410),
                         still: Some(Still {
-                            file: "frames/000000008433.png".to_owned(),
+                            file: "frames/000000008433.jpg".to_owned(),
                             crop: Some("frames/000000008410-crop.png".to_owned()),
                             at: Duration::from_millis(8_433),
                         }),
@@ -774,7 +774,7 @@ mod tests {
         assert_eq!(rectangle["started_ms"], 8120);
         assert_eq!(rectangle["source"], "draw");
         assert_eq!(rectangle["tool"], "rectangle");
-        assert_eq!(rectangle["frame_url"], "frames/000000008433.png");
+        assert_eq!(rectangle["frame_url"], "frames/000000008433.jpg");
         assert_eq!(rectangle["crop_url"], "frames/000000008410-crop.png");
         assert_eq!(rectangle["bbox"][0], 0.0047);
 
@@ -843,12 +843,12 @@ mod tests {
         }));
         recording.speech_frames = vec![SpeechFrame {
             line: 1,
-            file: "frames/000000021800-speech.png".to_owned(),
+            file: "frames/000000021800-speech.jpg".to_owned(),
         }];
         let document = recording.render();
         assert!(
             document.contains(
-                "the animations are too much ([screen](frames/000000021800-speech.png))\n"
+                "the animations are too much ([screen](frames/000000021800-speech.jpg))\n"
             )
         );
         assert!(document.contains("- A drawing stays where it was drawn on the screen"));
@@ -917,12 +917,12 @@ mod tests {
     fn a_moment_shows_its_frame_strip() {
         let mut recording = recording(transcribed());
         moments(&mut recording)[0].strip = Some(Strip {
-            file: "frames/000000008410-strip.png".to_owned(),
+            file: "frames/000000008410-strip.jpg".to_owned(),
             at: vec![Duration::from_millis(7_200), Duration::from_millis(9_300)],
         });
         let document = recording.render();
 
-        assert!(document.contains(r#""strip_url": "frames/000000008410-strip.png""#));
+        assert!(document.contains(r#""strip_url": "frames/000000008410-strip.jpg""#));
         assert!(document.contains("\"strip_at_ms\": [\n      7200,\n      9300\n    ]"));
         assert!(document.contains(
             "- Frame strip: 2 frames from 00:00:07.200 to 00:00:09.300, left to right and then top to bottom."

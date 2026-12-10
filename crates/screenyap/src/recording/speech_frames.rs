@@ -5,7 +5,7 @@ use std::ops::RangeInclusive;
 use std::path::Path;
 use std::time::Duration;
 
-use super::stills::write_png;
+use super::stills::write_jpeg;
 use crate::arec::{DrawMoment, SpeechFrame};
 use crate::platform;
 use crate::transcribe::Segment;
@@ -86,8 +86,8 @@ pub fn save(video: &Path, frames_dir: &Path, wanted: &[Uncovered]) -> Vec<Speech
             tracing::warn!("the disk is nearly full, so speech gets no frame of the screen");
             return;
         }
-        let name = format!("{:012}-{first}-speech.png", start.as_millis());
-        match write_png(&frame.shrink(LONG_EDGE), &frames_dir.join(&name)) {
+        let name = format!("{:012}-{first}-speech.jpg", start.as_millis());
+        match write_jpeg(&frame.shrink(LONG_EDGE), &frames_dir.join(&name)) {
             Ok(()) => saved.extend(lines.into_iter().map(|line| SpeechFrame {
                 line,
                 file: format!("{}/{name}", super::FRAMES_DIR),
@@ -192,12 +192,12 @@ mod tests {
         assert_eq!(
             files,
             [
-                (1, "frames/000000000500-1-speech.png"),
-                (2, "frames/000000002000-2-speech.png")
+                (1, "frames/000000000500-1-speech.jpg"),
+                (2, "frames/000000002000-2-speech.jpg")
             ]
         );
-        let first = std::fs::read(frames_dir.join("000000000500-1-speech.png")).unwrap();
-        let second = std::fs::read(frames_dir.join("000000002000-2-speech.png")).unwrap();
+        let first = std::fs::read(frames_dir.join("000000000500-1-speech.jpg")).unwrap();
+        let second = std::fs::read(frames_dir.join("000000002000-2-speech.jpg")).unwrap();
         assert_ne!(first, second);
         std::fs::remove_dir_all(&frames_dir).unwrap();
     }

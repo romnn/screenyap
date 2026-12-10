@@ -1,12 +1,13 @@
-//! Still images of drawings: a captured frame that shows each one, saved as a PNG.
+//! Still images of drawings: a captured frame that shows each one, saved as a JPEG, and its
+//! region around the drawing, saved as a PNG.
 //!
 //! A drawing's still is the first frame the search sees that shows it.
 //! The ink reaches the screen a frame after the overlay draws it and the capture a frame or two
 //! later, and the user may have clicked on to the next page by then, so a frame taken at a fixed
 //! delay can miss it.
 
-use std::fs::File;
-use std::io::BufWriter;
+use std::io::Write as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -103,6 +104,12 @@ pub(super) enum StillError {
         #[source]
         source: png::EncodingError,
     },
+    #[error("failed to write still image {path}")]
+    EncodeJpeg {
+        path: PathBuf,
+        #[source]
+        source: jpeg_encoder::EncodingError,
+    },
     #[error("captured frame is smaller than its size says")]
     Truncated,
 }
@@ -111,7 +118,7 @@ pub(super) enum StillError {
 /// milliseconds, zero-padded so names sort by time.
 #[must_use]
 fn file_name(at: Duration) -> String {
-    format!("{:012}.png", at.as_millis())
+    format!("{:012}.jpg", at.as_millis())
 }
 
 /// The file name of the crop for `drawing`, named after the drawing rather than its frame,
@@ -136,12 +143,12 @@ pub struct Drawing {
     pub number: usize,
 }
 
-/// Writes `frame` as an RGB PNG.
-///
-/// # Errors
-///
-/// Returns [`StillError`] when the file cannot be created or encoded.
-pub(super) fn write_png(frame: &Frame, path: &Path) -> Result<(), StillError> {
+/// How faithful a JPEG is, on the encoder's scale to 100: high enough that text and thin ink
+/// stay sharp, at about a third of a PNG's size for a screen.
+const JPEG_QUALITY: u8 = 90;
+
+/// The pixels of `frame` as RGB rows without padding.
+fn rgb(frame: &Frame) -> Result<Vec<u8>, StillError> {
     let width = usize::try_from(frame.width).map_err(|_| StillError::Truncated)?;
     let mut rgb = Vec::with_capacity(width * 3 * usize::try_from(frame.height).unwrap_or(0));
     let pixels = frame.pixels.as_ref().as_ref();
@@ -155,11 +162,40 @@ pub(super) fn write_png(frame: &Frame, path: &Path) -> Result<(), StillError> {
             rgb.extend_from_slice(&[red, green, blue]);
         }
     }
-    let file = File::create(path).map_err(|source| StillError::Create {
-        path: path.to_owned(),
-        source,
-    })?;
-    let mut encoder = png::Encoder::new(BufWriter::new(file), frame.width, frame.height);
+    Ok(rgb)
+}
+
+/// Writes `frame` as a JPEG, with full color resolution so thin red ink keeps its edges.
+///
+/// # Errors
+///
+/// Returns [`StillError`] when the frame is too large for a JPEG or the file cannot be written.
+pub(super) fn write_jpeg(frame: &Frame, path: &Path) -> Result<(), StillError> {
+    let rgb = rgb(frame)?;
+    let (Ok(width), Ok(height)) = (u16::try_from(frame.width), u16::try_from(frame.height)) else {
+        return Err(StillError::Truncated);
+    };
+    let mut bytes = Vec::new();
+    let mut encoder = jpeg_encoder::Encoder::new(&mut bytes, JPEG_QUALITY);
+    encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::F_1_1);
+    encoder
+        .encode(&rgb, width, height, jpeg_encoder::ColorType::Rgb)
+        .map_err(|source| StillError::EncodeJpeg {
+            path: path.to_owned(),
+            source,
+        })?;
+    publish(&bytes, path)
+}
+
+/// Writes `frame` as an RGB PNG, without loss.
+///
+/// # Errors
+///
+/// Returns [`StillError`] when the file cannot be created or encoded.
+pub(super) fn write_png(frame: &Frame, path: &Path) -> Result<(), StillError> {
+    let rgb = rgb(frame)?;
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, frame.width, frame.height);
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
     // Fast compression keeps a 2560×1440 frame well under a tenth of a second.
@@ -170,7 +206,30 @@ pub(super) fn write_png(frame: &Frame, path: &Path) -> Result<(), StillError> {
     };
     let mut writer = encoder.write_header().map_err(encode)?;
     writer.write_image_data(&rgb).map_err(encode)?;
-    writer.finish().map_err(encode)
+    writer.finish().map_err(encode)?;
+    publish(&bytes, path)
+}
+
+/// Writes an encoded image to `path` whole or not at all: into a file beside it that replaces
+/// it only once every byte is written, so a full disk never leaves a cut-off image the
+/// document links.
+fn publish(bytes: &[u8], path: &Path) -> Result<(), StillError> {
+    let create = |source| StillError::Create {
+        path: path.to_owned(),
+        source,
+    };
+    let folder = path.parent().unwrap_or_else(|| Path::new("."));
+    // Hidden while it is written, and readable as any file the user writes, as the umask
+    // allows.
+    let mut partial = tempfile::Builder::new()
+        .prefix(".frame.")
+        .suffix(".partial")
+        .permissions(std::fs::Permissions::from_mode(0o666))
+        .tempfile_in(folder)
+        .map_err(create)?;
+    partial.write_all(bytes).map_err(create)?;
+    partial.persist(path).map_err(|err| create(err.error))?;
+    Ok(())
 }
 
 /// Watches the frames from when `drawing` was finished on and saves the first one it sees that
@@ -241,7 +300,7 @@ async fn save_still(frame: Arc<Frame>, drawing: &Drawing, frames_dir: PathBuf) -
     let at = frame.at;
     let (path, crop_path) = (frames_dir.join(&name), frames_dir.join(&crop));
     let written = tokio::task::spawn_blocking(move || {
-        write_png(&frame, &path)?;
+        write_jpeg(&frame, &path)?;
         let region = PixelRect::around(&bounds, frame.width, frame.height);
         let cropped = write_png(&frame.crop(region), &crop_path)
             .inspect_err(|err| tracing::warn!(?err, "failed to save the crop of a still"))
@@ -441,7 +500,7 @@ mod tests {
 
     #[test]
     fn names_stills_by_their_time() {
-        assert_eq!(file_name(Duration::from_millis(8_433)), "000000008433.png");
+        assert_eq!(file_name(Duration::from_millis(8_433)), "000000008433.jpg");
     }
 
     #[test]
@@ -451,8 +510,15 @@ mod tests {
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("frame.png");
         write_png(&frame_with_line(16, 16), &path).unwrap();
+        // Only the finished image is left, with no partial file beside it.
+        let names: Vec<_> = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["frame.png"]);
 
-        let decoder = png::Decoder::new(std::io::BufReader::new(File::open(&path).unwrap()));
+        let decoder =
+            png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap()));
         let mut reader = decoder.read_info().unwrap();
         let mut buffer = vec![0; reader.output_buffer_size().unwrap()];
         reader.next_frame(&mut buffer).unwrap();

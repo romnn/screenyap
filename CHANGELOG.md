@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Breaking:** **A take's stills, frame strips and frames of speech are JPEG, so its `frames/` folder takes about a third of the space.** They are named `.jpg`; the crops stay `.png`.
 - **On macOS, clicks are logged: each is a moment in `recording.arec`, with its position, and marked in the transcript.**
 - **On macOS, hiding the drawings now cuts the hidden stretch out of the video and the audio, as on Linux, and the stop chime is no longer recorded.**
 - **On a busy Linux machine the video now starts with the audio and runs up to the stop, and a moment's frame strip no longer shows a frame from before a skipped stretch as one inside it.**
