@@ -103,6 +103,12 @@ pub(super) enum StillError {
         #[source]
         source: png::EncodingError,
     },
+    #[error("failed to write still image {path}")]
+    EncodeJpeg {
+        path: PathBuf,
+        #[source]
+        source: jpeg_encoder::EncodingError,
+    },
     #[error("captured frame is smaller than its size says")]
     Truncated,
 }
@@ -111,7 +117,7 @@ pub(super) enum StillError {
 /// milliseconds, zero-padded so names sort by time.
 #[must_use]
 fn file_name(at: Duration) -> String {
-    format!("{:012}.png", at.as_millis())
+    format!("{:012}.jpg", at.as_millis())
 }
 
 /// The file name of the crop for `drawing`, named after the drawing rather than its frame,
@@ -136,12 +142,12 @@ pub struct Drawing {
     pub number: usize,
 }
 
-/// Writes `frame` as an RGB PNG.
-///
-/// # Errors
-///
-/// Returns [`StillError`] when the file cannot be created or encoded.
-pub(super) fn write_png(frame: &Frame, path: &Path) -> Result<(), StillError> {
+/// How faithful a JPEG is, on the encoder's scale to 100: high enough that text and thin ink
+/// stay sharp, at about a third of a PNG's size for a screen.
+const JPEG_QUALITY: u8 = 90;
+
+/// The pixels of `frame` as RGB rows without padding.
+fn rgb(frame: &Frame) -> Result<Vec<u8>, StillError> {
     let width = usize::try_from(frame.width).map_err(|_| StillError::Truncated)?;
     let mut rgb = Vec::with_capacity(width * 3 * usize::try_from(frame.height).unwrap_or(0));
     let pixels = frame.pixels.as_ref().as_ref();
@@ -155,6 +161,37 @@ pub(super) fn write_png(frame: &Frame, path: &Path) -> Result<(), StillError> {
             rgb.extend_from_slice(&[red, green, blue]);
         }
     }
+    Ok(rgb)
+}
+
+/// Writes `frame` as a JPEG, with full color resolution so thin red ink keeps its edges.
+///
+/// # Errors
+///
+/// Returns [`StillError`] when the frame is too large for a JPEG or the file cannot be written.
+pub(super) fn write_jpeg(frame: &Frame, path: &Path) -> Result<(), StillError> {
+    let rgb = rgb(frame)?;
+    let (Ok(width), Ok(height)) = (u16::try_from(frame.width), u16::try_from(frame.height)) else {
+        return Err(StillError::Truncated);
+    };
+    let encode = |source| StillError::EncodeJpeg {
+        path: path.to_owned(),
+        source,
+    };
+    let mut encoder = jpeg_encoder::Encoder::new_file(path, JPEG_QUALITY).map_err(encode)?;
+    encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::F_1_1);
+    encoder
+        .encode(&rgb, width, height, jpeg_encoder::ColorType::Rgb)
+        .map_err(encode)
+}
+
+/// Writes `frame` as an RGB PNG, without loss.
+///
+/// # Errors
+///
+/// Returns [`StillError`] when the file cannot be created or encoded.
+pub(super) fn write_png(frame: &Frame, path: &Path) -> Result<(), StillError> {
+    let rgb = rgb(frame)?;
     let file = File::create(path).map_err(|source| StillError::Create {
         path: path.to_owned(),
         source,
@@ -241,7 +278,7 @@ async fn save_still(frame: Arc<Frame>, drawing: &Drawing, frames_dir: PathBuf) -
     let at = frame.at;
     let (path, crop_path) = (frames_dir.join(&name), frames_dir.join(&crop));
     let written = tokio::task::spawn_blocking(move || {
-        write_png(&frame, &path)?;
+        write_jpeg(&frame, &path)?;
         let region = PixelRect::around(&bounds, frame.width, frame.height);
         let cropped = write_png(&frame.crop(region), &crop_path)
             .inspect_err(|err| tracing::warn!(?err, "failed to save the crop of a still"))
@@ -441,7 +478,7 @@ mod tests {
 
     #[test]
     fn names_stills_by_their_time() {
-        assert_eq!(file_name(Duration::from_millis(8_433)), "000000008433.png");
+        assert_eq!(file_name(Duration::from_millis(8_433)), "000000008433.jpg");
     }
 
     #[test]

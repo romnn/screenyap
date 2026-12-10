@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::time::Duration;
 
-use super::stills::write_png;
+use super::stills::write_jpeg;
 use crate::arec::Strip;
 use crate::geometry::Rect;
 use crate::platform;
@@ -97,8 +97,8 @@ fn strip(
         return None;
     }
     // Named after the drawing's time and its place in the take, which no two drawings share.
-    let name = format!("{:012}-{number}-strip.png", drawing.finished.as_millis());
-    write_png(&grid(&frames), &frames_dir.join(&name))
+    let name = format!("{:012}-{number}-strip.jpg", drawing.finished.as_millis());
+    write_jpeg(&grid(&frames), &frames_dir.join(&name))
         .inspect_err(|err| tracing::warn!(?err, "failed to save a frame strip"))
         .ok()?;
     Some(Strip {
@@ -279,15 +279,17 @@ mod tests {
             "{:?}",
             strip.at
         );
-        let image = frames_dir.join("000000001500-1-strip.png");
-        let decoder = png::Decoder::new(std::io::BufReader::new(
-            std::fs::File::open(&image).unwrap(),
-        ));
-        let info = decoder.read_info().unwrap().info().clone();
+        let image = std::fs::read(frames_dir.join("000000001500-1-strip.jpg")).unwrap();
+        // A baseline JPEG's frame header, `FF C0`, gives its height and then its width.
+        let header = image
+            .windows(2)
+            .position(|marker| marker == [0xFF, 0xC0])
+            .unwrap();
+        let side = |at: usize| u32::from(u16::from_be_bytes([image[at], image[at + 1]]));
         // The region around the drawing is 240 pixels wide, the smallest a region gets, and
         // as tall as the 180-pixel video, at the video's own resolution.
         assert_eq!(
-            (info.width, info.height),
+            (side(header + 7), side(header + 5)),
             (4 * 240 + 3 * GAP, 2 * 180 + GAP)
         );
         std::fs::remove_dir_all(&frames_dir).unwrap();

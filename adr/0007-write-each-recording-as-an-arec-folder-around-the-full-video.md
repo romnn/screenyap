@@ -1,6 +1,6 @@
 # 7. Each recording is an AREC folder around the full video
 
-**Status:** accepted; the frames amended by [ADR 32](0032-each-drawing-gets-a-strip-of-the-frames-around-it.md), which adds a frame strip for each drawing, and [ADR 34](0034-a-moment-is-framed-around-its-drawing.md), which adds a crop around it; the key moments amended by [ADR 39](0039-a-recording-logs-clicks.md), which adds clicks · **Date:** 2026-12-04
+**Status:** accepted; the frames amended by [ADR 32](0032-each-drawing-gets-a-strip-of-the-frames-around-it.md), which adds a frame strip for each drawing, and [ADR 34](0034-a-moment-is-framed-around-its-drawing.md), which adds a crop around it; the key moments amended by [ADR 39](0039-a-recording-logs-clicks.md), which adds clicks; the image format amended by [ADR 41](0041-frames-are-jpeg-except-the-crops.md), which saves the stills as JPEG · **Date:** 2026-12-04
 
 ## Context
 
