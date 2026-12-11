@@ -807,6 +807,132 @@ mod tests {
         Ok(())
     }
 
+    /// The capture's pipeline over a live test screen and microphone, writing to `video`.
+    fn test_capture(video: &Path) -> eyre::Result<gst::Pipeline> {
+        let pipeline = gst::parse::launch(&description(
+            "videotestsrc name=src is-live=true ! video/x-raw,width=320,height=180",
+            "audiotestsrc name=mic is-live=true",
+            video,
+            Encoder::X264,
+        ))?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| eyre::eyre!("not a pipeline"))?;
+        start_tracks_together(&pipeline, &Arc::new(Timing::new()))?;
+        // Nothing takes the frames here, which the appsink would otherwise wait for at the end.
+        element(&pipeline, "frames")?.set_property("wait-on-eos", false);
+        Ok(pipeline)
+    }
+
+    /// Set in the child process that [`a_capture_killed_mid_take_leaves_a_video_that_plays`]
+    /// kills, to the video it records.
+    const KILLED_CAPTURE: &str = "SCREENYAP_TEST_KILLED_CAPTURE";
+
+    /// A capture whose process is killed mid-take, as a crash ends it, leaves a video that plays
+    /// with the microphone's audio beside it, up to its last whole fragment.
+    #[test]
+    fn a_capture_killed_mid_take_leaves_a_video_that_plays() -> eyre::Result<()> {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        /// The signal number of `SIGKILL` on Linux.
+        const SIGKILL: i32 = 9;
+
+        gst::init()?;
+        // The child: record until killed.
+        if let Some(video) = std::env::var_os(KILLED_CAPTURE) {
+            let pipeline = test_capture(Path::new(&video))?;
+            pipeline.set_state(gst::State::Playing)?;
+            loop {
+                std::thread::park();
+            }
+        }
+
+        let folder = tempfile::tempdir()?;
+        let video = folder.path().join("killed.mp4");
+        // This test, run again in a child process, records the video, so the kill ends the
+        // process that writes it and leaves the file as a crash would.
+        let (_, module) = module_path!()
+            .split_once("::")
+            .ok_or_eyre("the module path has no crate")?;
+        let mut child = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                &format!("{module}::a_capture_killed_mid_take_leaves_a_video_that_plays"),
+                "--exact",
+            ])
+            .env(KILLED_CAPTURE, &video)
+            .stdout(std::process::Stdio::null())
+            .spawn()?;
+        // `mp4mux` writes a `moof` box for each track every second, so six of them on disk mean
+        // about three seconds were recorded.
+        let moof_boxes = |video: &Path| {
+            std::fs::read(video).map_or(0, |bytes| {
+                bytes.windows(4).filter(|window| *window == b"moof").count()
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while moof_boxes(&video) < 6
+            && std::time::Instant::now() < deadline
+            && child.try_wait()?.is_none()
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // A child that already ended is not killed, and its status says how it ended instead.
+        let _ignored = child.kill();
+        let status = child.wait()?;
+        assert_eq!(status.signal(), Some(SIGKILL), "the capture ended {status}");
+        assert!(
+            moof_boxes(&video) >= 6,
+            "the capture did not write three fragments"
+        );
+
+        // The first two seconds play, although the header still states no length and the file
+        // may end inside a fragment.
+        let wanted = [Duration::from_millis(500), Duration::from_millis(1_500)];
+        // Each frame keeps its own time, which the start of the take places off the wanted ones.
+        let played = crate::platform::read_frames(&video, &wanted, |_, frame| frame.at)?;
+        assert_eq!(played.len(), wanted.len(), "only {played:?} play");
+        // The microphone's tone is in them too, not only the silence it is mixed over, as the
+        // transcription reads it.
+        let pieces = crate::transcribe::audio::decode(&video)?;
+        let sample_at = |at: Duration| {
+            usize::try_from(
+                at.as_micros() * u128::from(crate::transcribe::audio::SAMPLE_RATE) / 1_000_000,
+            )
+            .ok()
+        };
+        let tone = pieces
+            .iter()
+            .find_map(|piece| {
+                let from = sample_at(wanted[0].checked_sub(piece.offset)?)?;
+                let to = sample_at(wanted[1].checked_sub(piece.offset)?)?;
+                piece.samples.get(from..to)
+            })
+            .ok_or_eyre("the audio does not cover the first two seconds")?;
+        // Every tenth of a second carries it, so a microphone that drops out cannot hide behind
+        // a moment of tone.
+        let tenth = sample_at(Duration::from_millis(100)).ok_or_eyre("no sample rate")?;
+        let levels: Vec<f64> = tone
+            .chunks(tenth)
+            .map(|chunk| {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "a tenth of a second of samples is far below f64's exact integers"
+                )]
+                let count = chunk.len() as f64;
+                (chunk
+                    .iter()
+                    .map(|sample| f64::from(sample * sample))
+                    .sum::<f64>()
+                    / count)
+                    .sqrt()
+            })
+            .collect();
+        assert!(
+            levels.iter().all(|level| *level > 0.1),
+            "the microphone's tone is at {levels:?}"
+        );
+        Ok(())
+    }
+
     /// A microphone whose thread is stuck, as a stalled `pulsesrc` is in its read, does not hold
     /// back the video: its fragments keep reaching the disk, the stop finishes, and the video
     /// runs through the stall.
@@ -816,18 +942,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("screenyap-stall-{}", std::process::id()));
         std::fs::create_dir_all(&folder)?;
         let video = folder.join("stalled.mp4");
-        let pipeline = gst::parse::launch(&description(
-            "videotestsrc name=src is-live=true ! video/x-raw,width=320,height=180",
-            "audiotestsrc name=mic is-live=true",
-            &video,
-            Encoder::X264,
-        ))?
-        .downcast::<gst::Pipeline>()
-        .map_err(|_| eyre::eyre!("not a pipeline"))?;
-        let timing = Arc::new(Timing::new());
-        start_tracks_together(&pipeline, &timing)?;
-        // Nothing takes the frames here, which the appsink would otherwise wait for at the end.
-        element(&pipeline, "frames")?.set_property("wait-on-eos", false);
+        let pipeline = test_capture(&video)?;
         // From 2 s on, the microphone's thread waits until the test lets it go.
         let stall = Arc::new((parking_lot::Mutex::new(true), parking_lot::Condvar::new()));
         let held = Arc::clone(&stall);

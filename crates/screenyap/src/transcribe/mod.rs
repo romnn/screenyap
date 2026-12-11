@@ -4,7 +4,7 @@
 //! When it never succeeds, the built-in engine transcribes instead, so one failed request does
 //! not cost a take its transcript.
 
-mod audio;
+pub(crate) mod audio;
 mod endpoint;
 
 cfg_select! {
