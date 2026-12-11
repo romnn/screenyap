@@ -889,64 +889,35 @@ mod tests {
         let wanted = [Duration::from_millis(500), Duration::from_millis(1_500)];
         let played = crate::platform::read_frames(&video, &wanted, |_, frame| frame.at)?;
         assert_eq!(played, wanted);
-        // The microphone's tone is in them too, not only the silence it is mixed over.
-        let levels = audio_levels(&video)?;
-        let heard: Vec<f64> = levels
+        // The microphone's tone is in them too, not only the silence it is mixed over, as the
+        // transcription reads it.
+        let pieces = crate::transcribe::audio::decode(&video)?;
+        let sample_at = |at: Duration| {
+            usize::try_from(
+                at.as_micros() * u128::from(crate::transcribe::audio::SAMPLE_RATE) / 1_000_000,
+            )
+            .ok()
+        };
+        let tone = pieces
             .iter()
-            .filter(|(at, _)| (wanted[0]..wanted[1]).contains(at))
-            .map(|(_, level)| *level)
-            .collect();
-        assert!(
-            !heard.is_empty() && heard.iter().all(|level| *level > 0.1),
-            "{levels:?}"
-        );
+            .find_map(|piece| {
+                let from = sample_at(wanted[0].checked_sub(piece.offset)?)?;
+                let to = sample_at(wanted[1].checked_sub(piece.offset)?)?;
+                piece.samples.get(from..to)
+            })
+            .ok_or_eyre("the audio does not cover the first two seconds")?;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a second of samples is far below f64's exact integer range"
+        )]
+        let level = (tone
+            .iter()
+            .map(|sample| f64::from(sample * sample))
+            .sum::<f64>()
+            / tone.len() as f64)
+            .sqrt();
+        assert!(level > 0.1, "the microphone's tone is at {level}");
         Ok(())
-    }
-
-    /// The RMS level of each buffer of the audio track in `video`, at its time, as far as the
-    /// file can be read.
-    fn audio_levels(video: &Path) -> eyre::Result<Vec<(Duration, f64)>> {
-        let pipeline = gst::parse::launch(&format!(
-            "filesrc location=\"{}\" ! qtdemux name=demux \
-             demux.audio_0 ! queue ! decodebin ! audioconvert \
-             ! audio/x-raw,format=F32LE,channels=1 ! appsink name=audio sync=false",
-            video.display()
-        ))?
-        .downcast::<gst::Pipeline>()
-        .map_err(|_| eyre::eyre!("not a pipeline"))?;
-        let sink = element(&pipeline, "audio")?
-            .downcast::<gst_app::AppSink>()
-            .map_err(|_| eyre::eyre!("not an appsink"))?;
-        pipeline.set_state(gst::State::Playing)?;
-        let mut levels = Vec::new();
-        // A file cut off inside a fragment ends with an error rather than an end of stream.
-        while let Ok(sample) = sink.pull_sample() {
-            let Some(buffer) = sample.buffer() else {
-                continue;
-            };
-            let map = buffer.map_readable()?;
-            let samples: Vec<f64> = map
-                .as_slice()
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|bytes| f64::from(f32::from_le_bytes(*bytes)))
-                .collect();
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "a buffer holds far fewer samples than f64 counts exactly"
-            )]
-            let level = (samples.iter().map(|sample| sample * sample).sum::<f64>()
-                / samples.len().max(1) as f64)
-                .sqrt();
-            levels.extend(
-                buffer
-                    .pts()
-                    .map(|at| (Duration::from_nanos(at.nseconds()), level)),
-            );
-        }
-        pipeline.set_state(gst::State::Null)?;
-        Ok(levels)
     }
 
     /// A microphone whose thread is stuck, as a stalled `pulsesrc` is in its read, does not hold
