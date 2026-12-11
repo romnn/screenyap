@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **The transcript no longer holds sentences the transcription endpoint repeated or made up in pauses.** The endpoint now hears only the speech, in slices of at most 28 s, as the built-in Whisper does.
+
 ## v0.2.0
 
 - **Breaking:** **A take's stills, frame strips and frames of speech are JPEG, so its `frames/` folder takes about a third of the space.** They are named `.jpg`; the crops stay `.png`.

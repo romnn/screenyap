@@ -1,6 +1,6 @@
 # 33. The built-in engine runs whisper.cpp itself, with the configured language and vocabulary
 
-**Status:** accepted · **Date:** 2026-12-09 · **Supersedes:** the built-in engine in [ADR 8](0008-transcribe-through-an-endpoint-and-fall-back-to-local-whisper-only-when-unreachable.md) · **Amends:** [ADR 31](0031-the-built-in-engine-hears-only-the-speech-at-a-normal-level.md)
+**Status:** accepted; the slices amended by [ADR 42](0042-both-engines-hear-only-the-speech-in-slices-under-one-window.md), which gives the endpoint the same slices · **Date:** 2026-12-09 · **Supersedes:** the built-in engine in [ADR 8](0008-transcribe-through-an-endpoint-and-fall-back-to-local-whisper-only-when-unreachable.md) · **Amends:** [ADR 31](0031-the-built-in-engine-hears-only-the-speech-at-a-normal-level.md)
 
 ## Context
 

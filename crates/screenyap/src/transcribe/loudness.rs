@@ -1,8 +1,8 @@
 //! Loudness normalization of speech.
 //!
-//! The built-in engine skips every 0.4 s in which no sample reaches -30 dBFS as silence, and a
-//! quiet microphone records whole takes under that, so speech is brought to the level of normal
-//! speech first.
+//! A quiet microphone records whole takes far below the level of normal speech, which Whisper
+//! can take for silence, so each stretch of speech is brought to that level before an engine
+//! hears it.
 
 /// The level speech is brought to, about -18 dBFS.
 const TARGET_RMS: f32 = 4_000.0 / 32_768.0;

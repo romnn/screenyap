@@ -19,7 +19,7 @@ Everything that does not touch the platform is plain, unit-tested Rust: key bind
 ## Milestones
 
 1. **Wayland, developed on GNOME (done):** daemon, evdev input, the X11 overlay through XWayland and the optional GNOME Shell extension, portal capture and encoding, still frames, the AREC folder, clipboard.
-2. **Transcription (done):** endpoint client with chunking, local Whisper fallback.
+2. **Transcription (done):** endpoint client, local Whisper fallback, both hearing only the speech.
 3. **Window recordings (done):** the focused window through the extension, a dragged area otherwise.
 4. **X11 sessions (done):** `ximagesrc` capture of the pointer's monitor, the focused window from the window manager, and a compositing manager required ([ADR 14](adr/0014-x11-sessions-record-the-pointers-monitor-and-need-a-compositing-manager.md)).
 5. **macOS (built, awaiting its first run on a Mac):** the event tap, the `NSPanel` overlay, ScreenCaptureKit into `AVAssetWriter`, and `screenyap setup` for its permissions ([ADR 15](adr/0015-macos-routes-the-pointer-in-an-event-tap-and-writes-with-avassetwriter.md), [ADR 16](adr/0016-the-macos-overlay-draws-ink-as-core-animation-shape-layers.md), [ADR 17](adr/0017-the-macos-capture-writes-each-image-at-its-capture-time.md)); type-checked here, tested by the user on a Mac.

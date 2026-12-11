@@ -5,14 +5,8 @@ use std::time::Duration;
 use color_eyre::eyre::{self, WrapErr as _};
 use reqwest::multipart::{Form, Part};
 
-use super::audio::{SAMPLE_RATE, Speech, wav};
+use super::audio::{Speech, wav};
 use super::{Hints, Segment};
-
-/// The longest audio sent in one request.
-///
-/// Thirty minutes of 16 kHz 16-bit mono WAV is about 58 MB, safely under the 100 MB request
-/// limit Airtype enforces.
-const CHUNK: Duration = Duration::from_mins(30);
 
 /// How long connecting may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -120,7 +114,7 @@ impl Endpoint {
         format!("{} at {}", self.model, self.base_url)
     }
 
-    /// Transcribes `speech` in chunks, asked with `hints`, and returns its segments on the
+    /// Transcribes `speech` in one request, asked with `hints`, and returns its segments on the
     /// video's timeline.
     ///
     /// # Errors
@@ -131,31 +125,22 @@ impl Endpoint {
         speech: &Speech,
         hints: &Hints,
     ) -> Result<Vec<Segment>, EndpointError> {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "thirty minutes of samples fit usize on every supported platform"
-        )]
-        let chunk_samples = (CHUNK.as_secs() * u64::from(SAMPLE_RATE)) as usize;
-        let mut segments = Vec::new();
-        for (index, chunk) in speech.samples.chunks(chunk_samples.max(1)).enumerate() {
-            let offset = speech.offset + Speech::duration_of(index * chunk_samples);
-            let response = self.request(chunk, hints).await?;
-            match response.segments.filter(|found| !found.is_empty()) {
-                Some(found) => segments.extend(found.into_iter().map(|segment| Segment {
-                    start: offset + seconds(segment.start),
-                    end: offset + seconds(segment.end),
+        let response = self.request(&speech.samples, hints).await?;
+        match response.segments.filter(|found| !found.is_empty()) {
+            Some(found) => Ok(found
+                .into_iter()
+                .map(|segment| Segment {
+                    start: speech.offset + seconds(segment.start),
+                    end: speech.offset + seconds(segment.end),
                     text: segment.text,
-                })),
-                // Silence can come back without segments, but speech never may.
-                None if response.text.trim().is_empty() => {}
-                None => {
-                    return Err(EndpointError::NoTimestamps {
-                        url: format!("{}/audio/transcriptions", self.base_url),
-                    });
-                }
-            }
+                })
+                .collect()),
+            // Silence can come back without segments, but speech never may.
+            None if response.text.trim().is_empty() => Ok(Vec::new()),
+            None => Err(EndpointError::NoTimestamps {
+                url: format!("{}/audio/transcriptions", self.base_url),
+            }),
         }
-        Ok(segments)
     }
 
     async fn request(&self, samples: &[f32], hints: &Hints) -> Result<Verbose, EndpointError> {

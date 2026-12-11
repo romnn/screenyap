@@ -1,7 +1,7 @@
 //! Silero voice activity detection, through the whisper.cpp the built-in engine runs on.
 //!
-//! The built-in engine gets only the speech Silero finds, with everything else muted, so Whisper
-//! does not invent text in a take's noise.
+//! Both engines get only the speech Silero finds, so Whisper does not invent text in a take's
+//! pauses and noise.
 
 use std::ffi::CString;
 use std::ops::Range;
@@ -143,31 +143,4 @@ fn sample_at(centiseconds: f32, len: usize) -> usize {
     )]
     let sample = (centiseconds * SAMPLES_PER_CENTISECOND).max(0.0).round() as usize;
     sample.min(len)
-}
-
-/// Mutes everything in `samples` outside the stretches of `speech`, which are in order.
-pub fn mute_all_but(samples: &mut [f32], speech: &[Range<usize>]) {
-    let mut start = 0;
-    for stretch in speech {
-        if let Some(gap) = samples.get_mut(start..stretch.start.max(start)) {
-            gap.fill(0.0);
-        }
-        start = start.max(stretch.end);
-    }
-    if let Some(rest) = samples.get_mut(start..) {
-        rest.fill(0.0);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Only the samples inside the stretches of speech keep their value.
-    #[test]
-    fn everything_outside_the_speech_is_muted() {
-        let mut samples = vec![1.0; 10];
-        mute_all_but(&mut samples, &[1..3, 6..8]);
-        assert_eq!(samples, [0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0]);
-    }
 }
