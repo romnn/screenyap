@@ -1,6 +1,7 @@
 //! One recording, from its start to its finished folder.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use color_eyre::eyre::{self, WrapErr as _};
@@ -16,6 +17,7 @@ use crate::platform::{
     Capture, CaptureRequest, CaptureSummary, Click, ClickPosition, Desktop, TakeId,
 };
 use crate::transcribe::Transcriber;
+use crate::video::Frame;
 use stills::FRAMES_DIR;
 
 mod document;
@@ -49,8 +51,8 @@ pub struct ActiveRecording {
     source: Source,
     capture: Capture,
     drawings: Vec<PendingDrawing>,
-    /// How many of `drawings` no later stroke can join, which lets their still searches save.
-    closed: watch::Sender<usize>,
+    /// The last drawing, which the next pen stroke may still join.
+    open: Option<OpenDrawing>,
     clicks: Vec<ClickMoment>,
     /// Whether a chime marks the stop.
     sounds: bool,
@@ -63,37 +65,78 @@ pub struct ActiveRecording {
     cuts: watch::Sender<Vec<Duration>>,
 }
 
-/// A drawing whose still image may still be searched for: one rectangle, or the pen strokes of
-/// one gesture.
+/// A drawing whose still image may still be searched for and saved.
 #[derive(Debug)]
 struct PendingDrawing {
+    shape: Shape,
+    strokes: usize,
+    started: Duration,
+    finished: Duration,
+    bounds: Rect,
+    still: JoinHandle<Option<Still>>,
+}
+
+/// The last drawing of a take, which a pen stroke may still join, and the search for a frame
+/// that shows it: one rectangle, or the pen strokes of one gesture so far.
+#[derive(Debug)]
+struct OpenDrawing {
     shape: Shape,
     started: Duration,
     finished: Duration,
     /// The bounds as fractions of the frame.
     bounds: Rect,
-    /// The bounds in desktop coordinates, which a stroke joining it must come near.
+    /// The bounds in desktop units, without what lies outside the recording.
     area: Rect,
-    /// Points along every stroke, in video pixels, which the still must show.
-    samples: Vec<Point>,
-    strokes: usize,
-    /// The drawing's place in the take, counting from one.
-    number: usize,
-    still: JoinHandle<Option<Still>>,
+    /// Points along each stroke, in video pixels.
+    strokes: Vec<Vec<Point>>,
+    /// Finds a frame that shows every stroke, which only closing the drawing saves, so the
+    /// search a joining stroke replaces never writes anything.
+    frame: JoinHandle<Option<Arc<Frame>>>,
 }
 
-impl PendingDrawing {
+impl OpenDrawing {
     /// Whether a drawing of `shape` over `area`, started at `started`, continues this one: a pen
-    /// stroke begun soon after this pen drawing's last stroke, and near it.
+    /// stroke begun soon after this pen drawing's last stroke, and near it, with none of the
+    /// `cuts` between them.
     ///
     /// Near is within the drawing's larger side of it, so the strokes of an icon or the lines of
     /// a sketch join, while a rectangle, which frames one target on purpose, never does.
-    fn continues(&self, shape: Shape, area: &Rect, started: Duration) -> bool {
+    /// A cut can join two strokes in the video that were drawn a minute and a page apart.
+    fn continues(&self, shape: Shape, area: &Rect, started: Duration, cuts: &[Duration]) -> bool {
         let reach = self.area.width.max(self.area.height);
         self.shape == Shape::Pen
             && shape == Shape::Pen
             && started.saturating_sub(self.finished) <= GESTURE_PAUSE
+            && !cuts
+                .iter()
+                .any(|cut| (self.finished..=started).contains(cut))
             && self.area.grown(reach).touches(area)
+    }
+
+    /// Closes the drawing as the take's `number`th: no stroke joins it any more, and the frame
+    /// its search finds is saved as its still.
+    fn close(self, number: usize, frames_dir: PathBuf) -> PendingDrawing {
+        let drawing = stills::Drawing {
+            bounds: self.bounds,
+            finished: self.finished,
+            number,
+        };
+        let search = self.frame;
+        let still = tokio::spawn(async move {
+            let frame = search.await.unwrap_or_else(|err| {
+                tracing::warn!(?err, "the still image search failed");
+                None
+            })?;
+            stills::save_still(frame, &drawing, frames_dir).await
+        });
+        PendingDrawing {
+            shape: self.shape,
+            strokes: self.strokes.len(),
+            started: self.started,
+            finished: self.finished,
+            bounds: self.bounds,
+            still,
+        }
     }
 }
 
@@ -174,7 +217,7 @@ impl ActiveRecording {
             source,
             capture,
             drawings: Vec::new(),
-            closed: watch::Sender::new(0),
+            open: None,
             clicks: Vec::new(),
             sounds,
             recording_pill,
@@ -226,7 +269,7 @@ impl ActiveRecording {
     }
 
     /// Places a finished drawing on the video and starts looking for its still image, as a
-    /// moment of its own or as the next stroke of the drawing before it.
+    /// drawing of its own or as the next stroke of the drawing before it.
     pub fn add_drawing(&mut self, drawing: &FinishedDrawing) {
         let mapping = self.capture.mapping();
         let Some(bounds) = mapping.normalize_rect(&drawing.bounds) else {
@@ -245,60 +288,67 @@ impl ActiveRecording {
             .iter()
             .map(|&sample| mapping.to_video(sample))
             .collect();
+        // The part of the drawing the video shows, in desktop units, so ink beyond a recorded
+        // window does not widen the drawing's reach.
+        let area = Rect {
+            x: bounds.x * mapping.source.width,
+            y: bounds.y * mapping.source.height,
+            width: bounds.width * mapping.source.width,
+            height: bounds.height * mapping.source.height,
+        };
         tracing::info!(
             shape = drawing.shape.as_str(),
             ?finished,
             "drawing finished"
         );
-        let search = |drawing| {
-            tokio::spawn(stills::find_still(
-                self.capture.frames(),
-                self.cuts.subscribe(),
-                self.closed.subscribe(),
-                drawing,
-                self.folder.join(FRAMES_DIR),
-            ))
+        let joins = self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.continues(drawing.shape, &area, started, &self.cuts.borrow()));
+        let open = match self.open.take() {
+            Some(mut open) if joins => {
+                // The search for the gesture so far has saved nothing, and nothing will.
+                open.frame.abort();
+                open.finished = finished;
+                open.bounds = open.bounds.union(&bounds);
+                open.area = open.area.union(&area);
+                open.strokes.push(samples);
+                open.frame = self.find_frame(&open.strokes, finished);
+                open
+            }
+            previous => {
+                if let Some(previous) = previous {
+                    let number = self.drawings.len() + 1;
+                    let closed = previous.close(number, self.folder.join(FRAMES_DIR));
+                    self.drawings.push(closed);
+                }
+                let strokes = vec![samples];
+                OpenDrawing {
+                    shape: drawing.shape,
+                    started,
+                    finished,
+                    bounds,
+                    area,
+                    frame: self.find_frame(&strokes, finished),
+                    strokes,
+                }
+            }
         };
-        if let Some(gesture) = self
-            .drawings
-            .last_mut()
-            .filter(|last| last.continues(drawing.shape, &drawing.bounds, started))
-        {
-            // Its search has not saved anything, since the moment is still open.
-            gesture.still.abort();
-            gesture.finished = finished;
-            gesture.bounds = gesture.bounds.union(&bounds);
-            gesture.area = gesture.area.union(&drawing.bounds);
-            gesture.samples.extend(samples);
-            gesture.strokes += 1;
-            gesture.still = search(stills::Drawing {
-                samples: gesture.samples.clone(),
-                bounds: gesture.bounds,
-                finished,
-                number: gesture.number,
-            });
-            return;
-        }
-        // No later stroke can join the drawings so far.
-        self.closed.send_replace(self.drawings.len());
-        let number = self.drawings.len() + 1;
-        let still = search(stills::Drawing {
-            samples: samples.clone(),
-            bounds,
+        self.open = Some(open);
+    }
+
+    /// Starts looking for a frame that shows `strokes`, finished at `finished`.
+    fn find_frame(
+        &self,
+        strokes: &[Vec<Point>],
+        finished: Duration,
+    ) -> JoinHandle<Option<Arc<Frame>>> {
+        tokio::spawn(stills::find_frame(
+            self.capture.frames(),
+            self.cuts.subscribe(),
+            strokes.to_vec(),
             finished,
-            number,
-        });
-        self.drawings.push(PendingDrawing {
-            shape: drawing.shape,
-            started,
-            finished,
-            bounds,
-            area: drawing.bounds,
-            samples,
-            strokes: 1,
-            number,
-            still,
-        });
+        ))
     }
 
     /// Places a click on the video, where it shows: a click from before time zero, inside a cut
@@ -344,15 +394,18 @@ impl ActiveRecording {
             created,
             source,
             capture,
-            drawings,
-            closed,
+            mut drawings,
+            open,
             clicks,
             recording_pill,
             cuts,
             ..
         } = self;
-        // No stroke comes after the stop, so every moment's still can be saved.
-        drop(closed);
+        // No stroke comes after the stop.
+        if let Some(open) = open {
+            let number = drawings.len() + 1;
+            drawings.push(open.close(number, folder.join(FRAMES_DIR)));
+        }
         if let Err(err) = desktop.end_overlay().await {
             tracing::warn!(?err, "failed to remove the drawing overlay");
         }
@@ -572,9 +625,9 @@ fn remove_empty_folder(folder: &Path) {
 mod tests {
     use super::*;
 
-    /// A pen drawing finished at 10 s over a 100 by 20 pixel line at the top left.
-    fn pen_line() -> PendingDrawing {
-        PendingDrawing {
+    /// A pen drawing finished at 10 s, along a 100 px line without height.
+    fn pen_line() -> OpenDrawing {
+        OpenDrawing {
             shape: Shape::Pen,
             started: Duration::from_secs(9),
             finished: Duration::from_secs(10),
@@ -582,7 +635,7 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 width: 0.1,
-                height: 0.02,
+                height: 0.0,
             },
             area: Rect {
                 x: 100.0,
@@ -590,10 +643,8 @@ mod tests {
                 width: 100.0,
                 height: 0.0,
             },
-            samples: Vec::new(),
-            strokes: 1,
-            number: 1,
-            still: tokio::spawn(std::future::ready(None)),
+            strokes: Vec::new(),
+            frame: tokio::spawn(std::future::ready(None)),
         }
     }
 
@@ -606,36 +657,35 @@ mod tests {
         }
     }
 
-    /// A pen stroke begun within the pause after a pen drawing, and within its larger side of
-    /// it, continues it, as the next row of a sketched list does.
+    /// A pen stroke begun within the pause after a pen drawing, within its larger side of it and
+    /// with no cut between them, continues it, as the next row of a sketched list does.
     #[tokio::test]
     async fn a_stroke_soon_after_and_near_a_pen_drawing_continues_it() {
         let line = pen_line();
         let soon = Duration::from_millis(11_400);
         // The next row, 60 px below a line without height
-        assert!(line.continues(Shape::Pen, &area(100.0, 160.0), soon));
-        // Touching the reach's edge
-        assert!(line.continues(Shape::Pen, &area(300.0, 100.0), soon));
+        assert!(line.continues(Shape::Pen, &area(100.0, 160.0), soon, &[]));
+        // Touching the edge of its reach
+        assert!(line.continues(Shape::Pen, &area(300.0, 100.0), soon, &[]));
         // Too late
-        assert!(!line.continues(
-            Shape::Pen,
-            &area(100.0, 160.0),
-            Duration::from_millis(11_600)
-        ));
+        let late = Duration::from_millis(11_600);
+        assert!(!line.continues(Shape::Pen, &area(100.0, 160.0), late, &[]));
         // Too far
-        assert!(!line.continues(Shape::Pen, &area(301.0, 100.0), soon));
+        assert!(!line.continues(Shape::Pen, &area(301.0, 100.0), soon, &[]));
+        // Hidden in between, so the strokes may be a minute and a page apart
+        let cut = [Duration::from_millis(10_500)];
+        assert!(!line.continues(Shape::Pen, &area(100.0, 160.0), soon, &cut));
     }
 
     /// A rectangle frames one target on purpose, so it never joins a drawing and none joins it.
     #[tokio::test]
-    async fn rectangles_stay_moments_of_their_own() {
-        let line = pen_line();
+    async fn rectangles_stay_drawings_of_their_own() {
         let soon = Duration::from_millis(10_500);
-        assert!(!line.continues(Shape::Rectangle, &area(100.0, 120.0), soon));
-        let rectangle = PendingDrawing {
+        assert!(!pen_line().continues(Shape::Rectangle, &area(100.0, 120.0), soon, &[]));
+        let rectangle = OpenDrawing {
             shape: Shape::Rectangle,
             ..pen_line()
         };
-        assert!(!rectangle.continues(Shape::Pen, &area(100.0, 120.0), soon));
+        assert!(!rectangle.continues(Shape::Pen, &area(100.0, 120.0), soon, &[]));
     }
 }

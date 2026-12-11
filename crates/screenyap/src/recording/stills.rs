@@ -32,20 +32,39 @@ const CHANNEL_TOLERANCE: u8 = 56;
 /// The share of a drawing's sample points that must show ink for a frame to show the drawing.
 const REQUIRED_SHARE: f64 = 0.6;
 
+/// Whether `frame` shows each stroke of a drawing, given as points along it in the frame's
+/// pixels: ink at most of every stroke's points inside the frame.
+///
+/// Each stroke counts on its own, so the earlier strokes of a gesture cannot make up for its
+/// last one, which can reach the capture a frame later.
+/// A stroke wholly outside the frame, from a drawing that crosses the edge of a cropped
+/// recording, does not count either way.
+#[must_use]
+fn shows_strokes(frame: &Frame, strokes: &[Vec<Point>], ink: Rgb) -> bool {
+    let mut shown = strokes
+        .iter()
+        .filter(|samples| samples.iter().any(|sample| inside(frame, *sample)))
+        .map(|samples| shows_ink(frame, samples, ink))
+        .peekable();
+    shown.peek().is_some() && shown.all(|shown| shown)
+}
+
+/// Whether `point` lies in `frame`.
+fn inside(frame: &Frame, point: Point) -> bool {
+    (0.0..f64::from(frame.width)).contains(&point.x)
+        && (0.0..f64::from(frame.height)).contains(&point.y)
+}
+
 /// Whether `frame` shows ink at most of the `samples` inside it, given in the frame's pixels.
 ///
-/// Samples outside the frame, from a drawing that crosses the edge of a cropped recording, do
-/// not count either way.
+/// Samples outside the frame do not count either way.
 /// Each sample also accepts ink one pixel away, because scaling can shift a thin stroke.
 #[must_use]
 fn shows_ink(frame: &Frame, samples: &[Point], ink: Rgb) -> bool {
     let visible: Vec<Point> = samples
         .iter()
         .copied()
-        .filter(|sample| {
-            (0.0..f64::from(frame.width)).contains(&sample.x)
-                && (0.0..f64::from(frame.height)).contains(&sample.y)
-        })
+        .filter(|sample| inside(frame, *sample))
         .collect();
     if visible.is_empty() {
         return false;
@@ -132,10 +151,8 @@ fn crop_name(drawing: &Drawing) -> String {
     )
 }
 
-/// A finished drawing whose still is searched for.
+/// A finished drawing whose still is saved.
 pub struct Drawing {
-    /// Points along the drawing, in video pixels, where a frame that shows it has ink.
-    pub samples: Vec<Point>,
     /// The drawing's bounds as fractions of the frame.
     pub bounds: Rect,
     pub finished: Duration,
@@ -232,77 +249,61 @@ fn publish(bytes: &[u8], path: &Path) -> Result<(), StillError> {
     Ok(())
 }
 
-/// Watches the frames from when `drawing` was finished on and saves the first one it sees that
-/// shows it, and its region around the drawing, once the drawing's moment is `closed`; the search
-/// sees the newest frame each time it looks, so it can skip some.
+/// Watches the frames from when a drawing was `finished` on and returns the first one it sees
+/// that shows its `strokes`, given as points along each in video pixels; the search sees the
+/// newest frame each time it looks, so it can skip some.
 ///
 /// The search is bounded in video time, not wall time, so a capture that falls behind still
 /// gets its look at every drawing.
 /// It stops at the frame [`STILL_WINDOW`] after the drawing, at the first of the `cuts` after
 /// it, since the frames after a cut may show other things under the same ink, or when the
 /// `cuts` close, once the capture is finished and no frame comes after the newest one.
-///
-/// `closed` counts the take's moments that no later stroke can join, and closes when the take
-/// stops.
-/// The frame found is saved only once it counts this drawing's, so a moment that a later stroke
-/// extends, whose search is then replaced, never writes a still.
-pub async fn find_still(
-    frames: watch::Receiver<Option<Arc<Frame>>>,
-    cuts: watch::Receiver<Vec<Duration>>,
-    mut closed: watch::Receiver<usize>,
-    drawing: Drawing,
-    frames_dir: PathBuf,
-) -> Option<Still> {
-    let Some(frame) = first_showing(frames, cuts, &drawing.samples, drawing.finished).await else {
-        tracing::warn!(
-            finished = ?drawing.finished,
-            "no captured frame showed the drawing, so its moment has no still"
-        );
-        return None;
-    };
-    // A take that stopped closes every moment, which is the error.
-    drop(closed.wait_for(|closed| *closed >= drawing.number).await);
-    save_still(frame, &drawing, frames_dir).await
-}
-
-/// The first frame the search sees that shows the drawing, as [`find_still`] bounds it.
-async fn first_showing(
+pub async fn find_frame(
     mut frames: watch::Receiver<Option<Arc<Frame>>>,
     mut cuts: watch::Receiver<Vec<Duration>>,
-    samples: &[Point],
-    not_before: Duration,
+    strokes: Vec<Vec<Point>>,
+    finished: Duration,
 ) -> Option<Arc<Frame>> {
-    let mut finished = false;
+    let mut capture_finished = false;
     loop {
         let frame = frames.borrow_and_update().clone();
         let cut = cuts
             .borrow_and_update()
             .iter()
             .copied()
-            .find(|&cut| cut >= not_before);
+            .find(|&cut| cut >= finished);
         if let Some(frame) = frame {
-            if frame.at >= not_before + STILL_WINDOW || cut.is_some_and(|cut| frame.at >= cut) {
-                return None;
+            if frame.at >= finished + STILL_WINDOW || cut.is_some_and(|cut| frame.at >= cut) {
+                break;
             }
-            if frame.at >= not_before && shows_ink(&frame, samples, INK.color) {
+            if frame.at >= finished && shows_strokes(&frame, &strokes, INK.color) {
                 return Some(frame);
             }
         }
-        if finished {
-            return None;
+        if capture_finished {
+            break;
         }
         // Once the capture is finished, the newest frame gets one last look.
         tokio::select! {
             biased;
-            changed = cuts.changed() => finished = changed.is_err(),
-            changed = frames.changed() => finished = changed.is_err(),
+            changed = cuts.changed() => capture_finished = changed.is_err(),
+            changed = frames.changed() => capture_finished = changed.is_err(),
         }
     }
+    tracing::warn!(
+        ?finished,
+        "no captured frame showed the drawing, so its moment has no still"
+    );
+    None
 }
 
 /// Saves `frame` and its region around the drawing's `bounds`; a crop that cannot be written
 /// leaves the still without one.
-async fn save_still(frame: Arc<Frame>, drawing: &Drawing, frames_dir: PathBuf) -> Option<Still> {
+pub async fn save_still(
+    frame: Arc<Frame>,
+    drawing: &Drawing,
+    frames_dir: PathBuf,
+) -> Option<Still> {
     let (name, crop) = (file_name(frame.at), crop_name(drawing));
     let bounds = drawing.bounds;
     let at = frame.at;
@@ -402,6 +403,31 @@ mod tests {
         assert!(shows_ink(&frame, &crossing, INK));
     }
 
+    /// A gesture shows only once each of its strokes does, so its earlier strokes cannot make
+    /// up for a last one the capture does not show yet; a stroke outside the frame does not
+    /// count.
+    #[test]
+    fn a_gesture_shows_once_each_of_its_strokes_does() {
+        let frame = frame_with_line(64, 32);
+        let row = |y| -> Vec<Point> {
+            (0..10)
+                .map(|index| Point {
+                    x: f64::from(index) * 6.0,
+                    y,
+                })
+                .collect()
+        };
+        let outside = vec![Point { x: 500.0, y: 10.0 }];
+        assert!(shows_strokes(&frame, &[row(10.0), row(10.0)], INK));
+        assert!(!shows_strokes(
+            &frame,
+            &[row(10.0), row(10.0), row(25.0)],
+            INK
+        ));
+        assert!(shows_strokes(&frame, &[row(10.0), outside.clone()], INK));
+        assert!(!shows_strokes(&frame, &[outside], INK));
+    }
+
     /// The frame with the line through row 10, captured at `at`.
     fn frame_at(at: Duration) -> Arc<Frame> {
         Arc::new(Frame {
@@ -410,36 +436,36 @@ mod tests {
         })
     }
 
-    /// Searches for the line through row 10 from one second on, as frames arrive.
+    /// Searches for the line through row 10 from one second on, as frames arrive, and saves
+    /// the frame found.
     fn search(
         frames: &watch::Sender<Option<Arc<Frame>>>,
         cuts: &watch::Sender<Vec<Duration>>,
-        closed: &watch::Sender<usize>,
         frames_dir: &Path,
     ) -> tokio::task::JoinHandle<Option<Still>> {
-        let samples = (0..10)
+        let line = (0..10)
             .map(|index| Point {
                 x: f64::from(index) * 6.0,
                 y: 10.0,
             })
             .collect();
-        tokio::spawn(find_still(
-            frames.subscribe(),
-            cuts.subscribe(),
-            closed.subscribe(),
-            Drawing {
-                samples,
+        let (frames, cuts) = (frames.subscribe(), cuts.subscribe());
+        let frames_dir = frames_dir.to_owned();
+        tokio::spawn(async move {
+            let finished = Duration::from_secs(1);
+            let frame = find_frame(frames, cuts, vec![line], finished).await?;
+            let drawing = Drawing {
                 bounds: Rect {
                     x: 0.0,
                     y: 0.25,
                     width: 1.0,
                     height: 0.1,
                 },
-                finished: Duration::from_secs(1),
+                finished,
                 number: 1,
-            },
-            frames_dir.to_owned(),
-        ))
+            };
+            save_still(frame, &drawing, frames_dir).await
+        })
     }
 
     /// A capture that falls behind delivers the drawing's frame long after it in wall time, but
@@ -451,7 +477,7 @@ mod tests {
         std::fs::create_dir_all(&frames_dir)?;
         let frames = watch::Sender::new(Some(frame_at(Duration::from_millis(900))));
         let cuts = watch::Sender::new(Vec::new());
-        let still = search(&frames, &cuts, &watch::Sender::new(1), &frames_dir);
+        let still = search(&frames, &cuts, &frames_dir);
         tokio::time::sleep(Duration::from_secs(5)).await;
         frames.send_replace(Some(frame_at(Duration::from_millis(2_400))));
         let still = still.await?.ok_or_else(|| eyre::eyre!("no still"))?;
@@ -474,7 +500,7 @@ mod tests {
         std::fs::create_dir_all(&frames_dir)?;
         let frames = watch::Sender::new(None);
         let cuts = watch::Sender::new(Vec::new());
-        let past = search(&frames, &cuts, &watch::Sender::new(1), &frames_dir);
+        let past = search(&frames, &cuts, &frames_dir);
         frames.send_replace(Some(frame_at(Duration::from_millis(2_500))));
         assert!(past.await?.is_none());
         assert_eq!(std::fs::read_dir(&frames_dir)?.count(), 0);
@@ -491,7 +517,7 @@ mod tests {
         std::fs::create_dir_all(&frames_dir)?;
         let frames = watch::Sender::new(Some(frame_at(Duration::from_millis(900))));
         let cuts = watch::Sender::new(Vec::new());
-        let last = search(&frames, &cuts, &watch::Sender::new(1), &frames_dir);
+        let last = search(&frames, &cuts, &frames_dir);
         // The search has looked at the frame before its drawing and waits.
         tokio::task::yield_now().await;
         frames.send_replace(Some(frame_at(Duration::from_millis(1_200))));
@@ -501,37 +527,10 @@ mod tests {
 
         let frames = watch::Sender::new(Some(frame_at(Duration::from_millis(900))));
         let cuts = watch::Sender::new(Vec::new());
-        let unfinished = search(&frames, &cuts, &watch::Sender::new(1), &frames_dir);
+        let unfinished = search(&frames, &cuts, &frames_dir);
         drop(cuts);
         assert!(unfinished.await?.is_none());
         std::fs::remove_dir_all(&frames_dir)?;
-        Ok(())
-    }
-
-    /// The frame found for a moment still open is saved only once a later moment closes it,
-    /// and a search replaced before then writes nothing.
-    #[tokio::test]
-    async fn a_still_is_saved_once_its_moment_is_closed() -> eyre::Result<()> {
-        let frames_dir = tempfile::tempdir()?;
-        let frames = watch::Sender::new(Some(frame_at(Duration::from_millis(1_200))));
-        let cuts = watch::Sender::new(Vec::new());
-        let closed = watch::Sender::new(0);
-
-        // Replaced while open
-        let replaced = search(&frames, &cuts, &closed, frames_dir.path());
-        tokio::task::yield_now().await;
-        replaced.abort();
-        assert!(replaced.await.is_err_and(|err| err.is_cancelled()));
-        assert_eq!(std::fs::read_dir(frames_dir.path())?.count(), 0);
-
-        // Closed by the next moment
-        let kept = search(&frames, &cuts, &closed, frames_dir.path());
-        tokio::task::yield_now().await;
-        assert_eq!(std::fs::read_dir(frames_dir.path())?.count(), 0);
-        closed.send_replace(1);
-        let still = kept.await?.ok_or_else(|| eyre::eyre!("no still"))?;
-        assert_eq!(still.at, Duration::from_millis(1_200));
-        assert!(frames_dir.path().join("000000001200.jpg").exists());
         Ok(())
     }
 
