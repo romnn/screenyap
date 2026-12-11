@@ -134,6 +134,7 @@ mod tests {
     fn speech_outside_every_moments_pictures_is_uncovered() {
         let moment = |still: Option<u64>, strip: &[u64]| DrawMoment {
             shape: Shape::Rectangle,
+            strokes: 1,
             started: Duration::from_secs(10),
             finished: Duration::from_secs(12),
             still: still.map(|at| Still {

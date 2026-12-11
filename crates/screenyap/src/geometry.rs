@@ -58,6 +58,31 @@ impl Rect {
         }
     }
 
+    /// The smallest rectangle holding both.
+    #[must_use]
+    pub fn union(&self, other: &Rect) -> Rect {
+        Rect::spanning(
+            Point {
+                x: self.x.min(other.x),
+                y: self.y.min(other.y),
+            },
+            Point {
+                x: (self.x + self.width).max(other.x + other.width),
+                y: (self.y + self.height).max(other.y + other.height),
+            },
+        )
+    }
+
+    /// Whether the two rectangles share a point, edges included, so a straight line, which has
+    /// no area, can touch another.
+    #[must_use]
+    pub fn touches(&self, other: &Rect) -> bool {
+        self.x <= other.x + other.width
+            && other.x <= self.x + self.width
+            && self.y <= other.y + other.height
+            && other.y <= self.y + self.height
+    }
+
     /// The overlapping part of two rectangles, if they overlap with a non-zero area.
     #[must_use]
     pub fn intersect(&self, other: &Rect) -> Option<Rect> {

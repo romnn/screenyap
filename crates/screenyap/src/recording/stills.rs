@@ -233,17 +233,23 @@ fn publish(bytes: &[u8], path: &Path) -> Result<(), StillError> {
 }
 
 /// Watches the frames from when `drawing` was finished on and saves the first one it sees that
-/// shows it, and its region around the drawing; the search sees the newest frame each time it
-/// looks, so it can skip some.
+/// shows it, and its region around the drawing, once the drawing's moment is `closed`; the search
+/// sees the newest frame each time it looks, so it can skip some.
 ///
 /// The search is bounded in video time, not wall time, so a capture that falls behind still
 /// gets its look at every drawing.
 /// It stops at the frame [`STILL_WINDOW`] after the drawing, at the first of the `cuts` after
 /// it, since the frames after a cut may show other things under the same ink, or when the
 /// `cuts` close, once the capture is finished and no frame comes after the newest one.
+///
+/// `closed` counts the take's moments that no later stroke can join, and closes when the take
+/// stops.
+/// The frame found is saved only once it counts this drawing's, so a moment that a later stroke
+/// extends, whose search is then replaced, never writes a still.
 pub async fn find_still(
     frames: watch::Receiver<Option<Arc<Frame>>>,
     cuts: watch::Receiver<Vec<Duration>>,
+    mut closed: watch::Receiver<usize>,
     drawing: Drawing,
     frames_dir: PathBuf,
 ) -> Option<Still> {
@@ -254,6 +260,8 @@ pub async fn find_still(
         );
         return None;
     };
+    // A take that stopped closes every moment, which is the error.
+    drop(closed.wait_for(|closed| *closed >= drawing.number).await);
     save_still(frame, &drawing, frames_dir).await
 }
 
@@ -406,6 +414,7 @@ mod tests {
     fn search(
         frames: &watch::Sender<Option<Arc<Frame>>>,
         cuts: &watch::Sender<Vec<Duration>>,
+        closed: &watch::Sender<usize>,
         frames_dir: &Path,
     ) -> tokio::task::JoinHandle<Option<Still>> {
         let samples = (0..10)
@@ -417,6 +426,7 @@ mod tests {
         tokio::spawn(find_still(
             frames.subscribe(),
             cuts.subscribe(),
+            closed.subscribe(),
             Drawing {
                 samples,
                 bounds: Rect {
@@ -441,7 +451,7 @@ mod tests {
         std::fs::create_dir_all(&frames_dir)?;
         let frames = watch::Sender::new(Some(frame_at(Duration::from_millis(900))));
         let cuts = watch::Sender::new(Vec::new());
-        let still = search(&frames, &cuts, &frames_dir);
+        let still = search(&frames, &cuts, &watch::Sender::new(1), &frames_dir);
         tokio::time::sleep(Duration::from_secs(5)).await;
         frames.send_replace(Some(frame_at(Duration::from_millis(2_400))));
         let still = still.await?.ok_or_else(|| eyre::eyre!("no still"))?;
@@ -464,7 +474,7 @@ mod tests {
         std::fs::create_dir_all(&frames_dir)?;
         let frames = watch::Sender::new(None);
         let cuts = watch::Sender::new(Vec::new());
-        let past = search(&frames, &cuts, &frames_dir);
+        let past = search(&frames, &cuts, &watch::Sender::new(1), &frames_dir);
         frames.send_replace(Some(frame_at(Duration::from_millis(2_500))));
         assert!(past.await?.is_none());
         assert_eq!(std::fs::read_dir(&frames_dir)?.count(), 0);
@@ -481,7 +491,7 @@ mod tests {
         std::fs::create_dir_all(&frames_dir)?;
         let frames = watch::Sender::new(Some(frame_at(Duration::from_millis(900))));
         let cuts = watch::Sender::new(Vec::new());
-        let last = search(&frames, &cuts, &frames_dir);
+        let last = search(&frames, &cuts, &watch::Sender::new(1), &frames_dir);
         // The search has looked at the frame before its drawing and waits.
         tokio::task::yield_now().await;
         frames.send_replace(Some(frame_at(Duration::from_millis(1_200))));
@@ -491,10 +501,37 @@ mod tests {
 
         let frames = watch::Sender::new(Some(frame_at(Duration::from_millis(900))));
         let cuts = watch::Sender::new(Vec::new());
-        let unfinished = search(&frames, &cuts, &frames_dir);
+        let unfinished = search(&frames, &cuts, &watch::Sender::new(1), &frames_dir);
         drop(cuts);
         assert!(unfinished.await?.is_none());
         std::fs::remove_dir_all(&frames_dir)?;
+        Ok(())
+    }
+
+    /// The frame found for a moment still open is saved only once a later moment closes it,
+    /// and a search replaced before then writes nothing.
+    #[tokio::test]
+    async fn a_still_is_saved_once_its_moment_is_closed() -> eyre::Result<()> {
+        let frames_dir = tempfile::tempdir()?;
+        let frames = watch::Sender::new(Some(frame_at(Duration::from_millis(1_200))));
+        let cuts = watch::Sender::new(Vec::new());
+        let closed = watch::Sender::new(0);
+
+        // Replaced while open
+        let replaced = search(&frames, &cuts, &closed, frames_dir.path());
+        tokio::task::yield_now().await;
+        replaced.abort();
+        assert!(replaced.await.is_err_and(|err| err.is_cancelled()));
+        assert_eq!(std::fs::read_dir(frames_dir.path())?.count(), 0);
+
+        // Closed by the next moment
+        let kept = search(&frames, &cuts, &closed, frames_dir.path());
+        tokio::task::yield_now().await;
+        assert_eq!(std::fs::read_dir(frames_dir.path())?.count(), 0);
+        closed.send_replace(1);
+        let still = kept.await?.ok_or_else(|| eyre::eyre!("no still"))?;
+        assert_eq!(still.at, Duration::from_millis(1_200));
+        assert!(frames_dir.path().join("000000001200.jpg").exists());
         Ok(())
     }
 
