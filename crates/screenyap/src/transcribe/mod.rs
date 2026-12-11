@@ -1,11 +1,14 @@
 //! Speech to text for a finished recording.
 //!
+//! Both engines hear the same slices of speech ([`heard`]).
 //! The configured endpoint transcribes first, asked again a few times when it fails.
 //! When it never succeeds, the built-in engine transcribes instead, so one failed request does
 //! not cost a take its transcript.
 
 pub(crate) mod audio;
 mod endpoint;
+mod heard;
+mod loudness;
 
 cfg_select! {
     feature = "local-whisper" => {
@@ -25,6 +28,7 @@ use color_eyre::eyre;
 use crate::config::TranscriptionConfig;
 use audio::Speech;
 use endpoint::Endpoint;
+use heard::Slice;
 
 /// How long to wait before each further attempt at the endpoint; after the last, the
 /// built-in engine takes over.
@@ -158,8 +162,12 @@ impl Transcriber {
             Ok(Err(err)) => return failed(&err),
             Err(err) => return failed(&err),
         };
+        let slices = match local::find_speech(pieces).await {
+            Ok(detected) => heard::slices(detected),
+            Err(err) => return failed(err.as_ref()),
+        };
 
-        let endpoint_failure = match self.at_endpoint(&pieces).await {
+        let endpoint_failure = match self.at_endpoint(&slices).await {
             Ok(segments) => {
                 return TranscriptOutcome::Transcribed(Transcript {
                     engine: self.endpoint.describe(),
@@ -172,7 +180,7 @@ impl Transcriber {
             reason = endpoint_failure,
             "the transcription endpoint failed; transcribing with the built-in engine"
         );
-        match local::transcribe(pieces, &self.local_model, &self.hints).await {
+        match local::transcribe(slices, &self.local_model, &self.hints).await {
             TranscriptOutcome::Failed { reason } => TranscriptOutcome::Failed {
                 reason: format!("{endpoint_failure}; then {reason}"),
             },
@@ -180,15 +188,15 @@ impl Transcriber {
         }
     }
 
-    /// Transcribes every piece at the endpoint, asking it again after each wait in
+    /// Transcribes every slice at the endpoint, asking it again after each wait in
     /// [`RETRY_WAITS`], and returns the last failure.
     ///
     /// An attempt the endpoint left unanswered is not repeated: it already had the whole
     /// response timeout, and asking again would hold up the take's delivery as long once more.
-    async fn at_endpoint(&self, pieces: &[Speech]) -> Result<Vec<Segment>, String> {
-        let speech_length: Duration = pieces
+    async fn at_endpoint(&self, slices: &[Slice]) -> Result<Vec<Segment>, String> {
+        let speech_length: Duration = slices
             .iter()
-            .map(|piece| Speech::duration_of(piece.samples.len()))
+            .map(|slice| Speech::duration_of(slice.speech().samples.len()))
             .sum();
         let mut waits = RETRY_WAITS.into_iter();
         loop {
@@ -197,7 +205,7 @@ impl Transcriber {
                 speech = ?speech_length,
                 "transcribing at the endpoint"
             );
-            let err = match self.all_pieces_at_endpoint(pieces).await {
+            let err = match self.all_slices_at_endpoint(slices).await {
                 Ok(segments) => return Ok(segments),
                 Err(err) => err,
             };
@@ -213,13 +221,13 @@ impl Transcriber {
         }
     }
 
-    async fn all_pieces_at_endpoint(
+    async fn all_slices_at_endpoint(
         &self,
-        pieces: &[Speech],
+        slices: &[Slice],
     ) -> Result<Vec<Segment>, endpoint::EndpointError> {
         let mut segments = Vec::new();
-        for piece in pieces {
-            segments.extend(self.endpoint.transcribe(piece, &self.hints).await?);
+        for slice in slices {
+            segments.extend(self.endpoint.transcribe(slice, &self.hints).await?);
         }
         Ok(segments)
     }
@@ -310,19 +318,26 @@ mod tests {
         assert_eq!(Hints::default().prompt(0), None);
     }
 
-    /// An endpoint that fails once is asked again, and its second answer is the transcript.
+    /// An attempt that fails after an earlier slice was transcribed sends every slice again,
+    /// and only the new attempt's segments are kept, each at its slice's time.
     #[tokio::test]
     async fn a_failing_endpoint_is_asked_again() {
-        let body = r#"{"text":"hi","segments":[{"start":0.02,"end":0.08,"text":"hi"}]}"#;
-        let ok = format!(
-            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\
-             Content-Length: {}\r\n\r\n{body}",
-            body.len()
-        );
+        let ok = |text: &str| {
+            let body = format!(
+                r#"{{"text":"{text}","segments":[{{"start":0.02,"end":0.08,"text":"{text}"}}]}}"#
+            );
+            format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
         let port = serve(vec![
+            ok("lost"),
             "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
                 .to_owned(),
-            ok,
+            ok("first"),
+            ok("second"),
         ]);
         let transcriber = Transcriber {
             endpoint: Endpoint::new(&format!("http://127.0.0.1:{port}/v1"), "whisper-1", None)
@@ -330,20 +345,28 @@ mod tests {
             local_model: String::new(),
             hints: Hints::default(),
         };
-        let speech = Speech {
-            samples: vec![0.0; 1600],
-            offset: Duration::from_secs(10),
+        // Two pieces on either side of a gap in the capture's audio.
+        let piece = |offset| heard::Detected {
+            piece: Speech {
+                samples: vec![0.0; 1600],
+                offset: Duration::from_secs(offset),
+            },
+            speech: None,
         };
 
-        let segments = transcriber.at_endpoint(&[speech]).await.unwrap();
+        let segments = transcriber
+            .at_endpoint(&heard::slices(vec![piece(10), piece(40)]))
+            .await
+            .unwrap();
 
+        let segment = |at: u64, text: &str| Segment {
+            start: Duration::from_millis(at + 20),
+            end: Duration::from_millis(at + 80),
+            text: text.to_owned(),
+        };
         assert_eq!(
             segments,
-            [Segment {
-                start: Duration::from_millis(10_020),
-                end: Duration::from_millis(10_080),
-                text: "hi".to_owned(),
-            }]
+            [segment(10_000, "first"), segment(40_000, "second")]
         );
     }
 }

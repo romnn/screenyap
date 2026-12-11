@@ -1,6 +1,6 @@
 # 8. Transcription goes to an endpoint and falls back to local Whisper only when it is unreachable
 
-**Status:** accepted; the fallback superseded by [ADR 30](0030-a-failing-endpoint-is-asked-again-then-the-built-in-engine-transcribes.md), which also falls back when the endpoint fails; the built-in engine amended by [ADR 31](0031-the-built-in-engine-hears-only-the-speech-at-a-normal-level.md), which gives it only the speech, and superseded by [ADR 33](0033-the-built-in-engine-runs-whisper-cpp-itself-with-the-configured-language-and-vocabulary.md), which runs whisper.cpp itself · **Date:** 2026-12-04
+**Status:** accepted; the fallback superseded by [ADR 30](0030-a-failing-endpoint-is-asked-again-then-the-built-in-engine-transcribes.md), which also falls back when the endpoint fails; the built-in engine amended by [ADR 31](0031-the-built-in-engine-hears-only-the-speech-at-a-normal-level.md), which gives it only the speech, and superseded by [ADR 33](0033-the-built-in-engine-runs-whisper-cpp-itself-with-the-configured-language-and-vocabulary.md), which runs whisper.cpp itself, and the upload amended by [ADR 42](0042-both-engines-hear-only-the-speech-in-slices-under-one-window.md), which sends only the speech, in slices of at most 28 s · **Date:** 2026-12-04
 
 ## Context
 

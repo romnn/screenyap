@@ -1,6 +1,6 @@
 # 36. Audio without detected speech is not transcribed
 
-**Status:** accepted · **Date:** 2026-12-09 · **Amends:** [ADR 31](0031-the-built-in-engine-hears-only-the-speech-at-a-normal-level.md)
+**Status:** accepted; amended by [ADR 42](0042-both-engines-hear-only-the-speech-in-slices-under-one-window.md), which leaves such a piece out for the endpoint too · **Date:** 2026-12-09 · **Amends:** [ADR 31](0031-the-built-in-engine-hears-only-the-speech-at-a-normal-level.md)
 
 ## Context
 

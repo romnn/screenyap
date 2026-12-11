@@ -1,6 +1,6 @@
 # 31. The built-in engine hears only the speech, at a normal level
 
-**Status:** accepted; amended by [ADR 33](0033-the-built-in-engine-runs-whisper-cpp-itself-with-the-configured-language-and-vocabulary.md), which runs whisper.cpp itself, so Silero no longer goes through Clipy's, and by [ADR 36](0036-audio-without-detected-speech-is-not-transcribed.md), which transcribes none of a piece Silero finds no speech in · **Date:** 2026-12-07 · **Amends:** the built-in engine in [ADR 8](0008-transcribe-through-an-endpoint-and-fall-back-to-local-whisper-only-when-unreachable.md)
+**Status:** accepted; amended by [ADR 33](0033-the-built-in-engine-runs-whisper-cpp-itself-with-the-configured-language-and-vocabulary.md), which runs whisper.cpp itself, so Silero no longer goes through Clipy's, and by [ADR 36](0036-audio-without-detected-speech-is-not-transcribed.md), which transcribes none of a piece Silero finds no speech in, and by [ADR 42](0042-both-engines-hear-only-the-speech-in-slices-under-one-window.md), which gives the endpoint the same speech · **Date:** 2026-12-07 · **Amends:** the built-in engine in [ADR 8](0008-transcribe-through-an-endpoint-and-fall-back-to-local-whisper-only-when-unreachable.md)
 
 ## Context
 
