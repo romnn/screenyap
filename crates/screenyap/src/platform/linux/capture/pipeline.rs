@@ -828,21 +828,26 @@ mod tests {
     const KILLED_CAPTURE: &str = "SCREENYAP_TEST_KILLED_CAPTURE";
 
     /// A capture whose process is killed mid-take, as a crash ends it, leaves a video that plays
-    /// up to its last whole fragment.
+    /// with the microphone's audio beside it, up to its last whole fragment.
     #[test]
     fn a_capture_killed_mid_take_leaves_a_video_that_plays() -> eyre::Result<()> {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        /// The signal number of `SIGKILL` on Linux.
+        const SIGKILL: i32 = 9;
+
         gst::init()?;
         // The child: record until killed.
         if let Some(video) = std::env::var_os(KILLED_CAPTURE) {
-            test_capture(Path::new(&video))?.set_state(gst::State::Playing)?;
+            let pipeline = test_capture(Path::new(&video))?;
+            pipeline.set_state(gst::State::Playing)?;
             loop {
                 std::thread::park();
             }
         }
 
-        let folder = std::env::temp_dir().join(format!("screenyap-killed-{}", std::process::id()));
-        std::fs::create_dir_all(&folder)?;
-        let video = folder.join("killed.mp4");
+        let folder = tempfile::tempdir()?;
+        let video = folder.path().join("killed.mp4");
         // This test, run again in a child process, records the video, so the kill ends the
         // process that writes it and leaves the file as a crash would.
         let (_, module) = module_path!()
@@ -856,35 +861,92 @@ mod tests {
             .env(KILLED_CAPTURE, &video)
             .stdout(std::process::Stdio::null())
             .spawn()?;
-        // Each fragment holds a `moof` box for each track, so six of them on disk mean the
-        // third fragment has begun and the first two are whole.
+        // `mp4mux` writes a `moof` box for each track every second, so six of them on disk mean
+        // about three seconds were recorded.
         let moof_boxes = |video: &Path| {
             std::fs::read(video).map_or(0, |bytes| {
                 bytes.windows(4).filter(|window| *window == b"moof").count()
             })
         };
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while moof_boxes(&video) < 6
             && std::time::Instant::now() < deadline
             && child.try_wait()?.is_none()
         {
             std::thread::sleep(Duration::from_millis(50));
         }
-        // On Unix this is SIGKILL, which the capture cannot catch or finish after.
-        child.kill()?;
-        child.wait()?;
+        // A child that already ended is not killed, and its status says how it ended instead.
+        let _ignored = child.kill();
+        let status = child.wait()?;
+        assert_eq!(status.signal(), Some(SIGKILL), "the capture ended {status}");
         assert!(
             moof_boxes(&video) >= 6,
             "the capture did not write three fragments"
         );
 
-        // Both whole fragments play, although the header still states no length and the file
+        // The first two seconds play, although the header still states no length and the file
         // may end inside a fragment.
         let wanted = [Duration::from_millis(500), Duration::from_millis(1_500)];
         let played = crate::platform::read_frames(&video, &wanted, |_, frame| frame.at)?;
         assert_eq!(played, wanted);
-        std::fs::remove_dir_all(&folder)?;
+        // The microphone's tone is in them too, not only the silence it is mixed over.
+        let levels = audio_levels(&video)?;
+        let heard: Vec<f64> = levels
+            .iter()
+            .filter(|(at, _)| (wanted[0]..wanted[1]).contains(at))
+            .map(|(_, level)| *level)
+            .collect();
+        assert!(
+            !heard.is_empty() && heard.iter().all(|level| *level > 0.1),
+            "{levels:?}"
+        );
         Ok(())
+    }
+
+    /// The RMS level of each buffer of the audio track in `video`, at its time, as far as the
+    /// file can be read.
+    fn audio_levels(video: &Path) -> eyre::Result<Vec<(Duration, f64)>> {
+        let pipeline = gst::parse::launch(&format!(
+            "filesrc location=\"{}\" ! qtdemux name=demux \
+             demux.audio_0 ! queue ! decodebin ! audioconvert \
+             ! audio/x-raw,format=F32LE,channels=1 ! appsink name=audio sync=false",
+            video.display()
+        ))?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| eyre::eyre!("not a pipeline"))?;
+        let sink = element(&pipeline, "audio")?
+            .downcast::<gst_app::AppSink>()
+            .map_err(|_| eyre::eyre!("not an appsink"))?;
+        pipeline.set_state(gst::State::Playing)?;
+        let mut levels = Vec::new();
+        // A file cut off inside a fragment ends with an error rather than an end of stream.
+        while let Ok(sample) = sink.pull_sample() {
+            let Some(buffer) = sample.buffer() else {
+                continue;
+            };
+            let map = buffer.map_readable()?;
+            let samples: Vec<f64> = map
+                .as_slice()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|bytes| f64::from(f32::from_le_bytes(*bytes)))
+                .collect();
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "a buffer holds far fewer samples than f64 counts exactly"
+            )]
+            let level = (samples.iter().map(|sample| sample * sample).sum::<f64>()
+                / samples.len().max(1) as f64)
+                .sqrt();
+            levels.extend(
+                buffer
+                    .pts()
+                    .map(|at| (Duration::from_nanos(at.nseconds()), level)),
+            );
+        }
+        pipeline.set_state(gst::State::Null)?;
+        Ok(levels)
     }
 
     /// A microphone whose thread is stuck, as a stalled `pulsesrc` is in its read, does not hold
