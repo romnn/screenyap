@@ -5,7 +5,8 @@ use std::time::Duration;
 use color_eyre::eyre::{self, WrapErr as _};
 use reqwest::multipart::{Form, Part};
 
-use super::audio::{Speech, wav};
+use super::audio::wav;
+use super::heard::Slice;
 use super::{Hints, Segment};
 
 /// How long connecting may take.
@@ -114,7 +115,7 @@ impl Endpoint {
         format!("{} at {}", self.model, self.base_url)
     }
 
-    /// Transcribes `speech` in one request, asked with `hints`, and returns its segments on the
+    /// Transcribes `slice` in one request, asked with `hints`, and returns its segments on the
     /// video's timeline.
     ///
     /// # Errors
@@ -122,9 +123,10 @@ impl Endpoint {
     /// Returns an [`EndpointError`] when the endpoint did not transcribe.
     pub async fn transcribe(
         &self,
-        speech: &Speech,
+        slice: &Slice,
         hints: &Hints,
     ) -> Result<Vec<Segment>, EndpointError> {
+        let speech = slice.speech();
         let response = self.request(&speech.samples, hints).await?;
         match response.segments.filter(|found| !found.is_empty()) {
             Some(found) => Ok(found
@@ -204,6 +206,8 @@ mod tests {
     use std::net::TcpListener;
 
     use super::*;
+    use crate::transcribe::audio::Speech;
+    use crate::transcribe::heard::{self, Detected};
 
     /// Serves one connection on a free local port, answering with `response` once the client
     /// has sent something, and returns the port.
@@ -329,17 +333,21 @@ mod tests {
 
     #[tokio::test]
     async fn text_without_segments_is_an_error_but_silence_is_not() {
-        let speech = Speech {
-            samples: silence(),
-            offset: Duration::ZERO,
-        };
+        let slices = heard::slices(vec![Detected {
+            piece: Speech {
+                samples: silence(),
+                offset: Duration::ZERO,
+            },
+            speech: None,
+        }]);
+        let slice = &slices[0];
         let port = serve_once(
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 22\r\n\r\n{\"text\":\"hello there\"}",
         );
         let endpoint =
             Endpoint::new(&format!("http://127.0.0.1:{port}/v1"), "whisper-1", None).unwrap();
         let err = endpoint
-            .transcribe(&speech, &Hints::default())
+            .transcribe(slice, &Hints::default())
             .await
             .err()
             .unwrap();
@@ -351,7 +359,7 @@ mod tests {
         let endpoint =
             Endpoint::new(&format!("http://127.0.0.1:{port}/v1"), "whisper-1", None).unwrap();
         let err = endpoint
-            .transcribe(&speech, &Hints::default())
+            .transcribe(slice, &Hints::default())
             .await
             .err()
             .unwrap();
@@ -361,10 +369,7 @@ mod tests {
         let endpoint =
             Endpoint::new(&format!("http://127.0.0.1:{port}/v1"), "whisper-1", None).unwrap();
         assert_eq!(
-            endpoint
-                .transcribe(&speech, &Hints::default())
-                .await
-                .unwrap(),
+            endpoint.transcribe(slice, &Hints::default()).await.unwrap(),
             Vec::new()
         );
     }

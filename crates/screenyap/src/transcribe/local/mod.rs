@@ -139,7 +139,7 @@ fn transcribe_blocking(slices: &[Slice], model: &Path, hints: &Hints) -> eyre::R
 }
 
 /// Sends whisper.cpp's log, a line for each stretch of speech it finds among others, to
-/// screenyap's log at the trace level instead of the daemon's standard error.
+/// screenyap's log instead of the daemon's standard error.
 fn route_whisper_log() {
     static ROUTED: Once = Once::new();
     ROUTED.call_once(|| {
@@ -154,13 +154,14 @@ fn route_whisper_log() {
     });
 }
 
-/// whisper.cpp's log callback.
+/// whisper.cpp's log callback: its errors are warnings in screenyap's log, everything else is
+/// traced.
 #[expect(
     unsafe_code,
     reason = "a C callback reads the C string whisper.cpp passes it"
 )]
 unsafe extern "C" fn log(
-    _level: whisper_rs_sys::ggml_log_level,
+    level: whisper_rs_sys::ggml_log_level,
     text: *const c_char,
     _user_data: *mut c_void,
 ) {
@@ -169,7 +170,12 @@ unsafe extern "C" fn log(
     }
     // SAFETY: whisper.cpp passes a nul-terminated string that lives for the call.
     let text = unsafe { CStr::from_ptr(text) }.to_string_lossy();
-    tracing::trace!(target: "whisper.cpp", "{}", text.trim_end());
+    let text = text.trim_end();
+    if level == whisper_rs_sys::ggml_log_level_GGML_LOG_LEVEL_ERROR {
+        tracing::warn!(target: "whisper.cpp", "{text}");
+    } else {
+        tracing::trace!(target: "whisper.cpp", "{text}");
+    }
 }
 
 /// Where downloaded models are kept, in screenyap's cache.

@@ -227,11 +227,7 @@ impl Transcriber {
     ) -> Result<Vec<Segment>, endpoint::EndpointError> {
         let mut segments = Vec::new();
         for slice in slices {
-            segments.extend(
-                self.endpoint
-                    .transcribe(slice.speech(), &self.hints)
-                    .await?,
-            );
+            segments.extend(self.endpoint.transcribe(slice, &self.hints).await?);
         }
         Ok(segments)
     }
@@ -322,19 +318,26 @@ mod tests {
         assert_eq!(Hints::default().prompt(0), None);
     }
 
-    /// An endpoint that fails once is asked again, and its second answer is the transcript.
+    /// An attempt that fails after an earlier slice was transcribed sends every slice again,
+    /// and only the new attempt's segments are kept, each at its slice's time.
     #[tokio::test]
     async fn a_failing_endpoint_is_asked_again() {
-        let body = r#"{"text":"hi","segments":[{"start":0.02,"end":0.08,"text":"hi"}]}"#;
-        let ok = format!(
-            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\
-             Content-Length: {}\r\n\r\n{body}",
-            body.len()
-        );
+        let ok = |text: &str| {
+            let body = format!(
+                r#"{{"text":"{text}","segments":[{{"start":0.02,"end":0.08,"text":"{text}"}}]}}"#
+            );
+            format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
         let port = serve(vec![
+            ok("lost"),
             "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
                 .to_owned(),
-            ok,
+            ok("first"),
+            ok("second"),
         ]);
         let transcriber = Transcriber {
             endpoint: Endpoint::new(&format!("http://127.0.0.1:{port}/v1"), "whisper-1", None)
@@ -342,26 +345,28 @@ mod tests {
             local_model: String::new(),
             hints: Hints::default(),
         };
-        let speech = Speech {
-            samples: vec![0.0; 1600],
-            offset: Duration::from_secs(10),
+        // Two pieces on either side of a gap in the capture's audio.
+        let piece = |offset| heard::Detected {
+            piece: Speech {
+                samples: vec![0.0; 1600],
+                offset: Duration::from_secs(offset),
+            },
+            speech: None,
         };
 
         let segments = transcriber
-            .at_endpoint(&heard::slices(vec![heard::Detected {
-                piece: speech,
-                speech: None,
-            }]))
+            .at_endpoint(&heard::slices(vec![piece(10), piece(40)]))
             .await
             .unwrap();
 
+        let segment = |at: u64, text: &str| Segment {
+            start: Duration::from_millis(at + 20),
+            end: Duration::from_millis(at + 80),
+            text: text.to_owned(),
+        };
         assert_eq!(
             segments,
-            [Segment {
-                start: Duration::from_millis(10_020),
-                end: Duration::from_millis(10_080),
-                text: "hi".to_owned(),
-            }]
+            [segment(10_000, "first"), segment(40_000, "second")]
         );
     }
 }
