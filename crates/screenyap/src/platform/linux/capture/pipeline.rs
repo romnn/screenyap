@@ -906,17 +906,29 @@ mod tests {
                 piece.samples.get(from..to)
             })
             .ok_or_eyre("the audio does not cover the first two seconds")?;
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "a second of samples is far below f64's exact integer range"
-        )]
-        let level = (tone
-            .iter()
-            .map(|sample| f64::from(sample * sample))
-            .sum::<f64>()
-            / tone.len() as f64)
-            .sqrt();
-        assert!(level > 0.1, "the microphone's tone is at {level}");
+        // Every tenth of a second carries it, so a microphone that drops out cannot hide behind
+        // a moment of tone.
+        let tenth = sample_at(Duration::from_millis(100)).ok_or_eyre("no sample rate")?;
+        let levels: Vec<f64> = tone
+            .chunks(tenth)
+            .map(|chunk| {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "a tenth of a second of samples is far below f64's exact integers"
+                )]
+                let count = chunk.len() as f64;
+                (chunk
+                    .iter()
+                    .map(|sample| f64::from(sample * sample))
+                    .sum::<f64>()
+                    / count)
+                    .sqrt()
+            })
+            .collect();
+        assert!(
+            levels.iter().all(|level| *level > 0.1),
+            "the microphone's tone is at {levels:?}"
+        );
         Ok(())
     }
 
