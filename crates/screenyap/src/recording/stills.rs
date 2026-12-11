@@ -33,20 +33,22 @@ const CHANNEL_TOLERANCE: u8 = 56;
 const REQUIRED_SHARE: f64 = 0.6;
 
 /// Whether `frame` shows each stroke of a drawing, given as points along it in the frame's
-/// pixels: ink at most of every stroke's points inside the frame.
+/// pixels, the last one finished last: ink at most of every stroke's points inside the frame.
 ///
 /// Each stroke counts on its own, so the earlier strokes of a gesture cannot make up for its
 /// last one, which can reach the capture a frame later.
-/// A stroke wholly outside the frame, from a drawing that crosses the edge of a cropped
-/// recording, does not count either way.
+/// An earlier stroke wholly outside the frame, from a gesture that crosses the edge of a cropped
+/// recording, does not count either way, but the last one must show.
 #[must_use]
 fn shows_strokes(frame: &Frame, strokes: &[Vec<Point>], ink: Rgb) -> bool {
-    let mut shown = strokes
-        .iter()
-        .filter(|samples| samples.iter().any(|sample| inside(frame, *sample)))
-        .map(|samples| shows_ink(frame, samples, ink))
-        .peekable();
-    shown.peek().is_some() && shown.all(|shown| shown)
+    let Some((last, earlier)) = strokes.split_last() else {
+        return false;
+    };
+    shows_ink(frame, last, ink)
+        && earlier
+            .iter()
+            .filter(|samples| samples.iter().any(|sample| inside(frame, *sample)))
+            .all(|samples| shows_ink(frame, samples, ink))
 }
 
 /// Whether `point` lies in `frame`.
@@ -290,10 +292,6 @@ pub async fn find_frame(
             changed = frames.changed() => capture_finished = changed.is_err(),
         }
     }
-    tracing::warn!(
-        ?finished,
-        "no captured frame showed the drawing, so its moment has no still"
-    );
     None
 }
 
@@ -404,8 +402,8 @@ mod tests {
     }
 
     /// A gesture shows only once each of its strokes does, so its earlier strokes cannot make
-    /// up for a last one the capture does not show yet; a stroke outside the frame does not
-    /// count.
+    /// up for a last one the capture does not show yet; an earlier stroke outside the frame does
+    /// not count, but the last one must show.
     #[test]
     fn a_gesture_shows_once_each_of_its_strokes_does() {
         let frame = frame_with_line(64, 32);
@@ -419,13 +417,17 @@ mod tests {
         };
         let outside = vec![Point { x: 500.0, y: 10.0 }];
         assert!(shows_strokes(&frame, &[row(10.0), row(10.0)], INK));
+        // The last stroke, or an earlier one, missing
         assert!(!shows_strokes(
             &frame,
             &[row(10.0), row(10.0), row(25.0)],
             INK
         ));
-        assert!(shows_strokes(&frame, &[row(10.0), outside.clone()], INK));
-        assert!(!shows_strokes(&frame, &[outside], INK));
+        assert!(!shows_strokes(&frame, &[row(25.0), row(10.0)], INK));
+        // An earlier stroke outside the frame does not count, but the last one must show
+        assert!(shows_strokes(&frame, &[outside.clone(), row(10.0)], INK));
+        assert!(!shows_strokes(&frame, &[row(10.0), outside], INK));
+        assert!(!shows_strokes(&frame, &[], INK));
     }
 
     /// The frame with the line through row 10, captured at `at`.

@@ -83,10 +83,8 @@ struct OpenDrawing {
     shape: Shape,
     started: Duration,
     finished: Duration,
-    /// The bounds as fractions of the frame.
+    /// The bounds as fractions of the frame, so without what lies outside the recording.
     bounds: Rect,
-    /// The bounds in desktop units, without what lies outside the recording.
-    area: Rect,
     /// Points along each stroke, in video pixels.
     strokes: Vec<Vec<Point>>,
     /// Finds a frame that shows every stroke, which only closing the drawing saves, so the
@@ -95,22 +93,38 @@ struct OpenDrawing {
 }
 
 impl OpenDrawing {
-    /// Whether a drawing of `shape` over `area`, started at `started`, continues this one: a pen
-    /// stroke begun soon after this pen drawing's last stroke, and near it, with none of the
+    /// Whether a drawing of `shape` over `bounds`, started at `started`, continues this one: a
+    /// pen stroke begun soon after this pen drawing's last stroke, and near it, with none of the
     /// `cuts` between them.
     ///
-    /// Near is within the drawing's larger side of it, so the strokes of an icon or the lines of
-    /// a sketch join, while a rectangle, which frames one target on purpose, never does.
+    /// Near is within the drawing's larger side of it, measured on the part of the desktop the
+    /// video shows, the `source`, so ink beyond a recorded window does not widen the reach.
+    /// The strokes of an icon or the lines of a sketch join, while a rectangle, which frames one
+    /// target on purpose, never does.
     /// A cut can join two strokes in the video that were drawn a minute and a page apart.
-    fn continues(&self, shape: Shape, area: &Rect, started: Duration, cuts: &[Duration]) -> bool {
-        let reach = self.area.width.max(self.area.height);
+    fn continues(
+        &self,
+        shape: Shape,
+        bounds: &Rect,
+        started: Duration,
+        cuts: &[Duration],
+        source: &Rect,
+    ) -> bool {
+        let on_desktop = |bounds: &Rect| Rect {
+            x: bounds.x * source.width,
+            y: bounds.y * source.height,
+            width: bounds.width * source.width,
+            height: bounds.height * source.height,
+        };
+        let area = on_desktop(&self.bounds);
+        let reach = area.width.max(area.height);
         self.shape == Shape::Pen
             && shape == Shape::Pen
             && started.saturating_sub(self.finished) <= GESTURE_PAUSE
             && !cuts
                 .iter()
                 .any(|cut| (self.finished..=started).contains(cut))
-            && self.area.grown(reach).touches(area)
+            && area.grown(reach).touches(&on_desktop(bounds))
     }
 
     /// Closes the drawing as the take's `number`th: no stroke joins it any more, and the frame
@@ -126,7 +140,14 @@ impl OpenDrawing {
             let frame = search.await.unwrap_or_else(|err| {
                 tracing::warn!(?err, "the still image search failed");
                 None
-            })?;
+            });
+            let Some(frame) = frame else {
+                tracing::warn!(
+                    finished = ?drawing.finished,
+                    "no captured frame showed the drawing, so its moment has no still"
+                );
+                return None;
+            };
             stills::save_still(frame, &drawing, frames_dir).await
         });
         PendingDrawing {
@@ -288,39 +309,33 @@ impl ActiveRecording {
             .iter()
             .map(|&sample| mapping.to_video(sample))
             .collect();
-        // The part of the drawing the video shows, in desktop units, so ink beyond a recorded
-        // window does not widen the drawing's reach.
-        let area = Rect {
-            x: bounds.x * mapping.source.width,
-            y: bounds.y * mapping.source.height,
-            width: bounds.width * mapping.source.width,
-            height: bounds.height * mapping.source.height,
-        };
         tracing::info!(
             shape = drawing.shape.as_str(),
             ?finished,
             "drawing finished"
         );
-        let joins = self
-            .open
-            .as_ref()
-            .is_some_and(|open| open.continues(drawing.shape, &area, started, &self.cuts.borrow()));
+        let joins = self.open.as_ref().is_some_and(|open| {
+            open.continues(
+                drawing.shape,
+                &bounds,
+                started,
+                &self.cuts.borrow(),
+                &mapping.source,
+            )
+        });
         let open = match self.open.take() {
             Some(mut open) if joins => {
                 // The search for the gesture so far has saved nothing, and nothing will.
                 open.frame.abort();
                 open.finished = finished;
                 open.bounds = open.bounds.union(&bounds);
-                open.area = open.area.union(&area);
                 open.strokes.push(samples);
                 open.frame = self.find_frame(&open.strokes, finished);
                 open
             }
             previous => {
                 if let Some(previous) = previous {
-                    let number = self.drawings.len() + 1;
-                    let closed = previous.close(number, self.folder.join(FRAMES_DIR));
-                    self.drawings.push(closed);
+                    self.close(previous);
                 }
                 let strokes = vec![samples];
                 OpenDrawing {
@@ -328,13 +343,23 @@ impl ActiveRecording {
                     started,
                     finished,
                     bounds,
-                    area,
                     frame: self.find_frame(&strokes, finished),
                     strokes,
                 }
             }
         };
-        self.open = Some(open);
+        // Nothing joins a rectangle, so its still need not wait.
+        match open.shape {
+            Shape::Pen => self.open = Some(open),
+            Shape::Rectangle => self.close(open),
+        }
+    }
+
+    /// Closes `drawing` as the take's next one.
+    fn close(&mut self, drawing: OpenDrawing) {
+        let number = self.drawings.len() + 1;
+        let closed = drawing.close(number, self.folder.join(FRAMES_DIR));
+        self.drawings.push(closed);
     }
 
     /// Starts looking for a frame that shows `strokes`, finished at `finished`.
@@ -625,22 +650,24 @@ fn remove_empty_folder(folder: &Path) {
 mod tests {
     use super::*;
 
-    /// A pen drawing finished at 10 s, along a 100 px line without height.
+    /// The part of the desktop the video shows in these tests.
+    const SOURCE: Rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 1000.0,
+        height: 1000.0,
+    };
+
+    /// A pen drawing finished at 10 s, along a 100 px line without height at (100, 100).
     fn pen_line() -> OpenDrawing {
         OpenDrawing {
             shape: Shape::Pen,
             started: Duration::from_secs(9),
             finished: Duration::from_secs(10),
             bounds: Rect {
-                x: 0.0,
-                y: 0.0,
+                x: 0.1,
+                y: 0.1,
                 width: 0.1,
-                height: 0.0,
-            },
-            area: Rect {
-                x: 100.0,
-                y: 100.0,
-                width: 100.0,
                 height: 0.0,
             },
             strokes: Vec::new(),
@@ -648,11 +675,12 @@ mod tests {
         }
     }
 
-    fn area(x: f64, y: f64) -> Rect {
+    /// The bounds of a 50 px line without height at (`x`, `y`).
+    fn line_at(x: f64, y: f64) -> Rect {
         Rect {
-            x,
-            y,
-            width: 50.0,
+            x: x / 1000.0,
+            y: y / 1000.0,
+            width: 0.05,
             height: 0.0,
         }
     }
@@ -663,29 +691,39 @@ mod tests {
     async fn a_stroke_soon_after_and_near_a_pen_drawing_continues_it() {
         let line = pen_line();
         let soon = Duration::from_millis(11_400);
+        let continues = |bounds, started, cuts: &[Duration]| {
+            line.continues(Shape::Pen, &bounds, started, cuts, &SOURCE)
+        };
         // The next row, 60 px below a line without height
-        assert!(line.continues(Shape::Pen, &area(100.0, 160.0), soon, &[]));
+        assert!(continues(line_at(100.0, 160.0), soon, &[]));
         // Touching the edge of its reach
-        assert!(line.continues(Shape::Pen, &area(300.0, 100.0), soon, &[]));
+        assert!(continues(line_at(300.0, 100.0), soon, &[]));
         // Too late
-        let late = Duration::from_millis(11_600);
-        assert!(!line.continues(Shape::Pen, &area(100.0, 160.0), late, &[]));
+        assert!(!continues(
+            line_at(100.0, 160.0),
+            Duration::from_millis(11_600),
+            &[]
+        ));
         // Too far
-        assert!(!line.continues(Shape::Pen, &area(301.0, 100.0), soon, &[]));
+        assert!(!continues(line_at(301.0, 100.0), soon, &[]));
         // Hidden in between, so the strokes may be a minute and a page apart
-        let cut = [Duration::from_millis(10_500)];
-        assert!(!line.continues(Shape::Pen, &area(100.0, 160.0), soon, &cut));
+        assert!(!continues(
+            line_at(100.0, 160.0),
+            soon,
+            &[Duration::from_millis(10_500)]
+        ));
     }
 
     /// A rectangle frames one target on purpose, so it never joins a drawing and none joins it.
     #[tokio::test]
     async fn rectangles_stay_drawings_of_their_own() {
         let soon = Duration::from_millis(10_500);
-        assert!(!pen_line().continues(Shape::Rectangle, &area(100.0, 120.0), soon, &[]));
+        let near = line_at(100.0, 120.0);
+        assert!(!pen_line().continues(Shape::Rectangle, &near, soon, &[], &SOURCE));
         let rectangle = OpenDrawing {
             shape: Shape::Rectangle,
             ..pen_line()
         };
-        assert!(!rectangle.continues(Shape::Pen, &area(100.0, 120.0), soon, &[]));
+        assert!(!rectangle.continues(Shape::Pen, &near, soon, &[], &SOURCE));
     }
 }
