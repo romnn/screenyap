@@ -172,9 +172,9 @@ unsafe extern "C" fn log(
     let text = unsafe { CStr::from_ptr(text) }.to_string_lossy();
     let text = text.trim_end();
     if level == whisper_rs_sys::ggml_log_level_GGML_LOG_LEVEL_ERROR {
-        tracing::warn!(target: "whisper.cpp", "{text}");
+        tracing::warn!("whisper.cpp: {text}");
     } else {
-        tracing::trace!(target: "whisper.cpp", "{text}");
+        tracing::trace!("whisper.cpp: {text}");
     }
 }
 
