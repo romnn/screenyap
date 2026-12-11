@@ -1,7 +1,8 @@
 //! Writes `recording.arec`, an [AREC 1.4] document of the recording profile.
 //!
 //! The document is the agent's entry point: it says what the folder holds, how to read it, what
-//! was not captured, one key moment per drawing, and the transcript.
+//! was not captured, one key moment per drawing, the pen strokes of one gesture counting as one,
+//! and the transcript.
 //! Every time in it is a position in `recording.mp4`.
 //!
 //! [AREC 1.4]: https://arecformat.org/spec
@@ -89,10 +90,12 @@ pub enum Source {
     },
 }
 
-/// One finished drawing, placed on the video.
+/// One finished drawing, placed on the video: a rectangle, or the pen strokes of one gesture.
 #[derive(Clone, Debug)]
 pub struct DrawMoment {
     pub shape: Shape,
+    /// How many strokes it took, one for a rectangle.
+    pub strokes: usize,
     pub started: Duration,
     pub finished: Duration,
     /// The still image showing the drawing, if a captured frame showed it.
@@ -101,6 +104,24 @@ pub struct DrawMoment {
     pub strip: Option<Strip>,
     /// The drawing's bounds as fractions of the frame.
     pub bounds: Rect,
+}
+
+impl DrawMoment {
+    /// What was drawn, such as "pen stroke" or "3 pen strokes".
+    fn what(&self) -> String {
+        match self.strokes {
+            1 => self.shape.noun().to_owned(),
+            strokes => format!("{strokes} {}s", self.shape.noun()),
+        }
+    }
+
+    /// What was drawn, with an article for one stroke: "a pen stroke" or "3 pen strokes".
+    fn drawn(&self) -> String {
+        match self.strokes {
+            1 => format!("a {}", self.shape.noun()),
+            _ => self.what(),
+        }
+    }
 }
 
 /// A press of a pointer button that reached the apps, placed on the video.
@@ -343,7 +364,7 @@ impl Recording {
                 ## Evidence boundaries
 
                 Resolve relative paths against this document's directory.
-                A moment whose `source` is `draw` is a drawing the speaker made on purpose, with a pen stroke or a rectangle, to point at something on screen.
+                A moment whose `source` is `draw` is a drawing the speaker made on purpose, with a pen stroke or a rectangle, to point at something on screen; pen strokes drawn one soon after another near each other, such as an icon or an arrow, are one drawing, whose `started_ms` is its first stroke's start and `t_ms` its last stroke's end.
                 A moment whose `source` is `click` is a press of a mouse button that reached the apps, also marked in the transcript; what it did shows in the frames just after `t_ms`. `x` and `y` give where it was as fractions of the frame, read just after the press where `approximate` is true, so the pointer may have moved on.
                 A moment's frame is the first frame captured after the drawing was finished in which the drawing's color shows along most of its path; it is a candidate, so check that it shows the drawing.
                 A moment's crop (`crop_url`) is its frame's region around the drawing at full resolution, the drawing with half its size added on each side; open it first, since the whole frame (`frame_url`) can hold other drawings still on screen and marks of the page's own, and use the whole frame where a moment has no crop.
@@ -481,7 +502,7 @@ impl Recording {
             document.write_fmt(format_args!(
                 "### {}, {}\n\n- Caption: {}\n",
                 clock(moment.finished),
-                moment.shape.noun(),
+                moment.what(),
                 json.caption
             ));
             match &moment.still {
@@ -577,10 +598,7 @@ impl Recording {
     /// Quotes what was said while a drawing was made, or says that nothing was.
     fn caption(&self, moment: &DrawMoment) -> String {
         let TranscriptOutcome::Transcribed(transcript) = &self.transcript else {
-            return format!(
-                "Drew a {}; no transcript is available.",
-                moment.shape.noun()
-            );
+            return format!("Drew {}; no transcript is available.", moment.drawn());
         };
         let window = moment.started.saturating_sub(SPEECH_MARGIN)..moment.finished + SPEECH_MARGIN;
         let said: Vec<String> = transcript
@@ -589,14 +607,11 @@ impl Recording {
             .filter_map(|segment| excerpt(segment, &window))
             .collect();
         if said.is_empty() {
-            format!(
-                "Drew a {}; nothing was said at the time.",
-                moment.shape.noun()
-            )
+            format!("Drew {}; nothing was said at the time.", moment.drawn())
         } else {
             format!(
-                "Drew a {} while saying: \"{}\"",
-                moment.shape.noun(),
+                "Drew {} while saying: \"{}\"",
+                moment.drawn(),
                 said.join(" ")
             )
         }
@@ -677,6 +692,7 @@ mod tests {
                 moments: vec![
                     DrawMoment {
                         shape: Shape::Rectangle,
+                        strokes: 1,
                         started: Duration::from_millis(8_120),
                         finished: Duration::from_millis(8_410),
                         still: Some(Still {
@@ -694,6 +710,7 @@ mod tests {
                     },
                     DrawMoment {
                         shape: Shape::Pen,
+                        strokes: 1,
                         started: Duration::from_secs(20),
                         finished: Duration::from_secs(21),
                         still: None,
@@ -827,6 +844,18 @@ mod tests {
             "Drew a pen stroke while saying: \"… transition here, there is a whole layout shift.\""
         ));
         assert!(document.contains(sentence));
+    }
+
+    /// A gesture of several pen strokes is one moment that says how many strokes it took.
+    #[test]
+    fn a_gesture_says_how_many_strokes_it_took() {
+        let mut recording = recording(transcribed());
+        let drawings = moments(&mut recording);
+        drawings[1].strokes = 3;
+        let document = recording.render();
+
+        assert!(document.contains(", 3 pen strokes\n"), "{document}");
+        assert!(document.contains("Drew 3 pen strokes; nothing was said at the time."));
     }
 
     /// A transcript line that a frame of speech belongs to links it, and the gaps say that
