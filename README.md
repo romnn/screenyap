@@ -81,7 +81,7 @@ With an NVIDIA GPU and its driver, screenyap encodes the video on the GPU, so a 
 <summary><strong>Building from source</strong>, with the packages the build needs<br /></summary>
 <br />
 
-It needs Rust 1.95 or newer, CMake and Clang, and on Linux GStreamer's development packages.
+It needs Rust 1.96 or newer, CMake and Clang, and on Linux GStreamer's development packages.
 On Debian and Ubuntu, besides the packages above:
 
 ```bash

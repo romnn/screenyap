@@ -133,6 +133,8 @@ pub async fn run(options: Options) -> eyre::Result<()> {
     if let Some(task) = saving {
         finish_saving(task).await?;
     }
+    // Closing the queue lets the delivery task finish once it has delivered what is queued.
+    // ast-grep-ignore: no-explicit-drop
     drop(deliveries);
     delivery.await?;
     outcome

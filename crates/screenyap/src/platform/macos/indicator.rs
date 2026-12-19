@@ -41,12 +41,12 @@ pub fn show(main: MainThreadMarker, take: TakeId, stops: mpsc::UnboundedSender<T
     button.setToolTip(Some(ns_string!("Stop the screenyap recording")));
     let click = StopClick::new(main, take, stops);
     let target: &AnyObject = &click;
+    // SAFETY: the target is a `StopClick`, which answers `stop:`, and `SHOWN` keeps it alive as
+    // long as the button shows.
     #[expect(
         unsafe_code,
         reason = "AppKit's target and action setters are raw messages objc2 marks unsafe"
     )]
-    // SAFETY: the target is a `StopClick`, which answers `stop:`, and `SHOWN` keeps it alive as
-    // long as the button shows.
     unsafe {
         button.setTarget(Some(target));
         button.setAction(Some(sel!(stop:)));

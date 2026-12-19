@@ -284,11 +284,11 @@ mod tests {
 
     #[test]
     fn parses_a_drawing_from_the_extension() {
-        let drawing = parse_drawing(
-            r#"{"shape":"rectangle","started_us":1000,"finished_us":2500,
-                "bounds":{"x":10,"y":20,"width":300,"height":40},
-                "samples":[{"x":10,"y":20},{"x":310,"y":60}]}"#,
-        )
+        let drawing = parse_drawing(indoc::indoc! {r#"
+            {"shape":"rectangle","started_us":1000,"finished_us":2500,
+             "bounds":{"x":10,"y":20,"width":300,"height":40},
+             "samples":[{"x":10,"y":20},{"x":310,"y":60}]}
+        "#})
         .unwrap();
         assert_eq!(drawing.shape, Shape::Rectangle);
         // The bounds are the visible ink, the ink's width around the geometry.

@@ -26,7 +26,7 @@ Everything runs through [Task](https://taskfile.dev) (`taskfile.yaml`); run a `t
 | `task check` | type-check the host target |
 | `task test` | unit tests (nextest, `default` profile) |
 | `task test:integration` | end-to-end tests that record a real desktop session |
-| `task lint:fc` | the lint gate: clippy on Linux and macOS targets |
+| `task lint:fc` | the lint gate: clippy on Linux and macOS targets, then ast-grep |
 | `task format` | `cargo fmt --all` |
 | `task typos` | spellcheck |
 | `task package` | build the release binary for this machine and pack it into `dist/` |

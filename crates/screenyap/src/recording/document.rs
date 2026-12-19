@@ -313,9 +313,10 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("screenyap-claim-{}", std::process::id()));
         std::fs::create_dir_all(&folder)?;
         std::fs::write(folder.join(arec::VIDEO_FILE), "")?;
-        let held = Claim::take(&folder)?;
-        assert!(Claim::take(&folder).is_err());
-        drop(held);
+        {
+            let _held = Claim::take(&folder)?;
+            assert!(Claim::take(&folder).is_err());
+        }
         Claim::take(&folder)?;
         std::fs::remove_dir_all(&folder)?;
         Ok(())
