@@ -11,6 +11,11 @@ import {Stroke} from './stroke.js';
 
 const PRIMARY_BUTTON = 1;
 const SECONDARY_BUTTON = 3;
+const BUTTONS_MASK = Clutter.ModifierType.BUTTON1_MASK | Clutter.ModifierType.BUTTON2_MASK |
+    Clutter.ModifierType.BUTTON3_MASK;
+
+// How often the layer looks whether a drag that belongs to an app has ended, in milliseconds.
+const BUTTONS_UP_POLL_MS = 16;
 
 export class Overlay {
     // Shows the drawing layer, and the recording pill for a recording of `area` if it holds one.
@@ -22,6 +27,7 @@ export class Overlay {
         this._active = null;
         this._erasingFrom = null;
         this._grab = null;
+        this._buttonsUpWait = 0;
 
         this._layer = new Clutter.Actor({reactive: false});
         this._fitStage();
@@ -39,7 +45,7 @@ export class Overlay {
         if (tool) {
             // Stay above chrome added since the recording began, such as a notification.
             Main.layoutManager.uiGroup.set_child_above_sibling(this._layer, null);
-            this._setReactive(true);
+            this._takePointerWhenButtonsUp();
         } else if (!this._active && !this._erasingFrom) {
             // A drag in progress keeps the pointer until its button is released.
             this._setReactive(false);
@@ -70,6 +76,8 @@ export class Overlay {
     }
 
     destroy() {
+        if (this._buttonsUpWait)
+            GLib.source_remove(this._buttonsUpWait);
         this._pill.destroy();
         this._setReactive(false);
         Main.layoutManager.disconnect(this._monitorsChangedId);
@@ -79,6 +87,27 @@ export class Overlay {
     _fitStage() {
         this._layer.set_position(0, 0);
         this._layer.set_size(global.stage.width, global.stage.height);
+    }
+
+    // A drag that began in an app before the chord stays the app's, so with a button held the
+    // layer takes the pointer only once every button is up.
+    // Mutter hands that drag's events to the app without the shell seeing them, so the layer
+    // reads the buttons' state until they are up.
+    _takePointerWhenButtonsUp() {
+        if (this._layer.reactive || this._buttonsUpWait)
+            return;
+        if (!buttonsDown()) {
+            this._setReactive(true);
+            return;
+        }
+        this._buttonsUpWait = GLib.timeout_add(GLib.PRIORITY_DEFAULT, BUTTONS_UP_POLL_MS, () => {
+            if (buttonsDown())
+                return GLib.SOURCE_CONTINUE;
+            this._buttonsUpWait = 0;
+            if (this._tool)
+                this._setReactive(true);
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     _setReactive(reactive) {
@@ -176,4 +205,9 @@ export class Overlay {
             stroke.actor.destroy();
         this._strokes = [];
     }
+}
+
+function buttonsDown() {
+    const [, , mods] = global.get_pointer();
+    return (mods & BUTTONS_MASK) !== 0;
 }
