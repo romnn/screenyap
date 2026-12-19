@@ -15,8 +15,9 @@ const SAMPLE_COUNT = 24;
 // A drawing is painted in square tiles of this many logical pixels, on a grid fixed to the
 // stage.
 // An St.DrawingArea re-rasterizes all of itself on every repaint, so a motion repaints only the
-// tiles its new segment touches, and the work per motion does not grow with the drawing.
-const TILE_SIZE = 128;
+// tiles its new segment touches, and its work grows only with what was drawn in those tiles.
+// Each tile keeps a bitmap and a texture as long as the drawing, so a dot costs a whole tile.
+const TILE_SIZE = 64;
 
 // The dark halo under the ink keeps it readable on light and dark backgrounds alike.
 const HALO_ALPHA = 0.45;
@@ -34,6 +35,10 @@ export class Stroke {
     }
 
     extend(point) {
+        // A release where the last motion ended changes nothing.
+        const [lastX, lastY] = this.points.at(-1);
+        if (point[0] === lastX && point[1] === lastY)
+            return;
         if (this.shape === 'rectangle') {
             this.points[1] = point;
             // Every edge moves, so the tiles under the old outline are drawn afresh.
@@ -166,11 +171,14 @@ class Tile {
         cr.setLineCap(Cairo.LineCap.ROUND);
         cr.setLineJoin(Cairo.LineJoin.ROUND);
         cr.translate(-this.column * TILE_SIZE, -this.row * TILE_SIZE);
-        // Each segment is its own round-capped line, which together cover what one round-joined
-        // line through the points covers; a single point is a zero-length line, drawn as a dot.
-        for (const [[x0, y0], [x1, y1]] of this.segments) {
-            cr.moveTo(x0, y0);
-            cr.lineTo(x1, y1);
+        // Segments that continue one another are joined into one line, and a segment that
+        // starts elsewhere starts a new one; a single point is a zero-length line, drawn as a dot.
+        let end = null;
+        for (const [start, next] of this.segments) {
+            if (start !== end)
+                cr.moveTo(...start);
+            cr.lineTo(...next);
+            end = next;
         }
         // One stroke fills the union of all the lines, so overlaps are no darker.
         const {color: [red, green, blue], width} = this._style;
