@@ -81,7 +81,7 @@ impl Hints {
         if let Some(language) = language {
             eyre::ensure!(
                 language.len() == 2 && language.chars().all(|letter| letter.is_ascii_lowercase()),
-                "transcription.language is {language:?}; it needs a two-letter code such as \"en\""
+                r#"transcription.language is {language:?}; it needs a two-letter code such as "en""#
             );
         }
         Ok(Self {
@@ -327,6 +327,8 @@ mod tests {
                 r#"{{"text":"{text}","segments":[{{"start":0.02,"end":0.08,"text":"{text}"}}]}}"#
             );
             format!(
+                // HTTP ends its lines with CRLF, which indoc cannot write.
+                // ast-grep-ignore: rust-multiline-string-needs-indoc
                 "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\
                  Content-Length: {}\r\n\r\n{body}",
                 body.len()
@@ -334,6 +336,8 @@ mod tests {
         };
         let port = serve(vec![
             ok("lost"),
+            // HTTP ends its lines with CRLF, which indoc cannot write.
+            // ast-grep-ignore: rust-multiline-string-needs-indoc
             "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
                 .to_owned(),
             ok("first"),

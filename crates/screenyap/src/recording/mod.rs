@@ -486,6 +486,8 @@ impl SavingRecording {
         let cut_positions = cuts.borrow().clone();
         let stopped = async move {
             let summary = capture.stop().await;
+            // Closing the cuts tells the still searches that the capture is finished.
+            // ast-grep-ignore: no-explicit-drop
             drop(cuts);
             summary
         };

@@ -189,25 +189,28 @@ fn start(context: *mut Tap) -> eyre::Result<CFRetained<CFMachPort>> {
     Ok(port)
 }
 
+/// The events the tap receives: keys, modifiers, and the mouse buttons and drags.
+const TAPPED: [CGEventType; 10] = [
+    CGEventType::KeyDown,
+    CGEventType::KeyUp,
+    CGEventType::FlagsChanged,
+    CGEventType::LeftMouseDown,
+    CGEventType::LeftMouseDragged,
+    CGEventType::LeftMouseUp,
+    CGEventType::RightMouseDown,
+    CGEventType::RightMouseDragged,
+    CGEventType::OtherMouseDown,
+    CGEventType::RightMouseUp,
+];
+
 #[expect(
     unsafe_code,
     reason = "creating an event tap hands a raw callback context to the window server"
 )]
 fn create(context: *mut Tap) -> Option<CFRetained<CFMachPort>> {
-    let events = [
-        CGEventType::KeyDown,
-        CGEventType::KeyUp,
-        CGEventType::FlagsChanged,
-        CGEventType::LeftMouseDown,
-        CGEventType::LeftMouseDragged,
-        CGEventType::LeftMouseUp,
-        CGEventType::RightMouseDown,
-        CGEventType::RightMouseDragged,
-        CGEventType::OtherMouseDown,
-        CGEventType::RightMouseUp,
-    ]
-    .iter()
-    .fold(0, |mask: CGEventMask, event| mask | (1 << event.0));
+    let events = TAPPED
+        .iter()
+        .fold(0, |mask: CGEventMask, event| mask | (1 << event.0));
     // SAFETY: `context` stays valid until the port is invalidated, and only the tap's thread,
     // which runs the callback, uses it.
     unsafe {

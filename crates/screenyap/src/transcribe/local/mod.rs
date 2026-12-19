@@ -143,11 +143,11 @@ fn transcribe_blocking(slices: &[Slice], model: &Path, hints: &Hints) -> eyre::R
 fn route_whisper_log() {
     static ROUTED: Once = Once::new();
     ROUTED.call_once(|| {
+        // SAFETY: `log` is a valid callback for the life of the process and reads no user data.
         #[expect(
             unsafe_code,
             reason = "setting whisper.cpp's log callback is an FFI call"
         )]
-        // SAFETY: `log` is a valid callback for the life of the process and reads no user data.
         unsafe {
             whisper_rs_sys::whisper_log_set(Some(log), std::ptr::null_mut());
         }

@@ -236,7 +236,7 @@ pub(super) fn description(
     } else {
         "voaacenc"
     };
-    let video = video.display().to_string().replace('"', "\\\"");
+    let video = video.display().to_string().replace('"', r#"\""#);
     let video_encoder = encoder.description();
     // The microphone's queues are unbounded, so the microphone never waits on the video encoder,
     // which `mp4mux` interleaves it with: a blocked `pulsesrc` overruns and loses speech.

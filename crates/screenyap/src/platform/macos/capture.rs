@@ -411,21 +411,22 @@ impl Recorder {
         else {
             return;
         };
-        let mut guard = self.writing.lock();
-        let Some(writing) = guard.as_mut() else {
-            return;
+        let frame = {
+            let mut guard = self.writing.lock();
+            let Some(writing) = guard.as_mut() else {
+                return;
+            };
+            if writing.start.is_none() {
+                // Before time zero this only records that the screen started.
+                self.timing.admit_video(captured);
+            }
+            // An image from inside a cut is never written, nor pushes out one from before it; a
+            // newer image replaces one the writer has not taken yet.
+            if self.timing.unpaused(captured).is_some() {
+                writing.waiting = Some((image, captured));
+            }
+            self.write_waiting(writing)
         };
-        if writing.start.is_none() {
-            // Before time zero this only records that the screen started.
-            self.timing.admit_video(captured);
-        }
-        // An image from inside a cut is never written, nor pushes out one from before it; a
-        // newer image replaces one the writer has not taken yet.
-        if self.timing.unpaused(captured).is_some() {
-            writing.waiting = Some((image, captured));
-        }
-        let frame = self.write_waiting(writing);
-        drop(guard);
         self.publish(frame);
     }
 
@@ -439,52 +440,53 @@ impl Recorder {
         let Some(at) = self.host_time(stream, sample) else {
             return;
         };
-        let mut guard = self.writing.lock();
-        let Some(writing) = guard.as_mut() else {
-            return;
-        };
-        let seen = writing.waiting.is_some() || writing.last.is_some();
-        if !seen || !self.timing.admit_audio(at) {
-            return;
-        }
-        if writing.start.is_none() {
-            let Some(time) = cm_time(at) else {
+        let frame = {
+            let mut guard = self.writing.lock();
+            let Some(writing) = guard.as_mut() else {
                 return;
             };
-            // SAFETY: the writer is writing, and the time is valid.
-            unsafe { writing.writer.startSessionAtSourceTime(time) };
-            writing.start = Some(at);
-        }
-        // A sample inside a cut, or reaching into one, is left out, a few milliseconds of sound at
-        // most; a later one moves back by the cuts before it.
-        let end = at.saturating_add(sample_length(sample));
-        let Some(unpaused) = self.timing.unpaused(at) else {
-            return;
-        };
-        if self.timing.kept(at, end) != [(at, end)] {
-            return;
-        }
-        let moved = if unpaused == at {
-            None
-        } else {
-            let Some(moved) = retimed(sample, unpaused) else {
+            let seen = writing.waiting.is_some() || writing.last.is_some();
+            if !seen || !self.timing.admit_audio(at) {
+                return;
+            }
+            if writing.start.is_none() {
+                let Some(time) = cm_time(at) else {
+                    return;
+                };
+                // SAFETY: the writer is writing, and the time is valid.
+                unsafe { writing.writer.startSessionAtSourceTime(time) };
+                writing.start = Some(at);
+            }
+            // A sample inside a cut, or reaching into one, is left out, a few milliseconds of sound
+            // at most; a later one moves back by the cuts before it.
+            let end = at.saturating_add(sample_length(sample));
+            let Some(unpaused) = self.timing.unpaused(at) else {
                 return;
             };
-            Some(moved)
+            if self.timing.kept(at, end) != [(at, end)] {
+                return;
+            }
+            let moved = if unpaused == at {
+                None
+            } else {
+                let Some(moved) = retimed(sample, unpaused) else {
+                    return;
+                };
+                Some(moved)
+            };
+            let sample = moved.as_deref().unwrap_or(sample);
+            // SAFETY: the input belongs to a writer that is writing, and the sample is valid.
+            let appended = unsafe {
+                writing.audio.isReadyForMoreMediaData() && writing.audio.appendSampleBuffer(sample)
+            };
+            if appended {
+                self.heard.send_replace(true);
+            } else {
+                self.check_writer(writing);
+            }
+            // The image seen before time zero is the video's first frame.
+            self.write_waiting(writing)
         };
-        let sample = moved.as_deref().unwrap_or(sample);
-        // SAFETY: the input belongs to a writer that is writing, and the sample is valid.
-        let appended = unsafe {
-            writing.audio.isReadyForMoreMediaData() && writing.audio.appendSampleBuffer(sample)
-        };
-        if appended {
-            self.heard.send_replace(true);
-        } else {
-            self.check_writer(writing);
-        }
-        // The image seen before time zero is the video's first frame.
-        let frame = self.write_waiting(writing);
-        drop(guard);
         self.publish(frame);
     }
 
@@ -516,18 +518,21 @@ impl Recorder {
     /// Writes what is due at the timer: a waiting image, or the last image again when the
     /// screen has been idle for a frame; `false` once the file is done, which ends the timer.
     fn tick(&self) -> bool {
-        let mut guard = self.writing.lock();
-        let Some(writing) = guard.as_mut() else {
-            return false;
+        let frame = {
+            let mut guard = self.writing.lock();
+            let Some(writing) = guard.as_mut() else {
+                return false;
+            };
+            let frame = self.write_waiting(writing);
+            if frame.is_none()
+                && writing.waiting.is_none()
+                && let Some(now) = self.timing.unpaused(clock::now().as_nanos())
+            {
+                self.repeat(writing, now)
+            } else {
+                frame
+            }
         };
-        let mut frame = self.write_waiting(writing);
-        if frame.is_none()
-            && writing.waiting.is_none()
-            && let Some(now) = self.timing.unpaused(clock::now().as_nanos())
-        {
-            frame = self.repeat(writing, now);
-        }
-        drop(guard);
         self.publish(frame);
         true
     }
@@ -631,24 +636,28 @@ impl Recorder {
     ///
     /// The last image holds until a frame interval past its time, or until the stop when that
     /// is later, which is where the file ends.
+    ///
+    /// `done` gets the time the writer's session ends at, which the summary reports; `None` for a
+    /// file without a frame.
     #[expect(
         unsafe_code,
         reason = "ending a session and finishing a writer are FFI calls objc2 marks unsafe"
     )]
-    /// Finishes the file and answers `done` with the time the writer's session ends at, which
-    /// the summary reports; `None` for a file without a frame.
     fn finish(&self, stopped: u64, done: oneshot::Sender<eyre::Result<Option<u64>>>) {
         // The file ends at the stop, or at the start of the cut the stop is in.
         let kept = self.timing.kept_until(stopped);
-        let mut guard = self.writing.lock();
-        if let Some(writing) = guard.as_mut() {
-            let frame = self.write_waiting(writing);
-            self.publish(frame);
-            // A last repeat a frame before the end makes the video reach it.
-            let frame = self.repeat(writing, kept.saturating_sub(frame_interval()));
-            self.publish(frame);
-        }
-        let Some(writing) = guard.take() else {
+        let writing = {
+            let mut guard = self.writing.lock();
+            if let Some(writing) = guard.as_mut() {
+                let frame = self.write_waiting(writing);
+                self.publish(frame);
+                // A last repeat a frame before the end makes the video reach it.
+                let frame = self.repeat(writing, kept.saturating_sub(frame_interval()));
+                self.publish(frame);
+            }
+            guard.take()
+        };
+        let Some(writing) = writing else {
             if done
                 .send(Err(eyre::eyre!("the file was already finished")))
                 .is_err()
@@ -657,7 +666,6 @@ impl Recorder {
             }
             return;
         };
-        drop(guard);
         // The file ends where the timeline does, with the audio taken before it, even when the
         // last frame came earlier; a frame stamped up to a millisecond later, on the frames'
         // grid, moves it on to that frame.
@@ -978,7 +986,7 @@ impl Writing {
 async fn shareable_display(display: Display) -> eyre::Result<SharedDisplay> {
     request_display(display)
         .await
-        .map_err(|_| eyre::eyre!("ScreenCaptureKit never listed the displays"))?
+        .map_err(|_| eyre::eyre!("the displays were never listed by ScreenCaptureKit"))?
 }
 
 /// Asks ScreenCaptureKit for the display `display`; the handler, which may not cross threads,
@@ -1092,7 +1100,7 @@ async fn start_stream(stream: &Stream, chime: bool) -> eyre::Result<()> {
             .startCaptureWithCompletionHandler(Some(handler));
     })
     .await
-    .map_err(|_| eyre::eyre!("ScreenCaptureKit never started the capture"))?
+    .map_err(|_| eyre::eyre!("the capture was never started by ScreenCaptureKit"))?
     .map_err(|reason| {
         eyre::eyre!(
             "macOS refused to record the screen: {reason}; allow screenyap under System \
@@ -1114,7 +1122,7 @@ async fn stop_stream(stream: &Stream) -> eyre::Result<()> {
             .stopCaptureWithCompletionHandler(Some(handler));
     })
     .await
-    .map_err(|_| eyre::eyre!("ScreenCaptureKit never stopped the capture"))?
+    .map_err(|_| eyre::eyre!("the capture was never stopped by ScreenCaptureKit"))?
     .map_err(|reason| eyre::eyre!("{reason}"))
 }
 

@@ -63,11 +63,11 @@ fn read<T>(
         // SAFETY: kCMTimeZero is an immutable constant.
         let mut actual = unsafe { kCMTimeZero };
         // The synchronous call is the point: this runs on a blocking thread of its own.
+        // SAFETY: `actual` is a valid place for the time of the frame returned.
         #[expect(
             deprecated,
             reason = "the asynchronous variant would only be waited on here"
         )]
-        // SAFETY: `actual` is a valid place for the time of the frame returned.
         let image =
             unsafe { generator.copyCGImageAtTime_actualTime_error(requested, &raw mut actual) };
         let Ok(image) = image else {
@@ -95,27 +95,28 @@ fn bitmap(image: &CGImage, at: Duration) -> eyre::Result<Frame> {
     let space = CGColorSpace::new_device_rgb().ok_or_eyre("no RGB color space")?;
     // Little-endian 32-bit pixels with the alpha byte unused and first are BGRx in memory.
     let info = CGImageAlphaInfo::NoneSkipFirst.0 | CGImageByteOrderInfo::Order32Little.0;
-    // SAFETY: `pixels` holds `stride * height` bytes and outlives the context, which is dropped
-    // before them.
-    let context: CFRetained<CGContext> = unsafe {
-        CGBitmapContextCreate(
-            pixels.as_mut_ptr().cast(),
-            width,
-            height,
-            8,
-            stride,
-            Some(&space),
-            info,
-        )
+    {
+        // SAFETY: `pixels` holds `stride * height` bytes and outlives the context, which this
+        // block drops before them.
+        let context: CFRetained<CGContext> = unsafe {
+            CGBitmapContextCreate(
+                pixels.as_mut_ptr().cast(),
+                width,
+                height,
+                8,
+                stride,
+                Some(&space),
+                info,
+            )
+        }
+        .ok_or_eyre("failed to create a bitmap for a video frame")?;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a frame's sides are far below f64's exact integer range"
+        )]
+        let rect = CGRect::new(CGPoint::ZERO, CGSize::new(width as f64, height as f64));
+        CGContext::draw_image(Some(&context), rect, Some(image));
     }
-    .ok_or_eyre("failed to create a bitmap for a video frame")?;
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "a frame's sides are far below f64's exact integer range"
-    )]
-    let rect = CGRect::new(CGPoint::ZERO, CGSize::new(width as f64, height as f64));
-    CGContext::draw_image(Some(&context), rect, Some(image));
-    drop(context);
     Ok(Frame {
         at,
         width: u32::try_from(width)?,

@@ -215,7 +215,7 @@ mod tests {
 
     #[test]
     fn unknown_keys_are_rejected() {
-        let result = toml::from_str::<Config>("colour = \"red\"");
+        let result = toml::from_str::<Config>(r#"colour = "red""#);
         assert!(result.is_err());
     }
 

@@ -523,6 +523,8 @@ mod tests {
         // The search has looked at the frame before its drawing and waits.
         tokio::task::yield_now().await;
         frames.send_replace(Some(frame_at(Duration::from_millis(1_200))));
+        // Closing the cuts finishes the capture.
+        // ast-grep-ignore: no-explicit-drop
         drop(cuts);
         let still = last.await?.ok_or_else(|| eyre::eyre!("no still"))?;
         assert_eq!(still.at, Duration::from_millis(1_200));
@@ -530,6 +532,8 @@ mod tests {
         let frames = watch::Sender::new(Some(frame_at(Duration::from_millis(900))));
         let cuts = watch::Sender::new(Vec::new());
         let unfinished = search(&frames, &cuts, &frames_dir);
+        // Closing the cuts finishes the capture.
+        // ast-grep-ignore: no-explicit-drop
         drop(cuts);
         assert!(unfinished.await?.is_none());
         std::fs::remove_dir_all(&frames_dir)?;

@@ -31,7 +31,7 @@ pub enum ChordError {
     UnknownKey { chord: String, name: String },
     #[error("chord {chord:?} names more than one non-modifier key")]
     SeveralKeys { chord: String },
-    #[error("chord {chord:?} for {binding} must be modifiers only, such as \"Ctrl+Shift\"")]
+    #[error(r#"chord {chord:?} for {binding} must be modifiers only, such as "Ctrl+Shift""#)]
     NotModifiersOnly {
         chord: String,
         binding: &'static str,
