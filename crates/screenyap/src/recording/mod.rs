@@ -20,7 +20,7 @@ use crate::transcribe::Transcriber;
 use crate::video::Frame;
 use stills::FRAMES_DIR;
 
-mod document;
+pub mod document;
 mod speech_frames;
 mod stills;
 mod strips;

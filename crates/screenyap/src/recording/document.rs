@@ -232,17 +232,21 @@ fn last_packet_end(format: &mut dyn FormatReader) -> Duration {
 }
 
 /// What the video file says about the take.
-struct VideoFile {
-    width: u32,
-    height: u32,
-    duration: Duration,
+pub struct VideoFile {
+    pub width: u32,
+    pub height: u32,
+    pub duration: Duration,
 }
 
 /// Reads the video's size and length.
 ///
 /// The length is the container's when it states one, as a finished file does, and otherwise
 /// where the last packet ends, for a fragmented file cut off before its end.
-fn probe(video: &Path) -> eyre::Result<VideoFile> {
+///
+/// # Errors
+///
+/// Returns an error when the file cannot be read or holds no video track with a size.
+pub fn probe(video: &Path) -> eyre::Result<VideoFile> {
     let file = File::open(video).wrap_err_with(|| format!("failed to open {}", video.display()))?;
     let stream = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
     let mut hint = Hint::new();
