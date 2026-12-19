@@ -4,6 +4,7 @@
 
 - **Pen strokes drawn one soon after another near each other, such as an icon or an arrow, are one moment, with one frame, crop and strip and a caption quoting what was said across them.** A rectangle stays a moment of its own.
 - **The transcript no longer holds sentences the transcription endpoint repeated or made up in pauses.** The endpoint now hears only the speech, in slices of at most 28 s, as the built-in Whisper does.
+- **On GNOME, drawing keeps up with the pointer as a stroke grows long or a rectangle grows large.**
 
 ## v0.2.0
 
