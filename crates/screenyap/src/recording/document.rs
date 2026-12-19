@@ -242,8 +242,6 @@ struct VideoFile {
 ///
 /// The length is the container's when it states one, as a finished file does, and otherwise
 /// where the packets that can be read end, for a fragmented file cut off before its end.
-/// The reader skips a fragment the end of the file cuts off, so such a file ends with its last
-/// whole fragment.
 fn probe(video: &Path) -> eyre::Result<VideoFile> {
     let file = File::open(video).wrap_err_with(|| format!("failed to open {}", video.display()))?;
     let stream = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
