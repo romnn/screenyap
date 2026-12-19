@@ -13,8 +13,6 @@ const PRIMARY_BUTTON = 1;
 const SECONDARY_BUTTON = 3;
 const BUTTONS_MASK = Clutter.ModifierType.BUTTON1_MASK | Clutter.ModifierType.BUTTON2_MASK |
     Clutter.ModifierType.BUTTON3_MASK;
-
-// How often the layer looks whether a drag that belongs to an app has ended, in milliseconds.
 const BUTTONS_UP_POLL_MS = 16;
 
 export class Overlay {
@@ -101,7 +99,8 @@ export class Overlay {
             return;
         }
         this._buttonsUpWait = GLib.timeout_add(GLib.PRIORITY_DEFAULT, BUTTONS_UP_POLL_MS, () => {
-            if (buttonsDown())
+            // A tool put away, or hidden, takes nothing.
+            if (this._tool && buttonsDown())
                 return GLib.SOURCE_CONTINUE;
             this._buttonsUpWait = 0;
             if (this._tool)
