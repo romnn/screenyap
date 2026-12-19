@@ -9,6 +9,7 @@ lockfile_platforms = ["linux-x64", "linux-arm64", "macos-arm64", "macos-x64"]
 task = "latest"
 typos = "latest"
 actionlint = "latest"
+ast-grep = "latest"
 "github:romnn/cooldown" = { version = "latest", minimum_release_age = "0" }
 "github:romnn/bumpversion" = { version = "latest", matching = "bumpversion", minimum_release_age = "0" }
 
@@ -24,3 +25,10 @@ zig = "latest"
 
 # The end-to-end tests check every recording with the official AREC validator, a Node script.
 node = "latest"
+
+[tools."github:romnn/ast-grep-rules"]
+version = "latest"
+minimum_release_age = "0"
+# Copies the named packs into .ast-grep/shared on every `mise install` and `mise upgrade`.
+postinstall.when = "always"
+postinstall.run = 'sh "$MISE_TOOL_INSTALL_PATH/install" rust'
