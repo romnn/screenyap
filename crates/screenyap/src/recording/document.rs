@@ -232,21 +232,19 @@ fn last_packet_end(format: &mut dyn FormatReader) -> Duration {
 }
 
 /// What the video file says about the take.
-pub struct VideoFile {
-    pub width: u32,
-    pub height: u32,
-    pub duration: Duration,
+struct VideoFile {
+    width: u32,
+    height: u32,
+    duration: Duration,
 }
 
 /// Reads the video's size and length.
 ///
 /// The length is the container's when it states one, as a finished file does, and otherwise
-/// where the last packet ends, for a fragmented file cut off before its end.
-///
-/// # Errors
-///
-/// Returns an error when the file cannot be read or holds no video track with a size.
-pub fn probe(video: &Path) -> eyre::Result<VideoFile> {
+/// where the packets that can be read end, for a fragmented file cut off before its end.
+/// The reader skips a fragment the end of the file cuts off, so such a file ends with its last
+/// whole fragment.
+fn probe(video: &Path) -> eyre::Result<VideoFile> {
     let file = File::open(video).wrap_err_with(|| format!("failed to open {}", video.display()))?;
     let stream = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
     let mut hint = Hint::new();
@@ -293,6 +291,26 @@ pub fn probe(video: &Path) -> eyre::Result<VideoFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A video cut off inside its last fragment, as a crash leaves one, is as long as the
+    /// packets that can be read reach, since its header states no length.
+    #[test]
+    fn a_video_cut_off_mid_fragment_lasts_as_far_as_it_can_be_read() -> eyre::Result<()> {
+        let fixture = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/recording/fixtures/three-seconds.mp4"),
+        )?;
+        // Byte 20,000 is inside the third and last fragment, which starts at 2 s, and inside its
+        // packet shown at 2.583 s, where the whole packets before it end.
+        let cut = tempfile::Builder::new().suffix(".mp4").tempfile()?;
+        std::fs::write(cut.path(), fixture.get(..20_000).ok_or_eyre("the fixture is short")?)?;
+        let length = probe(cut.path())?.duration;
+        // At least the whole fragments, and nothing of the cut-off packet or beyond.
+        assert!(
+            length >= Duration::from_secs(2) && length <= Duration::from_secs_f64(31.0 / 12.0),
+            "the cut-off video is {length:?} long"
+        );
+        Ok(())
+    }
 
     /// A folder's name gives its take's start, with or without the suffix of a second take.
     #[test]

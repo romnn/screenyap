@@ -853,7 +853,6 @@ mod tests {
         let (_, module) = module_path!()
             .split_once("::")
             .ok_or_eyre("the module path has no crate")?;
-        let spawned = std::time::Instant::now();
         let mut child = std::process::Command::new(std::env::current_exe()?)
             .args([
                 &format!("{module}::a_capture_killed_mid_take_leaves_a_video_that_plays"),
@@ -879,7 +878,6 @@ mod tests {
         // A child that already ended is not killed, and its status says how it ended instead.
         let _ignored = child.kill();
         let status = child.wait()?;
-        let ran = spawned.elapsed();
         assert_eq!(status.signal(), Some(SIGKILL), "the capture ended {status}");
         assert!(
             moof_boxes(&video) >= 6,
@@ -892,14 +890,6 @@ mod tests {
         // Each frame keeps its own time, which the start of the take places off the wanted ones.
         let played = crate::platform::read_frames(&video, &wanted, |_, frame| frame.at)?;
         assert_eq!(played.len(), wanted.len(), "only {played:?} play");
-        // `recover` takes the take's length from where the last whole packet ends, since the
-        // header states none: at least the two seconds that play, and no longer than the capture
-        // ran.
-        let length = crate::recording::document::probe(&video)?.duration;
-        assert!(
-            length >= Duration::from_secs(2) && length <= ran,
-            "a capture that ran {ran:?} is {length:?} long"
-        );
         // The microphone's tone is in them too, not only the silence it is mixed over, as the
         // transcription reads it.
         let pieces = crate::transcribe::audio::decode(&video)?;
