@@ -2522,6 +2522,7 @@ dependencies = [
  "gstreamer",
  "gstreamer-app",
  "gstreamer-audio",
+ "hex",
  "indoc",
  "jiff",
  "jpeg-encoder",

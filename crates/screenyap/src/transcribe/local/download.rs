@@ -105,7 +105,7 @@ async fn download(pinned: &Pinned, partial: &Path) -> eyre::Result<()> {
     // A write tokio still has under way reports its error only to a flush.
     file.flush().await?;
     file.sync_all().await?;
-    let digest = format!("{:x}", hasher.finalize());
+    let digest = hex::encode(hasher.finalize());
     eyre::ensure!(
         digest == pinned.sha256,
         "{} has the checksum {digest}, not {}",
@@ -123,8 +123,25 @@ fn checksum(path: &Path) -> std::io::Result<String> {
     loop {
         let read = file.read(&mut buffer)?;
         let Some(bytes) = buffer.get(..read).filter(|bytes| !bytes.is_empty()) else {
-            return Ok(format!("{:x}", hasher.finalize()));
+            return Ok(hex::encode(hasher.finalize()));
         };
         hasher.update(bytes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A checksum takes the lowercase hex form the pinned checksums are written in.
+    #[test]
+    fn a_checksum_is_the_sha256_in_lowercase_hex() -> eyre::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(file.path(), "abc")?;
+        assert_eq!(
+            checksum(file.path())?,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        Ok(())
     }
 }
