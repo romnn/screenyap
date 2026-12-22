@@ -425,6 +425,9 @@ pub(super) fn start_tracks_together(
         }) else {
             return gst::PadProbeReturn::Handled;
         };
+        if let Some(buffer) = info.buffer_mut() {
+            silence_muted(buffer, layout, &audio_timing);
+        }
         match cut_audio(info.buffer(), layout, &audio_timing) {
             Cut::Keep => gst::PadProbeReturn::Ok,
             Cut::Drop => gst::PadProbeReturn::Handled,
@@ -435,6 +438,36 @@ pub(super) fn start_tracks_together(
         }
     });
     Ok(())
+}
+
+/// Silences the samples of `buffer` from while the microphone is muted.
+fn silence_muted(buffer: &mut gst::Buffer, layout: &gst_audio::AudioInfo, timing: &Timing) {
+    let Some(running) = buffer.pts().map(gst::ClockTime::nseconds) else {
+        return;
+    };
+    let rate = u64::from(layout.rate());
+    let frame = usize::try_from(layout.bpf()).unwrap_or(0);
+    if rate == 0 || frame == 0 {
+        return;
+    }
+    let samples = u64::try_from(buffer.size() / frame).unwrap_or(u64::MAX);
+    let until = running + samples * 1_000_000_000 / rate;
+    let Some((from, until)) = timing.muted(running, until) else {
+        return;
+    };
+    let byte_at = |time: u64| {
+        let sample = u128::from(time - running) * u128::from(rate) / 1_000_000_000;
+        usize::try_from(sample)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(frame)
+    };
+    let (first, last) = (byte_at(from), byte_at(until));
+    // Zero is silence in every sample format the encoder takes.
+    if let Ok(mut bytes) = buffer.make_mut().map_writable()
+        && let Some(muted) = bytes.get_mut(first..last)
+    {
+        muted.fill(0);
+    }
 }
 
 /// What becomes of an audio buffer at the cuts.
@@ -994,34 +1027,35 @@ mod tests {
         Ok(())
     }
 
-    /// A stretch cut out right after time zero, as the start chime is, leaves a video of the rest
-    /// that plays from its start.
+    /// While the microphone is muted, as for the start chime, the take is silent, and nothing in
+    /// it moves: what is heard before and after stays at its own time.
     #[test]
-    fn a_cut_right_after_the_start_leaves_a_video_of_the_rest() -> eyre::Result<()> {
+    fn a_muted_microphone_is_silent_and_moves_nothing() -> eyre::Result<()> {
         gst::init()?;
         let folder = tempfile::tempdir()?;
-        let video = folder.path().join("cut.mp4");
+        let video = folder.path().join("muted.mp4");
         let timing = Arc::new(Timing::new());
         let pipeline = test_capture(&video, &timing)?;
-        let started = timing.started();
         let running = || {
             pipeline
                 .current_running_time()
                 .map(gst::ClockTime::nseconds)
                 .ok_or_eyre("the pipeline is not running")
         };
+        let position = |running| {
+            timing
+                .position(running)
+                .ok_or_eyre("the capture never started")
+        };
         pipeline.set_state(gst::State::Playing)?;
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while !*started.borrow() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        timing.pause(running()?);
         std::thread::sleep(Duration::from_secs(1));
-        timing.resume(running()?);
-        std::thread::sleep(Duration::from_secs(2));
-        let stopped = timing
-            .position(running()?)
-            .ok_or_eyre("the capture never started")?;
+        let from = running()?;
+        timing.mute(from);
+        std::thread::sleep(Duration::from_secs(1));
+        let until = running()?;
+        timing.unmute(until);
+        std::thread::sleep(Duration::from_secs(1));
+        let (from, until, stopped) = (position(from)?, position(until)?, position(running()?)?);
         end_streams(&pipeline)?;
         let bus = pipeline.bus().ok_or_eyre("the pipeline has no bus")?;
         let ended = bus.timed_pop_filtered(
@@ -1034,27 +1068,38 @@ mod tests {
             "the capture did not finish"
         );
 
-        // The video plays up to the stop, and holds nothing for the second that was cut.
+        // The loudest sample in a stretch of the take.
+        let pieces = crate::transcribe::audio::decode(&video)?;
+        let loudest = |start: Duration, end: Duration| {
+            let rate = f64::from(crate::transcribe::audio::SAMPLE_RATE);
+            pieces
+                .iter()
+                .flat_map(|piece| {
+                    piece.samples.iter().enumerate().filter(move |(index, _)| {
+                        #[expect(clippy::cast_precision_loss, reason = "a few seconds of samples")]
+                        let at = piece.offset.as_secs_f64() + *index as f64 / rate;
+                        (start.as_secs_f64()..end.as_secs_f64()).contains(&at)
+                    })
+                })
+                .fold(0.0_f32, |loudest, (_, sample)| loudest.max(sample.abs()))
+        };
+        // The encoder's own delay and the resampling blur each edge by a few milliseconds.
+        let edge = Duration::from_millis(60);
+        let before = loudest(from.saturating_sub(edge * 3), from.saturating_sub(edge));
+        let during = loudest(from + edge, until.saturating_sub(edge));
+        let after = loudest(until + edge, until + edge * 3);
+        assert!(
+            before > 0.1 && during < 0.01 && after > 0.1,
+            "loudest before {before}, during {during} and after {after}"
+        );
+        // The video runs through it, up to the stop.
         let wanted = [
-            Duration::ZERO,
-            stopped / 2,
+            from,
+            until,
             stopped.saturating_sub(Duration::from_millis(200)),
         ];
         let played = crate::platform::read_frames(&video, &wanted, |_, frame| frame.at)?;
         assert_eq!(played.len(), wanted.len(), "only {played:?} play");
-        let past = [stopped + Duration::from_millis(500)];
-        let beyond = crate::platform::read_frames(&video, &past, |_, frame| frame.at)?;
-        assert!(beyond.is_empty(), "the cut second is still in the video");
-        // The sound leaves the second out too, or it would run on past the stop.
-        let pieces = crate::transcribe::audio::decode(&video)?;
-        let last = pieces.last().ok_or_eyre("the video has no sound")?;
-        let samples = u32::try_from(last.samples.len())?;
-        let end =
-            last.offset + Duration::from_secs(1) * samples / crate::transcribe::audio::SAMPLE_RATE;
-        assert!(
-            end < stopped + Duration::from_millis(500),
-            "the sound ends at {end:?}, but the take at {stopped:?}"
-        );
         Ok(())
     }
 

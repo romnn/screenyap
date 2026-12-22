@@ -31,9 +31,13 @@ pub struct Timing {
     started: watch::Sender<bool>,
     /// The stretches cut out of the file, in order.
     pauses: Mutex<Vec<Pause>>,
+    /// The stretch in which the microphone is silenced: the start chime, which it hears.
+    ///
+    /// Unlike a pause it leaves every time as it is.
+    muted: Mutex<Option<Pause>>,
 }
 
-/// A stretch of running time the file leaves out.
+/// A stretch of running time the file leaves out, or in which it is silent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Pause {
     from: u64,
@@ -55,7 +59,31 @@ impl Timing {
             latest: AtomicU64::new(0),
             started: watch::Sender::new(false),
             pauses: Mutex::new(Vec::new()),
+            muted: Mutex::new(None),
         }
+    }
+
+    /// Silences the microphone from running time `at` until [`Timing::unmute`].
+    pub fn mute(&self, at: u64) {
+        *self.muted.lock() = Some(Pause {
+            from: at,
+            until: None,
+        });
+    }
+
+    /// Lets the microphone be heard again from running time `at`.
+    pub fn unmute(&self, at: u64) {
+        if let Some(muted) = self.muted.lock().as_mut() {
+            muted.until = Some(at);
+        }
+    }
+
+    /// The part of the running times `from..until` in which the microphone is silenced.
+    pub fn muted(&self, from: u64, until: u64) -> Option<(u64, u64)> {
+        let muted = (*self.muted.lock())?;
+        let start = muted.from.max(from);
+        let end = muted.until.unwrap_or(u64::MAX).min(until);
+        (start < end).then_some((start, end))
     }
 
     /// Leaves out everything from running time `at` until [`Timing::resume`]; does nothing while
@@ -311,6 +339,19 @@ mod tests {
         assert_eq!(timing.position(650), None);
         let frame = Duration::from_secs(1) / FRAMES_PER_SECOND;
         assert_eq!(timing.duration(), Duration::from_nanos(300) + frame);
+    }
+
+    /// Muting covers its own stretch and moves no time.
+    #[test]
+    fn muting_moves_no_time() {
+        let timing = Timing::new();
+        assert_eq!(timing.muted(0, 1_000), None);
+        timing.mute(200);
+        assert_eq!(timing.muted(100, 300), Some((200, 300)));
+        timing.unmute(500);
+        assert_eq!(timing.muted(100, 900), Some((200, 500)));
+        assert_eq!(timing.muted(500, 900), None);
+        assert_eq!(timing.unpaused(600), Some(600));
     }
 
     #[test]

@@ -180,7 +180,7 @@ Every setting is optional.
 # The default is ~/Videos/screenyap on Linux and ~/Movies/screenyap on macOS.
 output_dir = "~/Videos/screenyap"
 
-# A short chime when a recording starts and stops, cut out of the recording.
+# A short chime when a recording starts and stops, kept out of the recording.
 sounds = true
 
 # A recording or hiding key is modifiers and one other key, or modifiers tapped twice,

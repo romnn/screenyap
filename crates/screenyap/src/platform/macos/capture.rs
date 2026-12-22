@@ -32,7 +32,9 @@ use objc2_core_audio_types::kAudioFormatMPEG4AAC;
 use objc2_core_foundation::{
     CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
 };
-use objc2_core_media::{CMClock, CMSampleBuffer, CMSampleTimingInfo, CMTime, kCMTimeInvalid};
+use objc2_core_media::{
+    CMBlockBuffer, CMClock, CMSampleBuffer, CMSampleTimingInfo, CMTime, kCMTimeInvalid,
+};
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow,
     CVPixelBufferGetHeight, CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress,
@@ -91,6 +93,15 @@ pub struct Capture {
     mapping: VideoMapping,
     frames: watch::Receiver<Option<Arc<Frame>>>,
     progress: watch::Receiver<Progress>,
+}
+
+/// A capture's microphone, silenced until this is dropped.
+pub struct Muted(Arc<Recorder>);
+
+impl Drop for Muted {
+    fn drop(&mut self) {
+        self.0.timing.unmute(clock::now().as_nanos());
+    }
 }
 
 impl std::fmt::Debug for Capture {
@@ -246,6 +257,12 @@ impl Capture {
         at
     }
 
+    /// Silences the microphone, moving nothing in time, until the returned [`Muted`] is dropped.
+    pub fn mute(&self) -> Muted {
+        self.recorder.timing.mute(clock::now().as_nanos());
+        Muted(Arc::clone(&self.recorder))
+    }
+
     /// Ends the cut [`Capture::pause`] began.
     pub fn resume(&self) {
         self.recorder.timing.resume(clock::now().as_nanos());
@@ -299,6 +316,18 @@ impl Capture {
                 .and_then(|end| recorder.timing.file_position(end))
                 .unwrap_or_default(),
         })
+    }
+}
+
+/// Fills `sample` with silence; false when its sound cannot be reached.
+#[expect(unsafe_code, reason = "reaching a sample's sound is an FFI call")]
+fn silenced(sample: &CMSampleBuffer) -> bool {
+    // SAFETY: the sample is valid, and nothing else reads its sound before the writer does; a
+    // length of zero fills all of it.
+    unsafe {
+        sample
+            .data_buffer()
+            .is_some_and(|sound| CMBlockBuffer::fill_data_bytes(0, &sound, 0, 0) == 0)
     }
 }
 
@@ -474,6 +503,11 @@ impl Recorder {
                 Some(moved)
             };
             let sample = moved.as_deref().unwrap_or(sample);
+            // A sample that reaches into the muted stretch is silent as a whole, which loses a few
+            // milliseconds of sound at each end of it.
+            if self.timing.muted(at, end).is_some() && !silenced(sample) {
+                return;
+            }
             // SAFETY: the input belongs to a writer that is writing, and the sample is valid.
             let appended = unsafe {
                 writing.audio.isReadyForMoreMediaData() && writing.audio.appendSampleBuffer(sample)

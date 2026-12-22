@@ -97,6 +97,28 @@ pub fn check_x11() -> eyre::Result<()> {
     }))
 }
 
+/// The pipeline's running time now.
+fn running_now(pipeline: &gst::Pipeline) -> Option<u64> {
+    let now = pipeline.clock()?.time().nseconds();
+    now.checked_sub(pipeline.base_time()?.nseconds())
+}
+
+/// A capture's microphone, silenced until this is dropped.
+#[derive(Debug)]
+pub struct Muted {
+    pipeline: gst::Pipeline,
+    timing: Arc<Timing>,
+}
+
+impl Drop for Muted {
+    fn drop(&mut self) {
+        // A pipeline that has stopped has nothing more to hear.
+        if let Some(running) = running_now(&self.pipeline) {
+            self.timing.unmute(running);
+        }
+    }
+}
+
 impl Capture {
     /// Starts recording one monitor of `screen`, and the microphone.
     ///
@@ -301,7 +323,7 @@ impl Capture {
     /// Cuts everything from now on out of the video and the audio until [`Capture::resume`],
     /// and returns where the cut is in the video; `None` before time zero.
     pub fn pause(&self) -> Option<Duration> {
-        let running = self.running_now()?;
+        let running = running_now(&self.pipeline)?;
         let at = self.timing.position(running);
         self.timing.pause(running);
         at
@@ -309,15 +331,20 @@ impl Capture {
 
     /// Ends the cut [`Capture::pause`] began.
     pub fn resume(&self) {
-        if let Some(running) = self.running_now() {
+        if let Some(running) = running_now(&self.pipeline) {
             self.timing.resume(running);
         }
     }
 
-    /// The pipeline's running time now.
-    fn running_now(&self) -> Option<u64> {
-        let now = self.pipeline.clock()?.time().nseconds();
-        now.checked_sub(self.pipeline.base_time()?.nseconds())
+    /// Silences the microphone, moving nothing in time, until the returned [`Muted`] is dropped.
+    pub fn mute(&self) -> Muted {
+        if let Some(running) = running_now(&self.pipeline) {
+            self.timing.mute(running);
+        }
+        Muted {
+            pipeline: self.pipeline.clone(),
+            timing: Arc::clone(&self.timing),
+        }
     }
 
     /// Resolves when the capture ends on its own, because a source stopped or failed.

@@ -120,8 +120,9 @@ impl Overlays {
 /// What the daemon asks of the task that routes keys.
 #[derive(Debug)]
 enum Drawing {
-    /// The overlay shows for a take, with tool chords ignored until [`Drawing::Resume`]; with
-    /// `pill`, it shows the recording pill until the take disarms.
+    /// The overlay shows for a take: tool chords hand it the pointer, starting with one held now,
+    /// and `done` is answered once that one has; with `pill`, the overlay shows the recording
+    /// pill until the take disarms.
     Arm {
         done: oneshot::Sender<()>,
         pill: bool,
@@ -152,9 +153,8 @@ async fn route_keys(
     events: DesktopEvents,
 ) {
     let mut armed = false;
-    // Whether the armed take is cut, by the start chime or while the overlay hides, which keeps
-    // tool chords from the overlay.
-    let mut cut = false;
+    // Whether the take hides everything the overlay draws, which also keeps tool chords from it.
+    let mut hidden = false;
     // The tool whose chord is held, armed or not, so arming applies a chord held through the
     // start.
     let mut held = None;
@@ -183,7 +183,7 @@ async fn route_keys(
                         Action::Toggle(toggle) => events.toggles.send(toggle).is_ok(),
                         Action::SetTool(tool) => {
                             held = tool;
-                            !armed || cut || switch_tool(&overlays, tool, &events.drawings).await
+                            !armed || hidden || switch_tool(&overlays, tool, &events.drawings).await
                         }
                     };
                 }
@@ -192,7 +192,7 @@ async fn route_keys(
             request = requests.recv() => match request {
                 Some(Drawing::Arm { done, pill: shows_pill }) => {
                     armed = true;
-                    cut = true;
+                    hidden = false;
                     pill = shows_pill;
                     let x11_pill = pill && overlays.drawing_extension().is_none();
                     pill_clock = x11_pill.then(|| {
@@ -201,10 +201,11 @@ async fn route_keys(
                         clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         clock
                     });
+                    let delivered = take_held(&overlays, held, &events.drawings).await;
                     if done.send(()).is_err() {
-                        tracing::debug!("nobody waited for the overlay to show");
+                        tracing::debug!("nobody waited for the drawing to start");
                     }
-                    true
+                    delivered
                 }
                 Some(Drawing::Disarm { done }) => {
                     armed = false;
@@ -232,7 +233,7 @@ async fn route_keys(
                     // Showing leaves the tools put away until `Resume`, once the recording
                     // goes on, so no drawing starts inside the cut.
                     if applied.is_ok() && hide {
-                        cut = true;
+                        hidden = true;
                     }
                     if done.send(applied).is_err() {
                         tracing::debug!("nobody waited for the overlay to hide or show");
@@ -240,8 +241,8 @@ async fn route_keys(
                     delivered
                 }
                 Some(Drawing::Resume { done }) => {
-                    cut = false;
-                    // A chord held through the cut takes the pointer again.
+                    hidden = false;
+                    // A chord held through the show takes the pointer again.
                     let delivered = !armed || take_held(&overlays, held, &events.drawings).await;
                     if done.send(()).is_err() {
                         tracing::debug!("nobody waited for drawing to resume");
@@ -473,9 +474,8 @@ impl Desktop {
             .map_err(|_| eyre::eyre!("the task that routes keys stopped"))?
     }
 
-    /// Lets tool chords reach the overlay after [`Desktop::begin_overlay`] or
-    /// [`Desktop::set_overlay_hidden`] showed it, starting with one held now; called once the
-    /// recording goes on.
+    /// Lets tool chords reach the overlay again after [`Desktop::set_overlay_hidden`] showed it,
+    /// starting with one held now; called once the recording goes on.
     ///
     /// # Errors
     ///
