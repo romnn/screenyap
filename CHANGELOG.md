@@ -5,7 +5,9 @@
 - **On Linux, recording no longer needs `gstreamer1.0-plugins-bad`, without which every recording failed to start.** Only encoding on an NVIDIA GPU still uses it.
 - **On Linux, screenyap refuses to start when GStreamer lacks something it records with, and names what is missing.**
 - **The start chime plays only once the recording runs, so a recording that fails to start no longer chimes.**
-- **In X11 sessions, recording a large screen slows the desktop far less, and the video no longer freezes for seconds.**
+- **In X11 sessions, a large screen records at full frame rate without slowing the desktop.**
+- **In X11 sessions, every stroke draws from its first press, however busy the machine is, and the ink keeps up with a fast mouse.**
+- **In X11 sessions, the recording pill and the ink follow the desktop's scale instead of being tiny on a high-density screen.**
 - **On Ubuntu 24.04, an NVIDIA GPU encodes the video instead of leaving it to the CPU.**
 - **Pen strokes drawn one soon after another near each other, such as an icon or an arrow, are one moment, with one frame, crop and strip and a caption quoting what was said across them.** A rectangle stays a moment of its own.
 - **The transcript no longer holds sentences the transcription endpoint repeated or made up in pauses.** The endpoint now hears only the speech, in slices of at most 28 s, as the built-in Whisper does.

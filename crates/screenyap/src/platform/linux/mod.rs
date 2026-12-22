@@ -311,7 +311,11 @@ impl Desktop {
         }
         let connection = zbus::Connection::session().await?;
         let notifier = notify::Notifier::start(&connection).await?;
-        let overlay = Overlay::connect(drawings.clone(), session == Session::X11)?;
+        let overlay = Overlay::connect(
+            drawings.clone(),
+            // Under Wayland an X client gets no press meant for a Wayland window.
+            (session == Session::X11).then_some(&tracker.bindings),
+        )?;
         // The extension makes up for what Wayland keeps from X11 clients, which an X11 session
         // does not.
         let on_gnome = std::env::var("XDG_CURRENT_DESKTOP")
@@ -419,10 +423,12 @@ impl Desktop {
     pub async fn begin_overlay(&self, capture: &Capture) -> eyre::Result<bool> {
         let pill = match self.overlays.drawing_extension() {
             Some(extension) => extension.begin_overlay(capture.mapping().source).await?,
-            None => self
-                .overlays
-                .x11
-                .begin(capture.overlay_scale(), capture.mapping().source)?,
+            None => {
+                self.overlays
+                    .x11
+                    .begin(capture.overlay_scale(), capture.mapping().source)
+                    .await?
+            }
         };
         let (done, armed) = oneshot::channel();
         self.drawing
@@ -561,11 +567,13 @@ impl Desktop {
                 let changes = self.overlays.x11.screen_changes();
                 let monitors = self.overlays.x11.monitors().await?;
                 let pointer = self.overlays.x11.pointer().await?;
+                let scale = self.overlays.x11.scale().await?;
                 Capture::start(
                     request,
                     Screen::X11 {
                         monitors: &monitors,
                         pointer,
+                        scale,
                         changes,
                     },
                 )

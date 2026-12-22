@@ -79,6 +79,17 @@ impl Bindings {
                 .require_modifiers_only("eraser")?,
         })
     }
+
+    /// The tool whose chord is made of exactly the `held` modifiers.
+    pub fn tool(&self, held: &HashSet<(Modifier, Side)>) -> Option<Tool> {
+        [
+            (&self.pen, Tool::Pen),
+            (&self.rectangle, Tool::Rectangle),
+            (&self.eraser, Tool::Eraser),
+        ]
+        .into_iter()
+        .find_map(|(chord, tool)| chord.modifiers_match(held).then_some(tool))
+    }
 }
 
 /// The longest a modifier may stay down and still count as a tap.
@@ -98,7 +109,7 @@ struct TapEdge {
 /// Tracks which keys are down and turns key events into [`Action`]s.
 #[derive(Debug)]
 pub struct KeyTracker {
-    bindings: Bindings,
+    pub bindings: Bindings,
     held: HashSet<(DeviceId, Key)>,
     tool: Option<Tool>,
     /// The press of a modifier while no other key was down, which its release makes a tap.
@@ -257,13 +268,7 @@ impl KeyTracker {
         if modifiers.is_empty() {
             return None;
         }
-        [
-            (&self.bindings.pen, Tool::Pen),
-            (&self.bindings.rectangle, Tool::Rectangle),
-            (&self.bindings.eraser, Tool::Eraser),
-        ]
-        .into_iter()
-        .find_map(|(chord, tool)| chord.modifiers_match(&modifiers).then_some(tool))
+        self.bindings.tool(&modifiers)
     }
 }
 

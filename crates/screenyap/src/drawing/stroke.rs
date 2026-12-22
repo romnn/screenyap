@@ -44,19 +44,30 @@ impl Stroke {
         }
     }
 
-    /// Moves the drawing's end to `point` and returns the geometry whose pixels changed, to be
-    /// widened by the ink's reach before repainting.
-    pub fn extend(&mut self, point: Point) -> Vec<Rect> {
+    /// Moves the drawing's end along `points` and returns the geometry whose pixels changed, to
+    /// be widened by the ink's reach before repainting.
+    ///
+    /// However many points come at once, it is one area for a pen stroke, and a rectangle's edges
+    /// before and after: what it passed in between was never painted.
+    pub fn extend(&mut self, points: &[Point]) -> Vec<Rect> {
+        let Some(&end) = points.last() else {
+            return Vec::new();
+        };
         match self.shape {
             Shape::Pen => {
-                let last = self.points.last().copied().unwrap_or(point);
-                self.points.push(point);
-                vec![Rect::spanning(last, point)]
+                let from = self.points.last().copied().unwrap_or(end);
+                self.points.extend(points);
+                let changed = points
+                    .iter()
+                    .fold(Rect::spanning(from, from), |changed, &point| {
+                        changed.including(point)
+                    });
+                vec![changed]
             }
             Shape::Rectangle => {
                 let mut changed = self.edges();
                 self.points.truncate(1);
-                self.points.push(point);
+                self.points.push(end);
                 changed.extend(self.edges());
                 changed
             }
@@ -257,7 +268,7 @@ mod tests {
     #[test]
     fn a_horizontal_stroke_reports_visible_bounds_and_samples_along_it() {
         let mut stroke = Stroke::new(Shape::Pen, at(100.0, 50.0), time());
-        stroke.extend(at(200.0, 50.0));
+        stroke.extend(&[at(200.0, 50.0)]);
         let drawing = stroke.finish(time(), 2.0);
 
         // The bounds cover the ink, five logical pixels wide at twice the scale.
@@ -279,8 +290,8 @@ mod tests {
     #[test]
     fn a_rectangle_repaints_its_old_and_new_edges_and_samples_its_outline() {
         let mut rectangle = Stroke::new(Shape::Rectangle, at(0.0, 0.0), time());
-        rectangle.extend(at(100.0, 50.0));
-        let changed = rectangle.extend(at(200.0, 100.0));
+        rectangle.extend(&[at(100.0, 50.0)]);
+        let changed = rectangle.extend(&[at(200.0, 100.0)]);
 
         // Four edges of the old rectangle and four of the new one.
         assert_eq!(changed.len(), 8);
@@ -304,7 +315,7 @@ mod tests {
     #[test]
     fn a_tiny_rectangle_is_accidental_and_a_dot_is_not() {
         let mut rectangle = Stroke::new(Shape::Rectangle, at(10.0, 10.0), time());
-        rectangle.extend(at(11.0, 40.0));
+        rectangle.extend(&[at(11.0, 40.0)]);
         assert!(rectangle.is_accidental(1.0));
 
         let dot = Stroke::new(Shape::Pen, at(10.0, 10.0), time());
@@ -315,7 +326,7 @@ mod tests {
     #[test]
     fn the_eraser_touches_ink_within_its_radius() {
         let mut stroke = Stroke::new(Shape::Pen, at(0.0, 0.0), time());
-        stroke.extend(at(100.0, 0.0));
+        stroke.extend(&[at(100.0, 0.0)]);
 
         // Crossing the stroke, passing close to it, and staying away from it.
         assert!(stroke.touched_by(at(50.0, -30.0), at(50.0, 30.0), 1.0));

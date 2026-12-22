@@ -12,6 +12,7 @@
 //! The async API sends it commands and wakes it with a client message to its control window,
 //! which also owns the clipboard selection.
 
+mod chords;
 mod clipboard;
 mod desktop;
 mod ink;
@@ -32,7 +33,9 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::drawing::{FinishedDrawing, Tool};
 use crate::geometry::{Point, Rect};
+use crate::keys::Bindings;
 use crate::platform::WindowInfo;
+use chords::Chords;
 use pill::Pill;
 use setup::Setup;
 use state::State;
@@ -62,8 +65,13 @@ impl std::fmt::Debug for Overlay {
 /// What the overlay thread is asked to do.
 enum Command {
     /// Shows the ink window for a recording, with `scale` overlay pixels per logical pixel, and
-    /// `pill` if the recorded area holds one.
-    Begin { scale: f64, pill: Option<Pill> },
+    /// `pill` if the recorded area holds one; `shown` is answered once the X server has it and
+    /// gives the overlay the presses made with a chord, or with false without a compositor.
+    Begin {
+        scale: f64,
+        pill: Option<Pill>,
+        shown: oneshot::Sender<bool>,
+    },
     /// Updates the time on the recording pill.
     Tick,
     /// Removes the recording pill and leaves the drawings.
@@ -99,23 +107,24 @@ type Query = Box<dyn FnOnce(&RustConnection, &Setup) + Send>;
 impl Overlay {
     /// Connects to the X server named by `DISPLAY` and starts the overlay's thread.
     ///
+    /// `x11_session` holds the configured chords in an X11 session, whose X server hands the
+    /// overlay every press made with them and blends its transparent windows only through a
+    /// compositing manager; it is `None` under XWayland, where the Wayland compositor does both.
+    ///
     /// # Errors
     ///
     /// Returns an error when there is no X server or it has no 32-bit visual for transparent
     /// windows.
-    /// `needs_compositing_manager` is true for an X11 session, whose X server blends the
-    /// overlay's transparent windows only through one, and false under XWayland, where the
-    /// Wayland compositor blends them.
     pub fn connect(
         drawings: mpsc::UnboundedSender<FinishedDrawing>,
-        needs_compositing_manager: bool,
+        x11_session: Option<&Bindings>,
     ) -> eyre::Result<Self> {
         let (connection, screen) = x11rb::connect(None).wrap_err(
             "screenyap draws through X11, which Wayland desktops provide as XWayland, and could not \
              connect to it; is DISPLAY set?",
         )?;
         let connection = Arc::new(connection);
-        let setup = Setup::create(&connection, screen, needs_compositing_manager)?;
+        let setup = Setup::create(&connection, screen, x11_session.is_some())?;
         let (commands, receiver) = std_mpsc::channel();
         let (stopped_sender, stopped) = watch::channel(None);
         let (screen_sender, screen) = watch::channel(0);
@@ -127,7 +136,14 @@ impl Overlay {
             stopped,
             screen,
         };
-        let state = State::new(connection, setup, receiver, drawings, screen_sender);
+        let state = State::new(
+            connection,
+            setup,
+            x11_session.map_or_else(Chords::none, Chords::new),
+            receiver,
+            drawings,
+            screen_sender,
+        );
         std::thread::Builder::new()
             .name("overlay".to_owned())
             .spawn(move || {
@@ -152,11 +168,23 @@ impl Overlay {
     /// Shows the overlay for a recording of `recorded`, in the overlay's pixels, with `scale`
     /// overlay pixels per logical pixel, and the recording pill at the bottom of that area; says
     /// whether it shows the pill, which an area too small to hold it goes without.
-    pub fn begin(&self, scale: f64, recorded: Rect) -> eyre::Result<bool> {
+    ///
+    /// Drawing works once this returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the overlay cannot show.
+    pub async fn begin(&self, scale: f64, recorded: Rect) -> eyre::Result<bool> {
         let pill = Pill::new(recorded, scale);
-        let shown = pill.is_some();
-        self.send(Command::Begin { scale, pill })?;
-        Ok(shown)
+        let has_pill = pill.is_some();
+        let (shown, reply) = oneshot::channel();
+        self.send(Command::Begin { scale, pill, shown })?;
+        let shown = reply.await.wrap_err("the drawing overlay stopped")?;
+        eyre::ensure!(
+            shown,
+            "no compositing manager runs, which the drawings need"
+        );
+        Ok(has_pill)
     }
 
     /// Updates the time on the recording pill, repainting it when the shown second changed.
@@ -236,6 +264,13 @@ impl Overlay {
             .wrap_err("failed to find the pointer")
     }
 
+    /// How many of the overlay's pixels make one logical pixel in an X11 session.
+    pub async fn scale(&self) -> eyre::Result<f64> {
+        self.query(desktop::scale)
+            .await
+            .wrap_err("failed to find the desktop's scale")
+    }
+
     /// Whether a compositing manager runs, which the overlay needs on an X11 session.
     pub async fn composited(&self) -> eyre::Result<bool> {
         self.query(desktop::composited)
@@ -275,6 +310,180 @@ impl Overlay {
         self.connection
             .send_event(false, self.control, EventMask::NO_EVENT, wake)?;
         self.connection.flush()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod integration_tests {
+    use std::time::{Duration, Instant};
+
+    use x11rb::protocol::xproto::{
+        BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ImageFormat, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
+        MOTION_NOTIFY_EVENT,
+    };
+    use x11rb::protocol::xtest::ConnectionExt as _;
+    use x11rb::wrapper::ConnectionExt as _;
+
+    use super::*;
+    use crate::keys::BindingsSpec;
+
+    fn bindings() -> eyre::Result<Bindings> {
+        Ok(Bindings::parse(&BindingsSpec {
+            record_screen: "Alt Alt",
+            record_window: "Ctrl+Super+W",
+            hide: "Ctrl+Super+H",
+            pen: "Ctrl",
+            rectangle: "Ctrl+Shift",
+            eraser: "Ctrl+Alt",
+        })?)
+    }
+
+    /// Every stroke becomes a drawing, although its press comes right after the pen's key and
+    /// screenyap hears of the key only later, as on a busy machine.
+    #[tokio::test]
+    async fn quick_strokes_all_become_drawings() -> eyre::Result<()> {
+        const STROKES: i16 = 30;
+        /// The left Ctrl key, on every keyboard map an X server starts with.
+        const LEFT_CTRL: u8 = 37;
+
+        let (sender, mut drawings) = mpsc::unbounded_channel();
+        let overlay = Overlay::connect(sender, Some(&bindings()?))?;
+        let (pointer, number) = x11rb::connect(None)?;
+        let root = pointer.setup().roots[number].root;
+        let recorded = overlay.monitors().await?[0];
+        overlay.begin(2.0, recorded).await?;
+        let send = |kind: u8, button: u8, x: i16, y: i16| -> eyre::Result<()> {
+            pointer.xtest_fake_input(kind, button, 0, root, x, y, 0)?;
+            pointer.sync()?;
+            Ok(())
+        };
+        // Where each stroke starts, apart from every other.
+        let start = |stroke: i16| (400 + (stroke % 10) * 120, 200 + (stroke / 10) * 200);
+        let mut waits = Vec::new();
+        for stroke in 0..STROKES {
+            let (x, y) = start(stroke);
+            send(MOTION_NOTIFY_EVENT, 0, x, y)?;
+            send(KEY_PRESS_EVENT, LEFT_CTRL, 0, 0)?;
+            send(BUTTON_PRESS_EVENT, 1, x, y)?;
+            for step in 1..=10 {
+                send(MOTION_NOTIFY_EVENT, 0, x + step * 10, y + step * 10)?;
+                tokio::time::sleep(Duration::from_millis(8)).await;
+                if step == 6 {
+                    overlay.set_tool(Some(Tool::Pen)).await?;
+                }
+            }
+            // The ink reaches the end of the stroke.
+            let asked = Instant::now();
+            let (end_x, end_y) = (x + 98, y + 98);
+            while asked.elapsed() < Duration::from_secs(2) {
+                let seen = pointer
+                    .get_image(ImageFormat::Z_PIXMAP, root, end_x, end_y, 1, 1, u32::MAX)?
+                    .reply()?;
+                if seen.data.get(2).is_some_and(|red| *red > 128) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            waits.push(asked.elapsed());
+            send(BUTTON_RELEASE_EVENT, 1, x + 100, y + 100)?;
+            send(KEY_RELEASE_EVENT, LEFT_CTRL, 0, 0)?;
+            overlay.set_tool(None).await?;
+        }
+        waits.sort_unstable();
+        let mut missing: Vec<i16> = (0..STROKES).collect();
+        while let Ok(Some(drawing)) =
+            tokio::time::timeout(Duration::from_secs(2), drawings.recv()).await
+        {
+            missing.retain(|stroke| {
+                let (x, y) = start(*stroke);
+                let (left, top) = (drawing.bounds.x, drawing.bounds.y);
+                (left - f64::from(x)).abs() > 20.0 || (top - f64::from(y)).abs() > 20.0
+            });
+        }
+        let report = format!(
+            "strokes that became no drawing: {missing:?} of {STROKES}; ink shows after {:?}, at \
+             worst {:?}",
+            waits[waits.len() / 2],
+            waits[waits.len() - 1]
+        );
+        eprintln!("{report}");
+        assert!(missing.is_empty(), "{report}");
+        Ok(())
+    }
+
+    /// Ink keeps up with a mouse that reports a thousand motions a second, for a pen stroke and a
+    /// large rectangle: once the mouse stops, the ink is where it stopped.
+    #[tokio::test]
+    async fn ink_keeps_up_with_a_fast_mouse() -> eyre::Result<()> {
+        const MOTIONS: i16 = 1_000;
+
+        let (sender, _drawings) = mpsc::unbounded_channel();
+        let overlay = Overlay::connect(sender, Some(&bindings()?))?;
+        let (pointer, number) = x11rb::connect(None)?;
+        let screen = &pointer.setup().roots[number];
+        let root = screen.root;
+        let (width, height) = (screen.width_in_pixels, screen.height_in_pixels);
+        overlay.begin(2.0, overlay.monitors().await?[0]).await?;
+        let send = |kind: u8, button: u8, x: i16, y: i16| -> eyre::Result<()> {
+            pointer.xtest_fake_input(kind, button, 0, root, x, y, 0)?;
+            pointer.flush()?;
+            Ok(())
+        };
+        let mut behind = Vec::new();
+        for tool in [Tool::Pen, Tool::Rectangle] {
+            send(MOTION_NOTIFY_EVENT, 0, 50, 50)?;
+            overlay.set_tool(Some(tool)).await?;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            send(BUTTON_PRESS_EVENT, 1, 50, 50)?;
+            let started = Instant::now();
+            #[expect(clippy::cast_possible_truncation, reason = "inside the screen")]
+            let place = |size: u16, share: f64| (f64::from(size) * share) as i16;
+            // Back and forth over most of the screen.
+            let at = |step: i16| {
+                let share = (f64::from(step) / 90.0).sin().mul_add(0.4, 0.5);
+                (place(width, share), place(height, share))
+            };
+            for step in 1..=MOTIONS {
+                let (x, y) = at(step);
+                send(MOTION_NOTIFY_EVENT, 0, x, y)?;
+                let due = started + Duration::from_millis(u64::from(step.unsigned_abs()));
+                tokio::time::sleep_until(due.into()).await;
+            }
+            // The mouse stops where no ink is yet, at the time its motions were due to end: the X
+            // server falling behind on them is lag too.
+            let stopped = started + Duration::from_millis(u64::from(MOTIONS.unsigned_abs()));
+            let (x, y) = (place(width, 0.9), place(height, 0.2));
+            send(MOTION_NOTIFY_EVENT, 0, x, y)?;
+            while stopped.elapsed() < Duration::from_secs(20) {
+                let seen = pointer
+                    .get_image(ImageFormat::Z_PIXMAP, root, x, y, 1, 1, u32::MAX)?
+                    .reply()?;
+                if seen.data.get(2).is_some_and(|red| *red > 128) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            behind.push((tool, stopped.elapsed()));
+            eprintln!(
+                "{tool:?}: the ink arrived {:?} after the mouse stopped",
+                stopped.elapsed()
+            );
+            send(BUTTON_RELEASE_EVENT, 1, x, y)?;
+            overlay.set_tool(None).await?;
+            // A right-click with a tool clears the drawings.
+            overlay.set_tool(Some(Tool::Pen)).await?;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            send(BUTTON_PRESS_EVENT, 3, x, y)?;
+            send(BUTTON_RELEASE_EVENT, 3, x, y)?;
+            overlay.set_tool(None).await?;
+        }
+        assert!(
+            behind
+                .iter()
+                .all(|(_, wait)| *wait < Duration::from_millis(500)),
+            "{behind:?}"
+        );
         Ok(())
     }
 }

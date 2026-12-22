@@ -11,12 +11,14 @@ use x11rb::CURRENT_TIME;
 use x11rb::connection::Connection as _;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
-    ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt as _, StackMode, Window,
+    ButtonPressEvent, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt as _, StackMode,
+    Window,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 use super::Command;
+use super::chords::Chords;
 use super::desktop;
 use super::ink;
 use super::pill::Pill;
@@ -75,9 +77,18 @@ pub(super) struct State {
     /// the compositing manager went away.
     screen: watch::Sender<u64>,
     ready_at: Instant,
+    chords: Chords,
+    /// The tool whose keys are down, as far as screenyap has heard of them.
+    held: Option<Tool>,
     pub(super) mode: Mode,
     pub(super) strokes: Vec<Stroke>,
     pub(super) scale: f64,
+    /// Where the pointer went since the last repaint.
+    ///
+    /// A mouse reports up to a thousand motions a second, more than can each be painted: handled
+    /// one by one they pile up behind the painting, and the ink falls further behind for as long
+    /// as the mouse moves.
+    moved: Vec<Point>,
     /// Areas of the ink window to repaint once the queued events are handled.
     pub(super) damage: Vec<Rect>,
     pub(super) clipboard: Option<Vec<u8>>,
@@ -89,6 +100,7 @@ impl State {
     pub(super) fn new(
         connection: Arc<RustConnection>,
         setup: Setup,
+        chords: Chords,
         commands: std_mpsc::Receiver<Command>,
         drawings: mpsc::UnboundedSender<FinishedDrawing>,
         screen: watch::Sender<u64>,
@@ -100,9 +112,12 @@ impl State {
             drawings,
             screen,
             ready_at: Instant::now() + SETTLE_TIME,
+            chords,
+            held: None,
             mode: Mode::Hidden,
             strokes: Vec::new(),
             scale: 1.0,
+            moved: Vec::new(),
             damage: Vec::new(),
             clipboard: None,
             pill: None,
@@ -122,12 +137,17 @@ impl State {
                 events += 1;
             }
             batch.record("events", events);
+            self.follow_pointer()?;
             self.repaint()?;
             self.connection.flush()?;
         }
     }
 
     fn handle(&mut self, event: Event) -> eyre::Result<()> {
+        // Anything else happens where the pointer has got to.
+        if !matches!(event, Event::MotionNotify(_)) {
+            self.follow_pointer()?;
+        }
         let windows = self.setup.windows;
         match event {
             Event::ClientMessage(message) if message.type_ == self.setup.atoms.wake => {
@@ -135,22 +155,39 @@ impl State {
                     self.command(command)?;
                 }
             }
+            Event::ButtonPress(press) if press.event == self.setup.root => {
+                self.claimed_press(&press)?;
+            }
             Event::ButtonPress(press) if press.event == windows.catch => {
                 self.press(press.detail, root_point(press.root_x, press.root_y))?;
             }
-            Event::MotionNotify(motion) if motion.event == windows.catch => {
-                self.motion(root_point(motion.root_x, motion.root_y))?;
+            Event::MotionNotify(motion)
+                if [windows.catch, self.setup.root].contains(&motion.event) =>
+            {
+                self.moved.push(root_point(motion.root_x, motion.root_y));
             }
-            Event::ButtonRelease(release) if release.event == windows.catch => {
+            Event::ButtonRelease(release)
+                if [windows.catch, self.setup.root].contains(&release.event) =>
+            {
                 self.release(release.detail, root_point(release.root_x, release.root_y))?;
+                // A press made with a chord brought its tool along; now the keys decide again.
+                self.switch_tool(self.held)?;
             }
             Event::Expose(expose) if expose.window == windows.ink => {
-                self.damage.push(Rect {
+                let exposed = Rect {
                     x: f64::from(expose.x) - f64::from(OVERHANG),
                     y: f64::from(expose.y) - f64::from(OVERHANG),
                     width: f64::from(expose.width),
                     height: f64::from(expose.height),
-                });
+                };
+                // The X server has already cleared it to the window's transparent background, so
+                // only what is drawn there is sent: the whole of a large screen is 85 MB, and a
+                // tool chord pressed meanwhile waits behind it and loses its first stroke.
+                let shown: Vec<Rect> = self
+                    .shown()
+                    .filter_map(|bounds| bounds.intersect(&exposed))
+                    .collect();
+                self.damage.extend(shown);
             }
             Event::Expose(expose) if expose.window == windows.catch => self.draw_outline()?,
             Event::EnterNotify(enter) if enter.event == windows.catch => {
@@ -187,11 +224,14 @@ impl State {
     fn command(&mut self, command: Command) -> eyre::Result<()> {
         let windows = self.setup.windows;
         match command {
-            Command::Begin { scale, pill } => {
+            Command::Begin { scale, pill, shown } => {
                 if !self.blended()? {
                     // The capture of this take ends on the change, and the take with it.
                     tracing::warn!("no compositing manager runs; the overlay stays hidden");
                     self.screen_changed();
+                    if shown.send(false).is_err() {
+                        tracing::debug!("nobody waited for the overlay to show");
+                    }
                     return Ok(());
                 }
                 self.settle();
@@ -205,8 +245,14 @@ impl State {
                 self.damage.extend(self.pill.as_ref().map(Pill::bounds));
                 self.connection.map_window(windows.ink)?;
                 self.raise(windows.ink)?;
+                self.claim_chords()?;
+                self.connection.sync()?;
+                if shown.send(true).is_err() {
+                    tracing::debug!("nobody waited for the overlay to show");
+                }
             }
             Command::End => {
+                self.chords.release(&self.connection, self.setup.root)?;
                 self.strokes.clear();
                 self.damage.clear();
                 self.pill = None;
@@ -230,6 +276,7 @@ impl State {
                     .extend(self.pill.take().as_ref().map(Pill::bounds));
             }
             Command::SetTool { tool, finished } => {
+                self.held = tool;
                 let drawing = self.set_tool(tool)?;
                 if finished.send(drawing).is_err() {
                     tracing::debug!("nobody waited for the tool change");
@@ -275,8 +322,55 @@ impl State {
         Ok(())
     }
 
+    /// Takes a press the X server gave the overlay for its modifiers, with the tool they ask for.
+    fn claimed_press(&mut self, press: &ButtonPressEvent) -> eyre::Result<()> {
+        if let Some(tool) = self.chords.tool(press.state) {
+            self.switch_tool(Some(tool))?;
+            self.press(press.detail, root_point(press.root_x, press.root_y))?;
+        }
+        Ok(())
+    }
+
+    /// Changes the tool and reports the drawing this finished, if any, as a release does.
+    fn switch_tool(&mut self, tool: Option<Tool>) -> eyre::Result<()> {
+        if let Some(drawing) = self.set_tool(tool)?
+            && self.drawings.send(drawing).is_err()
+        {
+            tracing::debug!("a drawing finished after the daemon stopped");
+        }
+        Ok(())
+    }
+
+    fn claim_chords(&self) -> eyre::Result<()> {
+        let Setup {
+            root, crosshair, ..
+        } = self.setup;
+        self.chords.claim(&self.connection, root, crosshair)?;
+        Ok(())
+    }
+
+    /// The areas the drawings and the pill cover.
+    fn shown(&self) -> impl Iterator<Item = Rect> {
+        let in_progress = match &self.mode {
+            Mode::Drawing {
+                drag: Some(Drag::Ink(stroke)),
+                ..
+            } => Some(stroke),
+            _ => None,
+        };
+        let reach = ink::reach(self.scale);
+        self.strokes
+            .iter()
+            .chain(in_progress)
+            .map(move |stroke| stroke.bounds().grown(reach))
+            .chain(self.pill.as_ref().map(Pill::bounds))
+    }
+
     fn set_tool(&mut self, tool: Option<Tool>) -> eyre::Result<Option<FinishedDrawing>> {
         let catch = self.setup.windows.catch;
+        if matches!(&self.mode, Mode::Drawing { tool: active, .. } if *active == tool) {
+            return Ok(None);
+        }
         let finished = self.finish_drag();
         let Mode::Drawing { tool: active, .. } = &mut self.mode else {
             return Ok(None);
@@ -344,7 +438,12 @@ impl State {
         Ok(())
     }
 
-    fn motion(&mut self, point: Point) -> eyre::Result<()> {
+    /// Takes a drag along where the pointer went.
+    fn follow_pointer(&mut self) -> eyre::Result<()> {
+        let moved = std::mem::take(&mut self.moved);
+        let Some(&end) = moved.last() else {
+            return Ok(());
+        };
         match &mut self.mode {
             Mode::Drawing {
                 drag: Some(Drag::Ink(stroke)),
@@ -353,7 +452,7 @@ impl State {
                 let reach = ink::reach(self.scale);
                 self.damage.extend(
                     stroke
-                        .extend(point)
+                        .extend(&moved)
                         .into_iter()
                         .map(|changed| changed.grown(reach)),
                 );
@@ -362,13 +461,16 @@ impl State {
                 drag: Some(Drag::Erase { last }),
                 ..
             } => {
-                let from = std::mem::replace(last, point);
-                self.erase(from, point);
+                let mut from = std::mem::replace(last, end);
+                for to in moved {
+                    self.erase(from, to);
+                    from = to;
+                }
             }
             Mode::Selecting {
                 from: Some(_), to, ..
             } => {
-                let previous = std::mem::replace(to, point);
+                let previous = std::mem::replace(to, end);
                 self.clear_outline(previous)?;
                 self.draw_outline()?;
             }
@@ -489,6 +591,7 @@ impl State {
                     tracing::debug!("a drawing finished after the daemon stopped");
                 }
                 self.mode = Mode::Hidden;
+                self.chords.release(&self.connection, self.setup.root)?;
                 self.connection.unmap_window(self.setup.windows.catch)?;
                 self.connection.unmap_window(self.setup.windows.ink)?;
             }
@@ -518,18 +621,15 @@ impl State {
         }
         let ink = self.setup.windows.ink;
         if hidden {
+            self.chords.release(&self.connection, self.setup.root)?;
             self.connection.unmap_window(ink)?;
         } else {
+            self.claim_chords()?;
             self.connection.map_window(ink)?;
             self.raise(ink)?;
             // Painted at once rather than at its expose, so the ink is back when this returns.
-            let (width, height) = self.setup.size;
-            self.damage.push(Rect {
-                x: 0.0,
-                y: 0.0,
-                width: f64::from(width),
-                height: f64::from(height),
-            });
+            let shown: Vec<Rect> = self.shown().collect();
+            self.damage.extend(shown);
             self.repaint()?;
         }
         self.connection.sync()?;
