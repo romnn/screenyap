@@ -72,10 +72,11 @@ On Debian and Ubuntu:
 
 ```bash
 sudo apt install gstreamer1.0-pipewire gstreamer1.0-plugins-good \
-    gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
+    gstreamer1.0-plugins-ugly gstreamer1.0-libav
 ```
 
-With an NVIDIA GPU and its driver, screenyap encodes the video on the GPU, so a busy machine does not slow the recording down.
+It records with any GPU, encoding the video on the CPU.
+With an NVIDIA GPU, its driver and `gstreamer1.0-plugins-bad`, it encodes on the GPU instead, so a busy machine does not slow the recording down.
 
 <details>
 <summary><strong>Building from source</strong>, with the packages the build needs<br /></summary>
@@ -179,7 +180,7 @@ Every setting is optional.
 # The default is ~/Videos/screenyap on Linux and ~/Movies/screenyap on macOS.
 output_dir = "~/Videos/screenyap"
 
-# A short chime when a recording starts and stops, played while the microphone is off.
+# A short chime when a recording starts and stops, kept out of the recording.
 sounds = true
 
 # A recording or hiding key is modifiers and one other key, or modifiers tapped twice,

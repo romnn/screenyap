@@ -305,6 +305,10 @@ impl Desktop {
             Session::X11
         };
         tracing::info!(?session, "connecting to the desktop");
+        match session {
+            Session::Wayland => capture::check_portal()?,
+            Session::X11 => capture::check_x11()?,
+        }
         let connection = zbus::Connection::session().await?;
         let notifier = notify::Notifier::start(&connection).await?;
         let overlay = Overlay::connect(drawings.clone(), session == Session::X11)?;

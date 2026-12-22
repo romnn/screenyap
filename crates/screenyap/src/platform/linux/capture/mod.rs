@@ -31,7 +31,6 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use tokio::sync::watch;
 
-use crate::chime::{self, Chime};
 use crate::clock::MonotonicTime;
 use crate::geometry::{Point, Rect};
 use crate::platform::placement::{Placement, place_on_monitors};
@@ -83,13 +82,50 @@ pub enum Screen<'a> {
     },
 }
 
+/// Fails when GStreamer cannot record the portal's screen cast.
+pub fn check_portal() -> eyre::Result<()> {
+    pipeline::check(&pipeline::screen_source(-1, 0))
+}
+
+/// Fails when GStreamer cannot record an X server's screen.
+pub fn check_x11() -> eyre::Result<()> {
+    pipeline::check(&pipeline::x11_source(Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 1.0,
+        height: 1.0,
+    }))
+}
+
+/// The pipeline's running time now.
+fn running_now(pipeline: &gst::Pipeline) -> Option<u64> {
+    let now = pipeline.clock()?.time().nseconds();
+    now.checked_sub(pipeline.base_time()?.nseconds())
+}
+
+/// A capture's microphone, silenced until this is dropped.
+#[derive(Debug)]
+pub struct Muted {
+    pipeline: gst::Pipeline,
+    timing: Arc<Timing>,
+}
+
+impl Drop for Muted {
+    fn drop(&mut self) {
+        // A pipeline that has stopped has nothing more to hear.
+        if let Some(running) = running_now(&self.pipeline) {
+            self.timing.unmute(running);
+        }
+    }
+}
+
 impl Capture {
     /// Starts recording one monitor of `screen`, and the microphone.
     ///
     /// # Errors
     ///
-    /// Returns an error when the user cancels the portal dialog, a GStreamer element is missing,
-    /// or the pipeline does not deliver a first frame.
+    /// Returns an error when the user cancels the portal dialog, or the pipeline does not deliver
+    /// a first frame.
     pub async fn start(request: CaptureRequest, screen: Screen<'_>) -> eyre::Result<Self> {
         match screen {
             Screen::Portal { monitors } => Self::start_portal(request, monitors).await,
@@ -106,7 +142,6 @@ impl Capture {
         request: CaptureRequest,
         monitors: Option<&[Rect]>,
     ) -> eyre::Result<Self> {
-        pipeline::check_elements(pipeline::PORTAL_SOURCE)?;
         let mut stream = portal::open_portal_stream(true).await?;
         let mut placed = place(&stream, monitors, request.region);
         if placed.is_err() && stream.restored {
@@ -144,7 +179,6 @@ impl Capture {
         pointer: Point,
         changes: watch::Receiver<u64>,
     ) -> eyre::Result<Self> {
-        pipeline::check_elements(pipeline::X11_SOURCE)?;
         let Placement { region, .. } = place_on_monitors(monitors, pointer, request.region)?;
         // The source reads only the region, so nothing needs cropping afterwards.
         let source = pipeline::x11_source(region);
@@ -168,9 +202,6 @@ impl Capture {
         region: Rect,
         guard: Option<pipeline::ScreenGuard>,
     ) -> eyre::Result<Self> {
-        if request.chime {
-            chime::announce(Chime::Start).await;
-        }
         let mut encoders = pipeline::Encoder::candidates().into_iter().peekable();
         while let Some(encoder) = encoders.next() {
             let started =
@@ -292,7 +323,7 @@ impl Capture {
     /// Cuts everything from now on out of the video and the audio until [`Capture::resume`],
     /// and returns where the cut is in the video; `None` before time zero.
     pub fn pause(&self) -> Option<Duration> {
-        let running = self.running_now()?;
+        let running = running_now(&self.pipeline)?;
         let at = self.timing.position(running);
         self.timing.pause(running);
         at
@@ -300,15 +331,20 @@ impl Capture {
 
     /// Ends the cut [`Capture::pause`] began.
     pub fn resume(&self) {
-        if let Some(running) = self.running_now() {
+        if let Some(running) = running_now(&self.pipeline) {
             self.timing.resume(running);
         }
     }
 
-    /// The pipeline's running time now.
-    fn running_now(&self) -> Option<u64> {
-        let now = self.pipeline.clock()?.time().nseconds();
-        now.checked_sub(self.pipeline.base_time()?.nseconds())
+    /// Silences the microphone, moving nothing in time, until the returned [`Muted`] is dropped.
+    pub fn mute(&self) -> Muted {
+        if let Some(running) = running_now(&self.pipeline) {
+            self.timing.mute(running);
+        }
+        Muted {
+            pipeline: self.pipeline.clone(),
+            timing: Arc::clone(&self.timing),
+        }
     }
 
     /// Resolves when the capture ends on its own, because a source stopped or failed.

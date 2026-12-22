@@ -45,18 +45,6 @@ pub(super) fn shut_down(pipeline: &gst::Pipeline) {
 }
 
 /// The screen source reading PipeWire node `node` through the portal's connection `fd`.
-/// The element that reads the portal's screen cast, and where it comes from.
-pub(super) const PORTAL_SOURCE: (&str, &str) = (
-    "pipewiresrc",
-    "the GStreamer PipeWire plugin (gstreamer1.0-pipewire)",
-);
-
-/// The element that reads an X server's screen, and where it comes from.
-pub(super) const X11_SOURCE: (&str, &str) = (
-    "ximagesrc",
-    "the GStreamer good plugins (gstreamer1.0-plugins-good)",
-);
-
 pub(super) fn screen_source(fd: i32, node: u32) -> String {
     format!(
         "pipewiresrc name=src fd={fd} path={node} do-timestamp=true keepalive-time={KEEPALIVE_MS}"
@@ -64,11 +52,15 @@ pub(super) fn screen_source(fd: i32, node: u32) -> String {
 }
 
 /// Reads `area` of the X server's screen at the recording's frame rate.
+///
+/// With `use-damage`, its default, `ximagesrc` copies each changed rectangle on its own, which on
+/// a 6144×3456 screen took the X server five to ten times as long as copying the whole screen and
+/// made the desktop stutter.
 pub(super) fn x11_source(area: Rect) -> String {
     let [left, top, right, bottom] = x11_crop(area);
     format!(
         "ximagesrc name=src startx={left} starty={top} endx={right} endy={bottom} \
-         show-pointer=true do-timestamp=true ! video/x-raw,framerate={FRAMES_PER_SECOND}/1"
+         show-pointer=true use-damage=false do-timestamp=true ! video/x-raw,framerate={FRAMES_PER_SECOND}/1"
     )
 }
 
@@ -122,7 +114,7 @@ pub(super) fn end_on_change(pipeline: &gst::Pipeline, guard: ScreenGuard) -> eyr
     let reading = source.clone();
     static_pad(&source, "src")?.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
         if seen.has_changed().unwrap_or(false) || crop(&reading) != requested {
-            gst::PadProbeReturn::Drop
+            gst::PadProbeReturn::Handled
         } else {
             gst::PadProbeReturn::Ok
         }
@@ -171,15 +163,24 @@ impl Encoder {
     }
 
     /// The pipeline from raw frames to the encoder, which is named `encoder`.
-    fn description(self) -> &'static str {
+    fn description(self) -> String {
         match self {
             // Constant quality without a rate cap, as with `x264enc`, from `NV12` that
             // `videoconvert` makes: given `BGRx` it converts the colors itself, worse.
             // A keyframe every 10 seconds, as `x264enc` sets by default.
             Self::Nvenc => {
-                "videoconvert n-threads=4 ! video/x-raw,format=NV12 \
-                 ! nvautogpuh264enc name=encoder preset=p4 tune=low-latency rc-mode=constqp \
-                     qp-const-i=20 qp-const-p=20 bframes=0 gop-size=600"
+                // GStreamer 1.26 renamed the rate control's properties.
+                let (major, minor, _, _) = gst::version();
+                let rate_control = if (major, minor) < (1, 26) {
+                    "rate-control=cqp qp-i=20 qp-p=20"
+                } else {
+                    "rc-mode=constqp qp-const-i=20 qp-const-p=20"
+                };
+                format!(
+                    "videoconvert n-threads=4 ! video/x-raw,format=NV12 \
+                     ! nvautogpuh264enc name=encoder preset=p4 tune=low-latency gop-size=600 \
+                         {rate_control}"
+                )
             }
             // Constant quality, quantizer 20, which keeps text sharp.
             // In that mode `x264enc` also caps the rate at its `bitrate`, 2 Mbit/s unless set,
@@ -190,11 +191,10 @@ impl Encoder {
             // every frame at 2560×1440, which on a 48-core machine took 2.7 times the CPU of
             // four threads and encoded slower, starving XWayland and the compositor that draw
             // the ink.
-            Self::X264 => {
-                "videoconvert n-threads=4 ! video/x-raw,format=I420 \
+            Self::X264 => "videoconvert n-threads=4 ! video/x-raw,format=I420 \
                  ! x264enc name=encoder tune=zerolatency speed-preset=veryfast pass=qual \
                      quantizer=20 threads=4 vbv-buf-capacity=0"
-            }
+                .to_owned(),
         }
     }
 }
@@ -231,11 +231,6 @@ pub(super) fn description(
     video: &Path,
     encoder: Encoder,
 ) -> String {
-    let audio_encoder = if gst::ElementFactory::find("avenc_aac").is_some() {
-        "avenc_aac"
-    } else {
-        "voaacenc"
-    };
     let video = video.display().to_string().replace('"', r#"\""#);
     let video_encoder = encoder.description();
     // The microphone's queues are unbounded, so the microphone never waits on the video encoder,
@@ -272,7 +267,7 @@ pub(super) fn description(
              ! videoconvert ! video/x-raw,format=BGRx \
              ! appsink name=frames max-buffers=1 drop=true sync=false \
          split. ! {video_encoder} \
-             ! video/x-h264,profile=high ! h264parse ! queue ! mux. \
+             ! video/x-h264,profile=high ! queue ! mux. \
          {microphone} ! audioconvert ! audioresample \
              ! audio/x-raw,rate=48000,channels=1 \
              ! queue name=audio max-size-time=0 max-size-buffers=0 max-size-bytes=0 ! speech. \
@@ -281,7 +276,7 @@ pub(super) fn description(
          audiomixer name=speech latency=3000000000 discont-wait=0 alignment-threshold=0 \
              ! audio/x-raw,rate=48000,channels=1 \
              ! queue max-size-time=0 max-size-buffers=0 max-size-bytes=0 \
-             ! {audio_encoder} name=audio_encoder \
+             ! avenc_aac name=audio_encoder \
              ! queue max-size-time=0 max-size-buffers=0 max-size-bytes=0 ! mux. \
          mp4mux name=mux fragment-duration=1000 \
          ! filesink buffer-mode=unbuffered location=\"{video}\""
@@ -365,6 +360,9 @@ pub(super) fn size_from_negotiated_caps(
 /// a frame from inside a cut after it, so the stills and the encoder get the same frames on the
 /// cut timeline. Audio keeps every sample outside a cut, joining what a cut inside one buffer
 /// leaves on either side.
+///
+/// The probes report a buffer they leave out as `Handled`: the bindings free it themselves, and
+/// `Drop` would make GStreamer free it again and log a critical error for each one.
 pub(super) fn start_tracks_together(
     pipeline: &gst::Pipeline,
     timing: &Arc<Timing>,
@@ -377,10 +375,10 @@ pub(super) fn start_tracks_together(
             .and_then(|buffer| buffer.pts())
             .map(gst::ClockTime::nseconds)
         else {
-            return gst::PadProbeReturn::Drop;
+            return gst::PadProbeReturn::Handled;
         };
         let Some(unpaused) = gate_timing.unpaused(running) else {
-            return gst::PadProbeReturn::Drop;
+            return gst::PadProbeReturn::Handled;
         };
         if unpaused != running
             && let Some(buffer) = info.buffer_mut()
@@ -402,7 +400,7 @@ pub(super) fn start_tracks_together(
         if admitted {
             gst::PadProbeReturn::Ok
         } else {
-            gst::PadProbeReturn::Drop
+            gst::PadProbeReturn::Handled
         }
     });
     // Time zero is the microphone's first audio after the screen started, not the mixer's, which
@@ -425,11 +423,14 @@ pub(super) fn start_tracks_together(
             layout.set(info).ok();
             layout.get()
         }) else {
-            return gst::PadProbeReturn::Drop;
+            return gst::PadProbeReturn::Handled;
         };
+        if let Some(buffer) = info.buffer_mut() {
+            silence_muted(buffer, layout, &audio_timing);
+        }
         match cut_audio(info.buffer(), layout, &audio_timing) {
             Cut::Keep => gst::PadProbeReturn::Ok,
-            Cut::Drop => gst::PadProbeReturn::Drop,
+            Cut::Drop => gst::PadProbeReturn::Handled,
             Cut::Replace(kept) => {
                 info.data = Some(gst::PadProbeData::Buffer(kept));
                 gst::PadProbeReturn::Ok
@@ -437,6 +438,36 @@ pub(super) fn start_tracks_together(
         }
     });
     Ok(())
+}
+
+/// Silences the samples of `buffer` from while the microphone is muted.
+fn silence_muted(buffer: &mut gst::Buffer, layout: &gst_audio::AudioInfo, timing: &Timing) {
+    let Some(running) = buffer.pts().map(gst::ClockTime::nseconds) else {
+        return;
+    };
+    let rate = u64::from(layout.rate());
+    let frame = usize::try_from(layout.bpf()).unwrap_or(0);
+    if rate == 0 || frame == 0 {
+        return;
+    }
+    let samples = u64::try_from(buffer.size() / frame).unwrap_or(u64::MAX);
+    let until = running + samples * 1_000_000_000 / rate;
+    let Some((from, until)) = timing.muted(running, until) else {
+        return;
+    };
+    let byte_at = |time: u64| {
+        let sample = u128::from(time - running) * u128::from(rate) / 1_000_000_000;
+        usize::try_from(sample)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(frame)
+    };
+    let (first, last) = (byte_at(from), byte_at(until));
+    // Zero is silence in every sample format the encoder takes.
+    if let Ok(mut bytes) = buffer.make_mut().map_writable()
+        && let Some(muted) = bytes.get_mut(first..last)
+    {
+        muted.fill(0);
+    }
 }
 
 /// What becomes of an audio buffer at the cuts.
@@ -721,38 +752,17 @@ pub(super) async fn wait_for_start(
     }
 }
 
-/// Fails early, with the package to install, when a GStreamer element is missing.
-pub(super) fn check_elements(source: (&str, &str)) -> eyre::Result<()> {
-    let required = [
-        source,
-        (
-            "pulsesrc",
-            "the GStreamer good plugins (gstreamer1.0-plugins-good)",
-        ),
-        (
-            "x264enc",
-            "the GStreamer ugly plugins (gstreamer1.0-plugins-ugly)",
-        ),
-        (
-            "mp4mux",
-            "the GStreamer good plugins (gstreamer1.0-plugins-good)",
-        ),
-        (
-            "videocrop",
-            "the GStreamer good plugins (gstreamer1.0-plugins-good)",
-        ),
-    ];
-    for (name, package) in required {
-        eyre::ensure!(
-            gst::ElementFactory::find(name).is_some(),
-            "the GStreamer element {name} is missing; install {package}"
-        );
-    }
-    eyre::ensure!(
-        gst::ElementFactory::find("avenc_aac").is_some()
-            || gst::ElementFactory::find("voaacenc").is_some(),
-        "no GStreamer AAC encoder is installed; install gstreamer1.0-libav"
-    );
+/// Fails when GStreamer cannot build a capture from `source`, such as for want of a plugin.
+///
+/// It builds the capture's own description, so it cannot miss an element the capture uses.
+/// The GPU's encoder is not checked, since a take without it encodes with `x264enc`.
+pub(super) fn check(source: &str) -> eyre::Result<()> {
+    let description = description(source, MICROPHONE, Path::new("/dev/null"), Encoder::X264);
+    gst::parse::launch(&description).wrap_err(
+        "screenyap cannot record; on Debian and Ubuntu, install what it needs with \
+         `sudo apt install gstreamer1.0-pipewire gstreamer1.0-plugins-good \
+         gstreamer1.0-plugins-ugly gstreamer1.0-libav`",
+    )?;
     Ok(())
 }
 
@@ -761,6 +771,20 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    /// The check names an element GStreamer lacks, and passes a source it has.
+    #[test]
+    fn the_check_names_a_missing_element() -> eyre::Result<()> {
+        gst::init()?;
+        let missing = check("nosuchsource name=src")
+            .err()
+            .ok_or_eyre("the check passed a source that does not exist")?;
+        assert!(
+            format!("{missing:#}").contains("nosuchsource"),
+            "{missing:#}"
+        );
+        check("videotestsrc name=src")
+    }
 
     /// Each encoder this machine has turns frames into High profile H.264 that the MP4 holds and
     /// the frame reader decodes, at their times.
@@ -774,7 +798,7 @@ mod tests {
             let pipeline = gst::parse::launch(&format!(
                 "videotestsrc num-buffers=120 pattern=ball \
                  ! video/x-raw,width=640,height=360,framerate={FRAMES_PER_SECOND}/1 \
-                 ! {encoder} ! video/x-h264,profile=high ! h264parse \
+                 ! {encoder} ! video/x-h264,profile=high \
                  ! mp4mux fragment-duration=1000 ! filesink location=\"{path}\"",
                 encoder = encoder.description(),
                 path = video.display(),
@@ -807,8 +831,9 @@ mod tests {
         Ok(())
     }
 
-    /// The capture's pipeline over a live test screen and microphone, writing to `video`.
-    fn test_capture(video: &Path) -> eyre::Result<gst::Pipeline> {
+    /// The capture's pipeline over a live test screen and microphone, writing to `video` on
+    /// `timing`'s timeline.
+    fn test_capture(video: &Path, timing: &Arc<Timing>) -> eyre::Result<gst::Pipeline> {
         let pipeline = gst::parse::launch(&description(
             "videotestsrc name=src is-live=true ! video/x-raw,width=320,height=180",
             "audiotestsrc name=mic is-live=true",
@@ -817,7 +842,7 @@ mod tests {
         ))?
         .downcast::<gst::Pipeline>()
         .map_err(|_| eyre::eyre!("not a pipeline"))?;
-        start_tracks_together(&pipeline, &Arc::new(Timing::new()))?;
+        start_tracks_together(&pipeline, timing)?;
         // Nothing takes the frames here, which the appsink would otherwise wait for at the end.
         element(&pipeline, "frames")?.set_property("wait-on-eos", false);
         Ok(pipeline)
@@ -839,7 +864,7 @@ mod tests {
         gst::init()?;
         // The child: record until killed.
         if let Some(video) = std::env::var_os(KILLED_CAPTURE) {
-            let pipeline = test_capture(Path::new(&video))?;
+            let pipeline = test_capture(Path::new(&video), &Arc::new(Timing::new()))?;
             pipeline.set_state(gst::State::Playing)?;
             loop {
                 std::thread::park();
@@ -942,7 +967,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("screenyap-stall-{}", std::process::id()));
         std::fs::create_dir_all(&folder)?;
         let video = folder.join("stalled.mp4");
-        let pipeline = test_capture(&video)?;
+        let pipeline = test_capture(&video, &Arc::new(Timing::new()))?;
         // From 2 s on, the microphone's thread waits until the test lets it go.
         let stall = Arc::new((parking_lot::Mutex::new(true), parking_lot::Condvar::new()));
         let held = Arc::clone(&stall);
@@ -999,6 +1024,82 @@ mod tests {
         let late = crate::platform::read_frames(&video, &wanted, |_, frame| frame.at)?;
         assert_eq!(late.len(), 1, "the video ends before the stall did");
         std::fs::remove_dir_all(&folder)?;
+        Ok(())
+    }
+
+    /// While the microphone is muted, as for the start chime, the take is silent, and nothing in
+    /// it moves: what is heard before and after stays at its own time.
+    #[test]
+    fn a_muted_microphone_is_silent_and_moves_nothing() -> eyre::Result<()> {
+        gst::init()?;
+        let folder = tempfile::tempdir()?;
+        let video = folder.path().join("muted.mp4");
+        let timing = Arc::new(Timing::new());
+        let pipeline = test_capture(&video, &timing)?;
+        let running = || {
+            pipeline
+                .current_running_time()
+                .map(gst::ClockTime::nseconds)
+                .ok_or_eyre("the pipeline is not running")
+        };
+        let position = |running| {
+            timing
+                .position(running)
+                .ok_or_eyre("the capture never started")
+        };
+        pipeline.set_state(gst::State::Playing)?;
+        std::thread::sleep(Duration::from_secs(1));
+        let from = running()?;
+        timing.mute(from);
+        std::thread::sleep(Duration::from_secs(1));
+        let until = running()?;
+        timing.unmute(until);
+        std::thread::sleep(Duration::from_secs(1));
+        let (from, until, stopped) = (position(from)?, position(until)?, position(running()?)?);
+        end_streams(&pipeline)?;
+        let bus = pipeline.bus().ok_or_eyre("the pipeline has no bus")?;
+        let ended = bus.timed_pop_filtered(
+            gst::ClockTime::from_seconds(30),
+            &[gst::MessageType::Eos, gst::MessageType::Error],
+        );
+        pipeline.set_state(gst::State::Null)?;
+        assert!(
+            ended.is_some_and(|message| matches!(message.view(), gst::MessageView::Eos(_))),
+            "the capture did not finish"
+        );
+
+        // The loudest sample in a stretch of the take.
+        let pieces = crate::transcribe::audio::decode(&video)?;
+        let loudest = |start: Duration, end: Duration| {
+            let rate = f64::from(crate::transcribe::audio::SAMPLE_RATE);
+            pieces
+                .iter()
+                .flat_map(|piece| {
+                    piece.samples.iter().enumerate().filter(move |(index, _)| {
+                        #[expect(clippy::cast_precision_loss, reason = "a few seconds of samples")]
+                        let at = piece.offset.as_secs_f64() + *index as f64 / rate;
+                        (start.as_secs_f64()..end.as_secs_f64()).contains(&at)
+                    })
+                })
+                .fold(0.0_f32, |loudest, (_, sample)| loudest.max(sample.abs()))
+        };
+        // The encoder's own delay and the resampling blur each edge by a few milliseconds.
+        let edge = Duration::from_millis(60);
+        let before = loudest(from.saturating_sub(edge * 3), from.saturating_sub(edge));
+        let during = loudest(from + edge, until.saturating_sub(edge));
+        let after = loudest(until + edge, until + edge * 3);
+        assert!(
+            before > 0.1 && during < 0.01 && after > 0.1,
+            "loudest before {before}, during {during} and after {after}"
+        );
+        // The video runs through it, up to the stop.
+        let wanted = [
+            from,
+            until,
+            stopped.saturating_sub(Duration::from_millis(200)),
+        ];
+        let played = crate::platform::read_frames(&video, &wanted, |_, frame| frame.at)?;
+        assert_eq!(played.len(), wanted.len(), "only {played:?} play");
         Ok(())
     }
 

@@ -93,7 +93,8 @@ cask "screenyap" do
     On Linux, screenyap needs Ubuntu 24.04 or newer, or another system with glibc 2.39,
     and records through the system's GStreamer. On Debian and Ubuntu:
       sudo apt install gstreamer1.0-pipewire gstreamer1.0-plugins-good \\\\
-        gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
+        gstreamer1.0-plugins-ugly gstreamer1.0-libav
+    With an NVIDIA GPU, gstreamer1.0-plugins-bad lets it encode the video on the GPU.
     Then run \`screenyap setup\` once.
   EOS
 end

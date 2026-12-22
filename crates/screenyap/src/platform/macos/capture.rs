@@ -32,7 +32,9 @@ use objc2_core_audio_types::kAudioFormatMPEG4AAC;
 use objc2_core_foundation::{
     CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
 };
-use objc2_core_media::{CMClock, CMSampleBuffer, CMSampleTimingInfo, CMTime, kCMTimeInvalid};
+use objc2_core_media::{
+    CMBlockBuffer, CMClock, CMSampleBuffer, CMSampleTimingInfo, CMTime, kCMTimeInvalid,
+};
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow,
     CVPixelBufferGetHeight, CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress,
@@ -50,7 +52,6 @@ use tokio::sync::{oneshot, watch};
 
 use super::clock;
 use super::displays::{self, Display};
-use crate::chime::{self, Chime};
 use crate::clock::MonotonicTime;
 use crate::geometry::{Point, Rect};
 use crate::platform::placement::{Placement, place_on_monitors};
@@ -92,6 +93,15 @@ pub struct Capture {
     mapping: VideoMapping,
     frames: watch::Receiver<Option<Arc<Frame>>>,
     progress: watch::Receiver<Progress>,
+}
+
+/// A capture's microphone, silenced until this is dropped.
+pub struct Muted(Arc<Recorder>);
+
+impl Drop for Muted {
+    fn drop(&mut self) {
+        self.0.timing.unmute(clock::now().as_nanos());
+    }
 }
 
 impl std::fmt::Debug for Capture {
@@ -158,7 +168,7 @@ impl Capture {
                 return Err(err);
             }
         };
-        if let Err(err) = start_stream(&stream, request.chime).await {
+        if let Err(err) = start_stream(&stream).await {
             cancel(&queue, &recorder).await;
             return Err(err);
         }
@@ -247,6 +257,12 @@ impl Capture {
         at
     }
 
+    /// Silences the microphone, moving nothing in time, until the returned [`Muted`] is dropped.
+    pub fn mute(&self) -> Muted {
+        self.recorder.timing.mute(clock::now().as_nanos());
+        Muted(Arc::clone(&self.recorder))
+    }
+
     /// Ends the cut [`Capture::pause`] began.
     pub fn resume(&self) {
         self.recorder.timing.resume(clock::now().as_nanos());
@@ -300,6 +316,18 @@ impl Capture {
                 .and_then(|end| recorder.timing.file_position(end))
                 .unwrap_or_default(),
         })
+    }
+}
+
+/// Fills `sample` with silence; false when its sound cannot be reached.
+#[expect(unsafe_code, reason = "reaching a sample's sound is an FFI call")]
+fn silenced(sample: &CMSampleBuffer) -> bool {
+    // SAFETY: the sample is valid, and nothing else reads its sound before the writer does; a
+    // length of zero fills all of it.
+    unsafe {
+        sample
+            .data_buffer()
+            .is_some_and(|sound| CMBlockBuffer::fill_data_bytes(0, &sound, 0, 0) == 0)
     }
 }
 
@@ -475,6 +503,11 @@ impl Recorder {
                 Some(moved)
             };
             let sample = moved.as_deref().unwrap_or(sample);
+            // A sample that reaches into the muted stretch is silent as a whole, which loses a few
+            // milliseconds of sound at each end of it.
+            if self.timing.muted(at, end).is_some() && !silenced(sample) {
+                return;
+            }
             // SAFETY: the input belongs to a writer that is writing, and the sample is valid.
             let appended = unsafe {
                 writing.audio.isReadyForMoreMediaData() && writing.audio.appendSampleBuffer(sample)
@@ -1082,17 +1115,12 @@ fn open_stream(
     Ok(Stream { stream, output })
 }
 
-/// Starts `stream`, after the start chime when `chime` is set, and waits until ScreenCaptureKit
-/// confirms it.
+/// Starts `stream` and waits until ScreenCaptureKit confirms it.
 #[expect(
     unsafe_code,
     reason = "starting a stream is an FFI call objc2 marks unsafe"
 )]
-async fn start_stream(stream: &Stream, chime: bool) -> eyre::Result<()> {
-    // The microphone opens with the stream, so the start chime has finished before it does.
-    if chime {
-        chime::announce(Chime::Start).await;
-    }
+async fn start_stream(stream: &Stream) -> eyre::Result<()> {
     // SAFETY: ScreenCaptureKit copies the handler and calls it once.
     request(|handler| unsafe {
         stream

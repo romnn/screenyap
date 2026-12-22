@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use color_eyre::eyre::{self, WrapErr as _};
+use futures_util::FutureExt as _;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -165,8 +166,8 @@ impl ActiveRecording {
     /// Creates the recording's folder for `take`, starts the capture and shows the overlay;
     /// `None` when the user cancels choosing the window to record.
     ///
-    /// With `sounds`, the capture plays a chime once the screen to record is settled, while the
-    /// microphone is still off, and the stop plays another once it is off again.
+    /// With `sounds`, a chime plays once the take records, with the microphone silenced meanwhile,
+    /// and another at the stop, which the stop's cut keeps out.
     ///
     /// # Errors
     ///
@@ -198,7 +199,6 @@ impl ActiveRecording {
             .start_capture(CaptureRequest {
                 video: folder.join(arec::VIDEO_FILE),
                 region,
-                chime: sounds,
             })
             .await
         {
@@ -229,6 +229,16 @@ impl ActiveRecording {
                 return Err(err.wrap_err("failed to show the drawing overlay"));
             }
         };
+        // Everything runs, so the chime says so, unless the capture has just ended: the daemon
+        // then finishes the take and tells the user.
+        // It plays beside the take, which a stop can end at any time.
+        if sounds && capture.ended().now_or_never().is_none() {
+            let muted = capture.mute();
+            tokio::spawn(async move {
+                chime::announce(Chime::Start).await;
+                drop(muted);
+            });
+        }
         tracing::info!(folder = %folder.display(), ?kind, "recording started");
         Ok(Some(Self {
             take,
