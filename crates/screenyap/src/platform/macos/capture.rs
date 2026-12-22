@@ -50,7 +50,6 @@ use tokio::sync::{oneshot, watch};
 
 use super::clock;
 use super::displays::{self, Display};
-use crate::chime::{self, Chime};
 use crate::clock::MonotonicTime;
 use crate::geometry::{Point, Rect};
 use crate::platform::placement::{Placement, place_on_monitors};
@@ -158,7 +157,7 @@ impl Capture {
                 return Err(err);
             }
         };
-        if let Err(err) = start_stream(&stream, request.chime).await {
+        if let Err(err) = start_stream(&stream).await {
             cancel(&queue, &recorder).await;
             return Err(err);
         }
@@ -1082,17 +1081,12 @@ fn open_stream(
     Ok(Stream { stream, output })
 }
 
-/// Starts `stream`, after the start chime when `chime` is set, and waits until ScreenCaptureKit
-/// confirms it.
+/// Starts `stream` and waits until ScreenCaptureKit confirms it.
 #[expect(
     unsafe_code,
     reason = "starting a stream is an FFI call objc2 marks unsafe"
 )]
-async fn start_stream(stream: &Stream, chime: bool) -> eyre::Result<()> {
-    // The microphone opens with the stream, so the start chime has finished before it does.
-    if chime {
-        chime::announce(Chime::Start).await;
-    }
+async fn start_stream(stream: &Stream) -> eyre::Result<()> {
     // SAFETY: ScreenCaptureKit copies the handler and calls it once.
     request(|handler| unsafe {
         stream

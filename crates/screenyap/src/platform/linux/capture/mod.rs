@@ -31,7 +31,6 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use tokio::sync::watch;
 
-use crate::chime::{self, Chime};
 use crate::clock::MonotonicTime;
 use crate::geometry::{Point, Rect};
 use crate::platform::placement::{Placement, place_on_monitors};
@@ -83,13 +82,28 @@ pub enum Screen<'a> {
     },
 }
 
+/// Fails when GStreamer cannot record the portal's screen cast.
+pub fn check_portal() -> eyre::Result<()> {
+    pipeline::check(&pipeline::screen_source(-1, 0))
+}
+
+/// Fails when GStreamer cannot record an X server's screen.
+pub fn check_x11() -> eyre::Result<()> {
+    pipeline::check(&pipeline::x11_source(Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 1.0,
+        height: 1.0,
+    }))
+}
+
 impl Capture {
     /// Starts recording one monitor of `screen`, and the microphone.
     ///
     /// # Errors
     ///
-    /// Returns an error when the user cancels the portal dialog, a GStreamer element is missing,
-    /// or the pipeline does not deliver a first frame.
+    /// Returns an error when the user cancels the portal dialog, or the pipeline does not deliver
+    /// a first frame.
     pub async fn start(request: CaptureRequest, screen: Screen<'_>) -> eyre::Result<Self> {
         match screen {
             Screen::Portal { monitors } => Self::start_portal(request, monitors).await,
@@ -106,7 +120,6 @@ impl Capture {
         request: CaptureRequest,
         monitors: Option<&[Rect]>,
     ) -> eyre::Result<Self> {
-        pipeline::check_elements(pipeline::PORTAL_SOURCE)?;
         let mut stream = portal::open_portal_stream(true).await?;
         let mut placed = place(&stream, monitors, request.region);
         if placed.is_err() && stream.restored {
@@ -144,7 +157,6 @@ impl Capture {
         pointer: Point,
         changes: watch::Receiver<u64>,
     ) -> eyre::Result<Self> {
-        pipeline::check_elements(pipeline::X11_SOURCE)?;
         let Placement { region, .. } = place_on_monitors(monitors, pointer, request.region)?;
         // The source reads only the region, so nothing needs cropping afterwards.
         let source = pipeline::x11_source(region);
@@ -168,9 +180,6 @@ impl Capture {
         region: Rect,
         guard: Option<pipeline::ScreenGuard>,
     ) -> eyre::Result<Self> {
-        if request.chime {
-            chime::announce(Chime::Start).await;
-        }
         let mut encoders = pipeline::Encoder::candidates().into_iter().peekable();
         while let Some(encoder) = encoders.next() {
             let started =
@@ -219,7 +228,7 @@ impl Capture {
         pipeline::start_tracks_together(&pipeline, &timing)?;
         pipeline::report_sources_ending(&pipeline)?;
         let frames = pipeline::forward_frames(&pipeline, &timing)?;
-        let first_output = pipeline::first_encoded(&pipeline)?;
+        let first_write = pipeline::first_written(&pipeline)?;
         let progress = pipeline::watch_bus(&pipeline)?;
         let screen_watch = guard
             .map(|guard| pipeline::end_on_change(&pipeline, guard))
@@ -232,7 +241,7 @@ impl Capture {
 
         let started = tokio::time::timeout(
             START_TIMEOUT,
-            pipeline::wait_for_start(mapping, first_output, &timing, progress.clone()),
+            pipeline::wait_for_start(mapping, first_write, &timing, progress.clone()),
         )
         .await;
         let mapping = match started {

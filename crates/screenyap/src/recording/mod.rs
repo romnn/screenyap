@@ -165,8 +165,8 @@ impl ActiveRecording {
     /// Creates the recording's folder for `take`, starts the capture and shows the overlay;
     /// `None` when the user cancels choosing the window to record.
     ///
-    /// With `sounds`, the capture plays a chime once the screen to record is settled, while the
-    /// microphone is still off, and the stop plays another once it is off again.
+    /// With `sounds`, a chime plays once the take records and nothing can fail to start any more,
+    /// and another at the stop; both are cut out of the recording.
     ///
     /// # Errors
     ///
@@ -198,7 +198,6 @@ impl ActiveRecording {
             .start_capture(CaptureRequest {
                 video: folder.join(arec::VIDEO_FILE),
                 region,
-                chime: sounds,
             })
             .await
         {
@@ -229,6 +228,15 @@ impl ActiveRecording {
                 return Err(err.wrap_err("failed to show the drawing overlay"));
             }
         };
+        if sounds {
+            capture.pause();
+            chime::announce(Chime::Start).await;
+            capture.resume();
+        }
+        // Drawing starts only now, so no stroke starts inside the chime's cut.
+        if let Err(err) = desktop.resume_drawing().await {
+            tracing::warn!(?err, "failed to let drawing start");
+        }
         tracing::info!(folder = %folder.display(), ?kind, "recording started");
         Ok(Some(Self {
             take,

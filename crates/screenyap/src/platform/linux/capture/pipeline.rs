@@ -2,6 +2,7 @@
 //! capture's timeline.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
@@ -45,18 +46,6 @@ pub(super) fn shut_down(pipeline: &gst::Pipeline) {
 }
 
 /// The screen source reading PipeWire node `node` through the portal's connection `fd`.
-/// The element that reads the portal's screen cast, and where it comes from.
-pub(super) const PORTAL_SOURCE: (&str, &str) = (
-    "pipewiresrc",
-    "the GStreamer PipeWire plugin (gstreamer1.0-pipewire)",
-);
-
-/// The element that reads an X server's screen, and where it comes from.
-pub(super) const X11_SOURCE: (&str, &str) = (
-    "ximagesrc",
-    "the GStreamer good plugins (gstreamer1.0-plugins-good)",
-);
-
 pub(super) fn screen_source(fd: i32, node: u32) -> String {
     format!(
         "pipewiresrc name=src fd={fd} path={node} do-timestamp=true keepalive-time={KEEPALIVE_MS}"
@@ -176,10 +165,18 @@ impl Encoder {
             // Constant quality without a rate cap, as with `x264enc`, from `NV12` that
             // `videoconvert` makes: given `BGRx` it converts the colors itself, worse.
             // A keyframe every 10 seconds, as `x264enc` sets by default.
+            // GStreamer 1.26 renamed the rate control's properties.
             Self::Nvenc => {
-                "videoconvert n-threads=4 ! video/x-raw,format=NV12 \
-                 ! nvautogpuh264enc name=encoder preset=p4 tune=low-latency rc-mode=constqp \
-                     qp-const-i=20 qp-const-p=20 bframes=0 gop-size=600"
+                let (major, minor, _, _) = gst::version();
+                if (major, minor) < (1, 26) {
+                    "videoconvert n-threads=4 ! video/x-raw,format=NV12 \
+                     ! nvautogpuh264enc name=encoder preset=p4 tune=low-latency gop-size=600 \
+                         rate-control=cqp qp-i=20 qp-p=20"
+                } else {
+                    "videoconvert n-threads=4 ! video/x-raw,format=NV12 \
+                     ! nvautogpuh264enc name=encoder preset=p4 tune=low-latency gop-size=600 \
+                         rc-mode=constqp qp-const-i=20 qp-const-p=20"
+                }
             }
             // Constant quality, quantizer 20, which keeps text sharp.
             // In that mode `x264enc` also caps the rate at its `bitrate`, 2 Mbit/s unless set,
@@ -231,11 +228,6 @@ pub(super) fn description(
     video: &Path,
     encoder: Encoder,
 ) -> String {
-    let audio_encoder = if gst::ElementFactory::find("avenc_aac").is_some() {
-        "avenc_aac"
-    } else {
-        "voaacenc"
-    };
     let video = video.display().to_string().replace('"', r#"\""#);
     let video_encoder = encoder.description();
     // The microphone's queues are unbounded, so the microphone never waits on the video encoder,
@@ -272,7 +264,7 @@ pub(super) fn description(
              ! videoconvert ! video/x-raw,format=BGRx \
              ! appsink name=frames max-buffers=1 drop=true sync=false \
          split. ! {video_encoder} \
-             ! video/x-h264,profile=high ! h264parse ! queue ! mux. \
+             ! video/x-h264,profile=high ! queue ! mux. \
          {microphone} ! audioconvert ! audioresample \
              ! audio/x-raw,rate=48000,channels=1 \
              ! queue name=audio max-size-time=0 max-size-buffers=0 max-size-bytes=0 ! speech. \
@@ -281,10 +273,10 @@ pub(super) fn description(
          audiomixer name=speech latency=3000000000 discont-wait=0 alignment-threshold=0 \
              ! audio/x-raw,rate=48000,channels=1 \
              ! queue max-size-time=0 max-size-buffers=0 max-size-bytes=0 \
-             ! {audio_encoder} name=audio_encoder \
+             ! avenc_aac name=audio_encoder \
              ! queue max-size-time=0 max-size-buffers=0 max-size-bytes=0 ! mux. \
          mp4mux name=mux fragment-duration=1000 \
-         ! filesink buffer-mode=unbuffered location=\"{video}\""
+         ! filesink name=file buffer-mode=unbuffered location=\"{video}\""
     )
 }
 
@@ -623,14 +615,21 @@ pub(super) fn end_streams(pipeline: &gst::Pipeline) -> eyre::Result<bool> {
     Ok(screen && silence && microphone)
 }
 
-/// Resolves once the encoder has put out its first frame, so a take counts as started only
-/// once its video is being written, and an encoder that cannot work here fails the start.
-pub(super) fn first_encoded(pipeline: &gst::Pipeline) -> eyre::Result<oneshot::Receiver<()>> {
-    let output = static_pad(&element(pipeline, "encoder")?, "src")?;
+/// Resolves once the file has taken its first write, so a take counts as started only once its
+/// video reaches the disk, and an encoder or a disk that cannot work here fails the start.
+///
+/// `mp4mux` writes the header first, in two buffers, as soon as both encoders have put out data;
+/// the second one comes only after the first was written.
+pub(super) fn first_written(pipeline: &gst::Pipeline) -> eyre::Result<oneshot::Receiver<()>> {
+    let input = static_pad(&element(pipeline, "file")?, "sink")?;
     let (sender, receiver) = oneshot::channel();
     // Probes run as `Fn`, so the one-shot sender is taken out from behind a lock.
     let sender = parking_lot::Mutex::new(Some(sender));
-    output.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+    let writing = AtomicBool::new(false);
+    input.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+        if !writing.swap(true, Ordering::AcqRel) {
+            return gst::PadProbeReturn::Ok;
+        }
         if let Some(sender) = sender.lock().take()
             && sender.send(()).is_err()
         {
@@ -689,7 +688,7 @@ fn frame_from_sample(sample: &gst::Sample, timing: &Timing) -> Option<Frame> {
 /// capture ends first.
 pub(super) async fn wait_for_start(
     mapping: oneshot::Receiver<VideoMapping>,
-    encoded: oneshot::Receiver<()>,
+    written: oneshot::Receiver<()>,
     timing: &Timing,
     mut progress: watch::Receiver<Progress>,
 ) -> eyre::Result<VideoMapping> {
@@ -702,13 +701,13 @@ pub(super) async fn wait_for_start(
             .wait_for(|started| *started)
             .await
             .wrap_err("the capture stopped before it started")?;
-        encoded
+        written
             .await
-            .wrap_err("the capture stopped before it encoded a frame")?;
+            .wrap_err("the capture stopped before it wrote any video")?;
         eyre::Ok(mapping)
     };
     // A start that came with a failure counts as a start, so a retry follows only a failure
-    // before the first encoded frame, when nothing has been written that a retry would replace.
+    // before the header is written, when there is no video that a retry would replace.
     tokio::select! {
         biased;
         mapping = ready => mapping,
@@ -721,38 +720,17 @@ pub(super) async fn wait_for_start(
     }
 }
 
-/// Fails early, with the package to install, when a GStreamer element is missing.
-pub(super) fn check_elements(source: (&str, &str)) -> eyre::Result<()> {
-    let required = [
-        source,
-        (
-            "pulsesrc",
-            "the GStreamer good plugins (gstreamer1.0-plugins-good)",
-        ),
-        (
-            "x264enc",
-            "the GStreamer ugly plugins (gstreamer1.0-plugins-ugly)",
-        ),
-        (
-            "mp4mux",
-            "the GStreamer good plugins (gstreamer1.0-plugins-good)",
-        ),
-        (
-            "videocrop",
-            "the GStreamer good plugins (gstreamer1.0-plugins-good)",
-        ),
-    ];
-    for (name, package) in required {
-        eyre::ensure!(
-            gst::ElementFactory::find(name).is_some(),
-            "the GStreamer element {name} is missing; install {package}"
-        );
-    }
-    eyre::ensure!(
-        gst::ElementFactory::find("avenc_aac").is_some()
-            || gst::ElementFactory::find("voaacenc").is_some(),
-        "no GStreamer AAC encoder is installed; install gstreamer1.0-libav"
-    );
+/// Fails when GStreamer cannot build a capture from `source`, such as for want of a plugin.
+///
+/// It builds the capture's own description, so it cannot miss an element the capture uses.
+/// The GPU's encoder is not checked, since a take without it encodes with `x264enc`.
+pub(super) fn check(source: &str) -> eyre::Result<()> {
+    let description = description(source, MICROPHONE, Path::new("/dev/null"), Encoder::X264);
+    gst::parse::launch(&description).wrap_err(
+        "screenyap cannot record; on Debian and Ubuntu, install what it needs with \
+         `sudo apt install gstreamer1.0-pipewire gstreamer1.0-plugins-good \
+         gstreamer1.0-plugins-ugly gstreamer1.0-libav`",
+    )?;
     Ok(())
 }
 
@@ -761,6 +739,42 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    /// The check names an element GStreamer lacks, and passes a source it has.
+    #[test]
+    fn the_check_names_a_missing_element() -> eyre::Result<()> {
+        gst::init()?;
+        let missing = check("nosuchsource name=src")
+            .err()
+            .ok_or_eyre("the check passed a source that does not exist")?;
+        assert!(
+            format!("{missing:#}").contains("nosuchsource"),
+            "{missing:#}"
+        );
+        check("videotestsrc name=src")
+    }
+
+    /// A take counts as started once its file takes the video, and never on a full disk.
+    #[test]
+    fn a_capture_starts_only_once_the_disk_takes_it() -> eyre::Result<()> {
+        gst::init()?;
+        let folder = tempfile::tempdir()?;
+        let video = folder.path().join("written.mp4");
+        // Every write to `/dev/full` fails as on a full disk.
+        for (video, starts) in [(video.as_path(), true), (Path::new("/dev/full"), false)] {
+            let pipeline = test_capture(video, &Arc::new(Timing::new()))?;
+            let mut written = first_written(&pipeline)?;
+            pipeline.set_state(gst::State::Playing)?;
+            let bus = pipeline.bus().ok_or_eyre("the pipeline has no bus")?;
+            let failed = bus
+                .timed_pop_filtered(gst::ClockTime::from_seconds(3), &[gst::MessageType::Error])
+                .is_some();
+            pipeline.set_state(gst::State::Null)?;
+            assert_eq!(failed, !starts, "{}", video.display());
+            assert_eq!(written.try_recv().is_ok(), starts, "{}", video.display());
+        }
+        Ok(())
+    }
 
     /// Each encoder this machine has turns frames into High profile H.264 that the MP4 holds and
     /// the frame reader decodes, at their times.
@@ -774,7 +788,7 @@ mod tests {
             let pipeline = gst::parse::launch(&format!(
                 "videotestsrc num-buffers=120 pattern=ball \
                  ! video/x-raw,width=640,height=360,framerate={FRAMES_PER_SECOND}/1 \
-                 ! {encoder} ! video/x-h264,profile=high ! h264parse \
+                 ! {encoder} ! video/x-h264,profile=high \
                  ! mp4mux fragment-duration=1000 ! filesink location=\"{path}\"",
                 encoder = encoder.description(),
                 path = video.display(),
@@ -807,8 +821,9 @@ mod tests {
         Ok(())
     }
 
-    /// The capture's pipeline over a live test screen and microphone, writing to `video`.
-    fn test_capture(video: &Path) -> eyre::Result<gst::Pipeline> {
+    /// The capture's pipeline over a live test screen and microphone, writing to `video` on
+    /// `timing`'s timeline.
+    fn test_capture(video: &Path, timing: &Arc<Timing>) -> eyre::Result<gst::Pipeline> {
         let pipeline = gst::parse::launch(&description(
             "videotestsrc name=src is-live=true ! video/x-raw,width=320,height=180",
             "audiotestsrc name=mic is-live=true",
@@ -817,7 +832,7 @@ mod tests {
         ))?
         .downcast::<gst::Pipeline>()
         .map_err(|_| eyre::eyre!("not a pipeline"))?;
-        start_tracks_together(&pipeline, &Arc::new(Timing::new()))?;
+        start_tracks_together(&pipeline, timing)?;
         // Nothing takes the frames here, which the appsink would otherwise wait for at the end.
         element(&pipeline, "frames")?.set_property("wait-on-eos", false);
         Ok(pipeline)
@@ -839,7 +854,7 @@ mod tests {
         gst::init()?;
         // The child: record until killed.
         if let Some(video) = std::env::var_os(KILLED_CAPTURE) {
-            let pipeline = test_capture(Path::new(&video))?;
+            let pipeline = test_capture(Path::new(&video), &Arc::new(Timing::new()))?;
             pipeline.set_state(gst::State::Playing)?;
             loop {
                 std::thread::park();
@@ -942,7 +957,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("screenyap-stall-{}", std::process::id()));
         std::fs::create_dir_all(&folder)?;
         let video = folder.join("stalled.mp4");
-        let pipeline = test_capture(&video)?;
+        let pipeline = test_capture(&video, &Arc::new(Timing::new()))?;
         // From 2 s on, the microphone's thread waits until the test lets it go.
         let stall = Arc::new((parking_lot::Mutex::new(true), parking_lot::Condvar::new()));
         let held = Arc::clone(&stall);
@@ -999,6 +1014,60 @@ mod tests {
         let late = crate::platform::read_frames(&video, &wanted, |_, frame| frame.at)?;
         assert_eq!(late.len(), 1, "the video ends before the stall did");
         std::fs::remove_dir_all(&folder)?;
+        Ok(())
+    }
+
+    /// A stretch cut out right after time zero, as the start chime is, leaves a video of the rest
+    /// that plays from its start.
+    #[test]
+    fn a_cut_right_after_the_start_leaves_a_video_of_the_rest() -> eyre::Result<()> {
+        gst::init()?;
+        let folder = tempfile::tempdir()?;
+        let video = folder.path().join("cut.mp4");
+        let timing = Arc::new(Timing::new());
+        let pipeline = test_capture(&video, &timing)?;
+        let started = timing.started();
+        let running = || {
+            pipeline
+                .current_running_time()
+                .map(gst::ClockTime::nseconds)
+                .ok_or_eyre("the pipeline is not running")
+        };
+        pipeline.set_state(gst::State::Playing)?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !*started.borrow() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        timing.pause(running()?);
+        std::thread::sleep(Duration::from_secs(1));
+        timing.resume(running()?);
+        std::thread::sleep(Duration::from_secs(2));
+        let stopped = timing
+            .position(running()?)
+            .ok_or_eyre("the capture never started")?;
+        end_streams(&pipeline)?;
+        let bus = pipeline.bus().ok_or_eyre("the pipeline has no bus")?;
+        let ended = bus.timed_pop_filtered(
+            gst::ClockTime::from_seconds(30),
+            &[gst::MessageType::Eos, gst::MessageType::Error],
+        );
+        pipeline.set_state(gst::State::Null)?;
+        assert!(
+            ended.is_some_and(|message| matches!(message.view(), gst::MessageView::Eos(_))),
+            "the capture did not finish"
+        );
+
+        // The video plays up to the stop, and holds nothing for the second that was cut.
+        let wanted = [
+            Duration::ZERO,
+            stopped / 2,
+            stopped.saturating_sub(Duration::from_millis(200)),
+        ];
+        let played = crate::platform::read_frames(&video, &wanted, |_, frame| frame.at)?;
+        assert_eq!(played.len(), wanted.len(), "only {played:?} play");
+        let past = [stopped + Duration::from_millis(500)];
+        let beyond = crate::platform::read_frames(&video, &past, |_, frame| frame.at)?;
+        assert!(beyond.is_empty(), "the cut second is still in the video");
         Ok(())
     }
 

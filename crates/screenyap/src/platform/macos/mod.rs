@@ -79,25 +79,16 @@ impl Desktop {
         std::future::ready(Ok(()))
     }
 
-    /// Shows the overlay over the recorded display and arms drawing, and says whether it shows a
-    /// recording pill the capture records, which macOS does not yet.
+    /// Shows the overlay over the recorded display, with drawing off until
+    /// [`Desktop::resume_drawing`], and says whether it shows a recording pill the capture
+    /// records, which macOS does not yet.
     ///
     /// # Errors
     ///
     /// Returns an error when AppKit's loop has stopped.
     pub async fn begin_overlay(&self, capture: &Capture) -> eyre::Result<bool> {
         let (display, drawings) = (capture.display(), self.drawings.clone());
-        let routing = Arc::clone(&self.routing);
-        // Presses go to the panel only once it is on screen; a chord held since before applies
-        // at the next press.
-        let shown = app::on_main(move |main| {
-            let shown = overlay::begin(main, display, drawings);
-            if shown {
-                routing.lock().arm(display.bounds);
-            }
-            shown
-        })
-        .await?;
+        let shown = app::on_main(move |main| overlay::begin(main, display, drawings)).await?;
         eyre::ensure!(shown, "the overlay could not be shown");
         // No recording pill yet on macOS.
         Ok(false)
@@ -146,8 +137,8 @@ impl Desktop {
         .await
     }
 
-    /// Lets tool chords reach the overlay again after [`Desktop::set_overlay_hidden`] showed
-    /// it; called once the recording goes on.
+    /// Lets tool chords reach the overlay after [`Desktop::begin_overlay`] or
+    /// [`Desktop::set_overlay_hidden`] showed it; called once the recording goes on.
     ///
     /// # Errors
     ///
