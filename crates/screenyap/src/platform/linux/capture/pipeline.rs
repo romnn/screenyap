@@ -51,95 +51,6 @@ pub(super) fn screen_source(fd: i32, node: u32) -> String {
     )
 }
 
-/// Reads `area` of the X server's screen at the recording's frame rate.
-///
-/// With `use-damage`, its default, `ximagesrc` copies each changed rectangle on its own, which on
-/// a 6144×3456 screen took the X server five to ten times as long as copying the whole screen and
-/// made the desktop stutter.
-pub(super) fn x11_source(area: Rect) -> String {
-    let [left, top, right, bottom] = x11_crop(area);
-    format!(
-        "ximagesrc name=src startx={left} starty={top} endx={right} endy={bottom} \
-         show-pointer=true use-damage=false do-timestamp=true ! video/x-raw,framerate={FRAMES_PER_SECOND}/1"
-    )
-}
-
-/// `ximagesrc`'s `startx`, `starty`, `endx` and `endy` for `area`: its corner is the last pixel
-/// inside the area.
-fn x11_crop(area: Rect) -> [u32; 4] {
-    [
-        whole_pixels(area.x),
-        whole_pixels(area.y),
-        whole_pixels(area.x + area.width).saturating_sub(1),
-        whole_pixels(area.y + area.height).saturating_sub(1),
-    ]
-}
-
-/// What ends an X11 capture: the area its source was asked to read, and the counter of screen
-/// changes taken before the screen was measured.
-#[derive(Clone, Debug)]
-pub(super) struct ScreenGuard {
-    pub(super) area: Rect,
-    pub(super) changes: watch::Receiver<u64>,
-}
-
-/// A task that ends the screen source when `changes` changes; it stops when dropped.
-#[derive(Debug)]
-pub(super) struct Watch(tokio::task::AbortHandle);
-
-impl Drop for Watch {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-/// Ends the screen source, and with it the capture, once `changes` has changed since it was
-/// taken, which may already be the case when the capture has just started.
-///
-/// `ximagesrc` keeps reading the same coordinates when the X screen changes under it, and falls
-/// back to the whole screen when they leave it, so it would record something else.
-/// Frames read after the change is known, or while the source's crop differs from the one it
-/// was asked for, which is how its fallback shows before the change is known, are dropped until
-/// the end of stream arrives.
-/// The source may already have fallen back while the pipeline was built, so the comparison is
-/// with the area asked for, not with what the source reports at the start.
-pub(super) fn end_on_change(pipeline: &gst::Pipeline, guard: ScreenGuard) -> eyre::Result<Watch> {
-    let ScreenGuard { area, mut changes } = guard;
-    let source = element(pipeline, "src")?;
-    let crop = move |source: &gst::Element| {
-        ["startx", "starty", "endx", "endy"].map(|corner| source.property::<u32>(corner))
-    };
-    let requested = x11_crop(area);
-    let seen = changes.clone();
-    let reading = source.clone();
-    static_pad(&source, "src")?.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-        if seen.has_changed().unwrap_or(false) || crop(&reading) != requested {
-            gst::PadProbeReturn::Handled
-        } else {
-            gst::PadProbeReturn::Ok
-        }
-    });
-    let task = tokio::spawn(async move {
-        if changes.has_changed().unwrap_or(false) || changes.changed().await.is_ok() {
-            tracing::warn!("the X screen changed under the recording; ending it");
-            if !source.send_event(gst::event::Eos::new()) {
-                tracing::debug!("the screen source did not take the end of stream");
-            }
-        }
-    });
-    Ok(Watch(task.abort_handle()))
-}
-
-/// An X screen coordinate as the whole pixel it is.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "X screen coordinates are whole pixels from 0 to 65535, which the clamp keeps"
-)]
-fn whole_pixels(coordinate: f64) -> u32 {
-    coordinate.round().clamp(0.0, f64::from(u16::MAX)) as u32
-}
-
 /// The H.264 encoders a capture can use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Encoder {
@@ -281,6 +192,13 @@ pub(super) fn description(
          mp4mux name=mux fragment-duration=1000 \
          ! filesink buffer-mode=unbuffered location=\"{video}\""
     )
+}
+
+/// The source an X11 capture's frames are pushed into.
+pub(super) fn app_source(pipeline: &gst::Pipeline) -> eyre::Result<gst_app::AppSrc> {
+    element(pipeline, "src")?
+        .downcast()
+        .map_err(|_| eyre::eyre!("the capture's source is not an appsrc"))
 }
 
 fn element(pipeline: &gst::Pipeline, name: &str) -> eyre::Result<gst::Element> {
