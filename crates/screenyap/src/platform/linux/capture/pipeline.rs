@@ -52,11 +52,15 @@ pub(super) fn screen_source(fd: i32, node: u32) -> String {
 }
 
 /// Reads `area` of the X server's screen at the recording's frame rate.
+///
+/// With `use-damage`, its default, `ximagesrc` copies each changed rectangle on its own, which on
+/// a 6144×3456 screen took the X server five to ten times as long as copying the whole screen and
+/// made the desktop stutter.
 pub(super) fn x11_source(area: Rect) -> String {
     let [left, top, right, bottom] = x11_crop(area);
     format!(
         "ximagesrc name=src startx={left} starty={top} endx={right} endy={bottom} \
-         show-pointer=true do-timestamp=true ! video/x-raw,framerate={FRAMES_PER_SECOND}/1"
+         show-pointer=true use-damage=false do-timestamp=true ! video/x-raw,framerate={FRAMES_PER_SECOND}/1"
     )
 }
 
@@ -110,7 +114,7 @@ pub(super) fn end_on_change(pipeline: &gst::Pipeline, guard: ScreenGuard) -> eyr
     let reading = source.clone();
     static_pad(&source, "src")?.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
         if seen.has_changed().unwrap_or(false) || crop(&reading) != requested {
-            gst::PadProbeReturn::Drop
+            gst::PadProbeReturn::Handled
         } else {
             gst::PadProbeReturn::Ok
         }
@@ -356,6 +360,9 @@ pub(super) fn size_from_negotiated_caps(
 /// a frame from inside a cut after it, so the stills and the encoder get the same frames on the
 /// cut timeline. Audio keeps every sample outside a cut, joining what a cut inside one buffer
 /// leaves on either side.
+///
+/// The probes report a buffer they leave out as `Handled`: the bindings free it themselves, and
+/// `Drop` would make GStreamer free it again and log a critical error for each one.
 pub(super) fn start_tracks_together(
     pipeline: &gst::Pipeline,
     timing: &Arc<Timing>,
@@ -368,10 +375,10 @@ pub(super) fn start_tracks_together(
             .and_then(|buffer| buffer.pts())
             .map(gst::ClockTime::nseconds)
         else {
-            return gst::PadProbeReturn::Drop;
+            return gst::PadProbeReturn::Handled;
         };
         let Some(unpaused) = gate_timing.unpaused(running) else {
-            return gst::PadProbeReturn::Drop;
+            return gst::PadProbeReturn::Handled;
         };
         if unpaused != running
             && let Some(buffer) = info.buffer_mut()
@@ -393,7 +400,7 @@ pub(super) fn start_tracks_together(
         if admitted {
             gst::PadProbeReturn::Ok
         } else {
-            gst::PadProbeReturn::Drop
+            gst::PadProbeReturn::Handled
         }
     });
     // Time zero is the microphone's first audio after the screen started, not the mixer's, which
@@ -416,11 +423,11 @@ pub(super) fn start_tracks_together(
             layout.set(info).ok();
             layout.get()
         }) else {
-            return gst::PadProbeReturn::Drop;
+            return gst::PadProbeReturn::Handled;
         };
         match cut_audio(info.buffer(), layout, &audio_timing) {
             Cut::Keep => gst::PadProbeReturn::Ok,
-            Cut::Drop => gst::PadProbeReturn::Drop,
+            Cut::Drop => gst::PadProbeReturn::Handled,
             Cut::Replace(kept) => {
                 info.data = Some(gst::PadProbeData::Buffer(kept));
                 gst::PadProbeReturn::Ok
