@@ -47,3 +47,26 @@ jobs:
             # screenyap is a binary without a library, so it has no doctests to run.
             - name: Feature-combination tests
               run: task test:fc
+
+    # Records and draws on a real X server, which no unit test does.
+    desktop:
+        name: desktop (X11)
+        runs-on: ubuntu-24.04
+        timeout-minutes: 60
+        steps:
+            - uses: actions/checkout@v7
+            - uses: jdx/mise-action@v5
+              with:
+                  auto_update: true
+                  install: false
+                  cache: true
+                  env: false
+            - run: mise install task aqua:nextest-rs/nextest/cargo-nextest
+            - name: Install GStreamer and a virtual desktop
+              run: task install:linux-desktop
+            - uses: dtolnay/rust-toolchain@stable
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  cache-on-failure: true
+            - name: End-to-end tests
+              run: task test:integration:xvfb
