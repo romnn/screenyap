@@ -2,7 +2,6 @@
 //! capture's timeline.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
@@ -160,23 +159,24 @@ impl Encoder {
     }
 
     /// The pipeline from raw frames to the encoder, which is named `encoder`.
-    fn description(self) -> &'static str {
+    fn description(self) -> String {
         match self {
             // Constant quality without a rate cap, as with `x264enc`, from `NV12` that
             // `videoconvert` makes: given `BGRx` it converts the colors itself, worse.
             // A keyframe every 10 seconds, as `x264enc` sets by default.
-            // GStreamer 1.26 renamed the rate control's properties.
             Self::Nvenc => {
+                // GStreamer 1.26 renamed the rate control's properties.
                 let (major, minor, _, _) = gst::version();
-                if (major, minor) < (1, 26) {
-                    "videoconvert n-threads=4 ! video/x-raw,format=NV12 \
-                     ! nvautogpuh264enc name=encoder preset=p4 tune=low-latency gop-size=600 \
-                         rate-control=cqp qp-i=20 qp-p=20"
+                let rate_control = if (major, minor) < (1, 26) {
+                    "rate-control=cqp qp-i=20 qp-p=20"
                 } else {
+                    "rc-mode=constqp qp-const-i=20 qp-const-p=20"
+                };
+                format!(
                     "videoconvert n-threads=4 ! video/x-raw,format=NV12 \
                      ! nvautogpuh264enc name=encoder preset=p4 tune=low-latency gop-size=600 \
-                         rc-mode=constqp qp-const-i=20 qp-const-p=20"
-                }
+                         {rate_control}"
+                )
             }
             // Constant quality, quantizer 20, which keeps text sharp.
             // In that mode `x264enc` also caps the rate at its `bitrate`, 2 Mbit/s unless set,
@@ -187,11 +187,10 @@ impl Encoder {
             // every frame at 2560×1440, which on a 48-core machine took 2.7 times the CPU of
             // four threads and encoded slower, starving XWayland and the compositor that draw
             // the ink.
-            Self::X264 => {
-                "videoconvert n-threads=4 ! video/x-raw,format=I420 \
+            Self::X264 => "videoconvert n-threads=4 ! video/x-raw,format=I420 \
                  ! x264enc name=encoder tune=zerolatency speed-preset=veryfast pass=qual \
                      quantizer=20 threads=4 vbv-buf-capacity=0"
-            }
+                .to_owned(),
         }
     }
 }
@@ -276,7 +275,7 @@ pub(super) fn description(
              ! avenc_aac name=audio_encoder \
              ! queue max-size-time=0 max-size-buffers=0 max-size-bytes=0 ! mux. \
          mp4mux name=mux fragment-duration=1000 \
-         ! filesink name=file buffer-mode=unbuffered location=\"{video}\""
+         ! filesink buffer-mode=unbuffered location=\"{video}\""
     )
 }
 
@@ -615,21 +614,14 @@ pub(super) fn end_streams(pipeline: &gst::Pipeline) -> eyre::Result<bool> {
     Ok(screen && silence && microphone)
 }
 
-/// Resolves once the file has taken its first write, so a take counts as started only once its
-/// video reaches the disk, and an encoder or a disk that cannot work here fails the start.
-///
-/// `mp4mux` writes the header first, in two buffers, as soon as both encoders have put out data;
-/// the second one comes only after the first was written.
-pub(super) fn first_written(pipeline: &gst::Pipeline) -> eyre::Result<oneshot::Receiver<()>> {
-    let input = static_pad(&element(pipeline, "file")?, "sink")?;
+/// Resolves once the encoder has put out its first frame, so a take counts as started only
+/// once its video is being written, and an encoder that cannot work here fails the start.
+pub(super) fn first_encoded(pipeline: &gst::Pipeline) -> eyre::Result<oneshot::Receiver<()>> {
+    let output = static_pad(&element(pipeline, "encoder")?, "src")?;
     let (sender, receiver) = oneshot::channel();
     // Probes run as `Fn`, so the one-shot sender is taken out from behind a lock.
     let sender = parking_lot::Mutex::new(Some(sender));
-    let writing = AtomicBool::new(false);
-    input.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-        if !writing.swap(true, Ordering::AcqRel) {
-            return gst::PadProbeReturn::Ok;
-        }
+    output.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
         if let Some(sender) = sender.lock().take()
             && sender.send(()).is_err()
         {
@@ -688,7 +680,7 @@ fn frame_from_sample(sample: &gst::Sample, timing: &Timing) -> Option<Frame> {
 /// capture ends first.
 pub(super) async fn wait_for_start(
     mapping: oneshot::Receiver<VideoMapping>,
-    written: oneshot::Receiver<()>,
+    encoded: oneshot::Receiver<()>,
     timing: &Timing,
     mut progress: watch::Receiver<Progress>,
 ) -> eyre::Result<VideoMapping> {
@@ -701,13 +693,13 @@ pub(super) async fn wait_for_start(
             .wait_for(|started| *started)
             .await
             .wrap_err("the capture stopped before it started")?;
-        written
+        encoded
             .await
-            .wrap_err("the capture stopped before it wrote any video")?;
+            .wrap_err("the capture stopped before it encoded a frame")?;
         eyre::Ok(mapping)
     };
     // A start that came with a failure counts as a start, so a retry follows only a failure
-    // before the header is written, when there is no video that a retry would replace.
+    // before the first encoded frame, when nothing has been written that a retry would replace.
     tokio::select! {
         biased;
         mapping = ready => mapping,
@@ -752,28 +744,6 @@ mod tests {
             "{missing:#}"
         );
         check("videotestsrc name=src")
-    }
-
-    /// A take counts as started once its file takes the video, and never on a full disk.
-    #[test]
-    fn a_capture_starts_only_once_the_disk_takes_it() -> eyre::Result<()> {
-        gst::init()?;
-        let folder = tempfile::tempdir()?;
-        let video = folder.path().join("written.mp4");
-        // Every write to `/dev/full` fails as on a full disk.
-        for (video, starts) in [(video.as_path(), true), (Path::new("/dev/full"), false)] {
-            let pipeline = test_capture(video, &Arc::new(Timing::new()))?;
-            let mut written = first_written(&pipeline)?;
-            pipeline.set_state(gst::State::Playing)?;
-            let bus = pipeline.bus().ok_or_eyre("the pipeline has no bus")?;
-            let failed = bus
-                .timed_pop_filtered(gst::ClockTime::from_seconds(3), &[gst::MessageType::Error])
-                .is_some();
-            pipeline.set_state(gst::State::Null)?;
-            assert_eq!(failed, !starts, "{}", video.display());
-            assert_eq!(written.try_recv().is_ok(), starts, "{}", video.display());
-        }
-        Ok(())
     }
 
     /// Each encoder this machine has turns frames into High profile H.264 that the MP4 holds and
@@ -1068,6 +1038,16 @@ mod tests {
         let past = [stopped + Duration::from_millis(500)];
         let beyond = crate::platform::read_frames(&video, &past, |_, frame| frame.at)?;
         assert!(beyond.is_empty(), "the cut second is still in the video");
+        // The sound leaves the second out too, or it would run on past the stop.
+        let pieces = crate::transcribe::audio::decode(&video)?;
+        let last = pieces.last().ok_or_eyre("the video has no sound")?;
+        let samples = u32::try_from(last.samples.len())?;
+        let end =
+            last.offset + Duration::from_secs(1) * samples / crate::transcribe::audio::SAMPLE_RATE;
+        assert!(
+            end < stopped + Duration::from_millis(500),
+            "the sound ends at {end:?}, but the take at {stopped:?}"
+        );
         Ok(())
     }
 

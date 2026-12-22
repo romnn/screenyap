@@ -228,7 +228,7 @@ impl Capture {
         pipeline::start_tracks_together(&pipeline, &timing)?;
         pipeline::report_sources_ending(&pipeline)?;
         let frames = pipeline::forward_frames(&pipeline, &timing)?;
-        let first_write = pipeline::first_written(&pipeline)?;
+        let first_output = pipeline::first_encoded(&pipeline)?;
         let progress = pipeline::watch_bus(&pipeline)?;
         let screen_watch = guard
             .map(|guard| pipeline::end_on_change(&pipeline, guard))
@@ -241,7 +241,7 @@ impl Capture {
 
         let started = tokio::time::timeout(
             START_TIMEOUT,
-            pipeline::wait_for_start(mapping, first_write, &timing, progress.clone()),
+            pipeline::wait_for_start(mapping, first_output, &timing, progress.clone()),
         )
         .await;
         let mapping = match started {

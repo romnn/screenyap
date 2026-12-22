@@ -1,6 +1,6 @@
 # 37. Linux encodes on an NVIDIA GPU when it can
 
-**Status:** accepted; when a take counts as started amended by [ADR 44](0044-the-start-chime-means-the-take-records.md) · **Date:** 2026-12-09 · **Amends:** the encoder in [ADR 20](0020-linux-encodes-at-constant-quality-without-a-rate-cap.md)
+**Status:** accepted · **Date:** 2026-12-09 · **Amends:** the encoder in [ADR 20](0020-linux-encodes-at-constant-quality-without-a-rate-cap.md)
 
 ## Context
 
