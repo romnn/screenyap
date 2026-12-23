@@ -1,6 +1,6 @@
 # 11. Linux draws through an X11 overlay, natively or through XWayland, and GNOME can upgrade to the extension
 
-**Status:** accepted · **Date:** 2026-12-04 · **Supersedes:** the Linux part of [ADR 3](0003-each-platform-gets-its-own-small-native-overlay.md) · **Amends:** [ADR 10](0010-ci-records-real-drawings-end-to-end-on-every-platform.md)
+**Status:** accepted; how X11 sessions take the pointer amended by [ADR 46](0046-the-x-server-gives-the-overlay-the-presses-made-with-a-tool-chord.md) · **Date:** 2026-12-04 · **Supersedes:** the Linux part of [ADR 3](0003-each-platform-gets-its-own-small-native-overlay.md) · **Amends:** [ADR 10](0010-ci-records-real-drawings-end-to-end-on-every-platform.md)
 
 ## Context
 

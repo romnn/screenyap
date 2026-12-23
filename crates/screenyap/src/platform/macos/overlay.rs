@@ -303,7 +303,7 @@ impl Overlay {
                 },
                 Pointer::Drag { at },
             ) => {
-                drawn.stroke.extend(at);
+                drawn.stroke.extend(&[at]);
                 drawn.update(origin);
             }
             (

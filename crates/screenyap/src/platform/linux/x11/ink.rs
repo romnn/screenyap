@@ -107,7 +107,7 @@ mod tests {
     fn renders_ink_with_a_dark_halo_and_dots_as_circles() -> color_eyre::eyre::Result<()> {
         let mut pixmap = Pixmap::new(60, 40).ok_or_else(|| color_eyre::eyre::eyre!("no pixmap"))?;
         let mut stroke = Stroke::new(Shape::Pen, at(110.0, 120.0), time());
-        stroke.extend(at(140.0, 120.0));
+        stroke.extend(&[at(140.0, 120.0)]);
         render(&stroke, &mut pixmap, at(100.0, 100.0), 1.0);
         render(
             &Stroke::new(Shape::Pen, at(150.0, 130.0), time()),

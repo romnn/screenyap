@@ -12,6 +12,7 @@
 //! The async API sends it commands and wakes it with a client message to its control window,
 //! which also owns the clipboard selection.
 
+mod chords;
 mod clipboard;
 mod desktop;
 mod ink;
@@ -32,7 +33,9 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::drawing::{FinishedDrawing, Tool};
 use crate::geometry::{Point, Rect};
+use crate::keys::Bindings;
 use crate::platform::WindowInfo;
+use chords::Chords;
 use pill::Pill;
 use setup::Setup;
 use state::State;
@@ -64,6 +67,12 @@ enum Command {
     /// Shows the ink window for a recording, with `scale` overlay pixels per logical pixel, and
     /// `pill` if the recorded area holds one.
     Begin { scale: f64, pill: Option<Pill> },
+    /// Lets tool chords draw, or gives the pointer back to the apps and answers with the drawing
+    /// this finished; answered once the X server has it.
+    SetArmed {
+        armed: bool,
+        finished: oneshot::Sender<Option<FinishedDrawing>>,
+    },
     /// Updates the time on the recording pill.
     Tick,
     /// Removes the recording pill and leaves the drawings.
@@ -99,23 +108,24 @@ type Query = Box<dyn FnOnce(&RustConnection, &Setup) + Send>;
 impl Overlay {
     /// Connects to the X server named by `DISPLAY` and starts the overlay's thread.
     ///
+    /// `x11_session` holds the configured chords in an X11 session, whose X server hands the
+    /// overlay every press made with them and blends its transparent windows only through a
+    /// compositing manager; it is `None` under XWayland, where the Wayland compositor does both.
+    ///
     /// # Errors
     ///
     /// Returns an error when there is no X server or it has no 32-bit visual for transparent
     /// windows.
-    /// `needs_compositing_manager` is true for an X11 session, whose X server blends the
-    /// overlay's transparent windows only through one, and false under XWayland, where the
-    /// Wayland compositor blends them.
     pub fn connect(
         drawings: mpsc::UnboundedSender<FinishedDrawing>,
-        needs_compositing_manager: bool,
+        x11_session: Option<&Bindings>,
     ) -> eyre::Result<Self> {
         let (connection, screen) = x11rb::connect(None).wrap_err(
             "screenyap draws through X11, which Wayland desktops provide as XWayland, and could not \
              connect to it; is DISPLAY set?",
         )?;
         let connection = Arc::new(connection);
-        let setup = Setup::create(&connection, screen, needs_compositing_manager)?;
+        let setup = Setup::create(&connection, screen, x11_session.is_some())?;
         let (commands, receiver) = std_mpsc::channel();
         let (stopped_sender, stopped) = watch::channel(None);
         let (screen_sender, screen) = watch::channel(0);
@@ -127,7 +137,14 @@ impl Overlay {
             stopped,
             screen,
         };
-        let state = State::new(connection, setup, receiver, drawings, screen_sender);
+        let state = State::new(
+            connection,
+            setup,
+            x11_session.map_or_else(Chords::none, Chords::new),
+            receiver,
+            drawings,
+            screen_sender,
+        );
         std::thread::Builder::new()
             .name("overlay".to_owned())
             .spawn(move || {
@@ -157,6 +174,14 @@ impl Overlay {
         let shown = pill.is_some();
         self.send(Command::Begin { scale, pill })?;
         Ok(shown)
+    }
+
+    /// Lets tool chords draw on the shown overlay, or gives the pointer back to the apps and
+    /// returns the drawing this finished, if one was in progress.
+    pub async fn set_armed(&self, armed: bool) -> eyre::Result<Option<FinishedDrawing>> {
+        let (finished, reply) = oneshot::channel();
+        self.send(Command::SetArmed { armed, finished })?;
+        reply.await.wrap_err("the drawing overlay stopped")
     }
 
     /// Updates the time on the recording pill, repainting it when the shown second changed.
@@ -236,6 +261,13 @@ impl Overlay {
             .wrap_err("failed to find the pointer")
     }
 
+    /// How many of the overlay's pixels make one logical pixel in an X11 session.
+    pub async fn scale(&self) -> eyre::Result<f64> {
+        self.query(desktop::scale)
+            .await
+            .wrap_err("failed to find the desktop's scale")
+    }
+
     /// Whether a compositing manager runs, which the overlay needs on an X11 session.
     pub async fn composited(&self) -> eyre::Result<bool> {
         self.query(desktop::composited)
@@ -275,6 +307,213 @@ impl Overlay {
         self.connection
             .send_event(false, self.control, EventMask::NO_EVENT, wake)?;
         self.connection.flush()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod integration_tests {
+    use std::time::{Duration, Instant};
+
+    use x11rb::protocol::xproto::{
+        BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, GrabMode, GrabStatus, ImageFormat,
+        KEY_PRESS_EVENT, KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT,
+    };
+    use x11rb::protocol::xtest::ConnectionExt as _;
+    use x11rb::wrapper::ConnectionExt as _;
+
+    use super::*;
+    use crate::drawing::Shape;
+    use crate::keys::BindingsSpec;
+
+    /// Keys on every keyboard map an X server starts with.
+    const LEFT_CTRL: u8 = 37;
+    const LEFT_SHIFT: u8 = 50;
+
+    /// The user's mouse and keyboard, which the X server sees at once.
+    struct User {
+        connection: RustConnection,
+        root: Window,
+    }
+
+    impl User {
+        fn new() -> eyre::Result<Self> {
+            let (connection, number) = x11rb::connect(None)?;
+            let screen = &connection.setup().roots[number];
+            let root = screen.root;
+            Ok(Self { connection, root })
+        }
+
+        fn input(&self, kind: u8, detail: u8, x: i16, y: i16) -> eyre::Result<()> {
+            self.connection
+                .xtest_fake_input(kind, detail, 0, self.root, x, y, 0)?;
+            self.connection.sync()?;
+            Ok(())
+        }
+
+        fn move_to(&self, (x, y): (i16, i16)) -> eyre::Result<()> {
+            self.input(MOTION_NOTIFY_EVENT, 0, x, y)
+        }
+
+        fn button(&self, kind: u8) -> eyre::Result<()> {
+            self.input(kind, 1, 0, 0)
+        }
+
+        fn keys(&self, kind: u8, keys: &[u8]) -> eyre::Result<()> {
+            keys.iter().try_for_each(|key| self.input(kind, *key, 0, 0))
+        }
+
+        /// Whether the screen shows ink at a point, now or within five seconds.
+        async fn sees_ink_at(&self, x: i16, y: i16) -> eyre::Result<bool> {
+            let asked = Instant::now();
+            while asked.elapsed() < Duration::from_secs(5) {
+                let seen = self
+                    .connection
+                    .get_image(ImageFormat::Z_PIXMAP, self.root, x, y, 1, 1, u32::MAX)?
+                    .reply()?;
+                if let [_, green, red, ..] = seen.data.as_slice()
+                    && *red > 128
+                    && *green < 128
+                {
+                    return Ok(true);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Ok(false)
+        }
+
+        /// Whether another program could take the pointer now.
+        fn pointer_is_free(&self) -> eyre::Result<bool> {
+            let grab = self
+                .connection
+                .grab_pointer(
+                    false,
+                    self.root,
+                    EventMask::NO_EVENT,
+                    GrabMode::ASYNC,
+                    GrabMode::ASYNC,
+                    x11rb::NONE,
+                    x11rb::NONE,
+                    x11rb::CURRENT_TIME,
+                )?
+                .reply()?;
+            self.connection.ungrab_pointer(x11rb::CURRENT_TIME)?;
+            self.connection.sync()?;
+            Ok(grab.status == GrabStatus::SUCCESS)
+        }
+    }
+
+    /// The keys of `tool`'s chord in [`armed`]'s configuration.
+    fn chord(tool: Tool) -> &'static [u8] {
+        match tool {
+            Tool::Rectangle => &[LEFT_CTRL, LEFT_SHIFT],
+            _ => &[LEFT_CTRL],
+        }
+    }
+
+    /// An overlay shown for a take of the whole screen that tool chords draw on.
+    async fn armed(drawings: mpsc::UnboundedSender<FinishedDrawing>) -> eyre::Result<Overlay> {
+        let bindings = Bindings::parse(&BindingsSpec {
+            record_screen: "Alt Alt",
+            record_window: "Ctrl+Super+W",
+            hide: "Ctrl+Super+H",
+            pen: "Ctrl",
+            rectangle: "Ctrl+Shift",
+            eraser: "Ctrl+Alt",
+        })?;
+        let overlay = Overlay::connect(drawings, Some(&bindings))?;
+        overlay.begin(2.0, overlay.monitors().await?[0])?;
+        assert!(overlay.set_armed(true).await?.is_none());
+        Ok(overlay)
+    }
+
+    /// Every drag becomes the one drawing its chord asks for, from its press to its release,
+    /// although screenyap hears of each key only in the middle of the drag, as on a busy machine.
+    #[tokio::test]
+    async fn drags_draw_what_their_chord_asks_for_however_late_the_keys_are() -> eyre::Result<()> {
+        const DRAGS: i16 = 30;
+        const LENGTH: i16 = 100;
+
+        let (sender, mut drawings) = mpsc::unbounded_channel();
+        let overlay = armed(sender).await?;
+        let user = User::new()?;
+        let mut expected = Vec::new();
+        for drag in 0..DRAGS {
+            let (x, y) = (400 + (drag % 10) * 120, 200 + (drag / 10) * 200);
+            let (tool, shape) = if drag % 2 == 0 {
+                (Tool::Pen, Shape::Pen)
+            } else {
+                (Tool::Rectangle, Shape::Rectangle)
+            };
+            expected.push((shape, x, y));
+            user.move_to((x, y))?;
+            user.keys(KEY_PRESS_EVENT, chord(tool))?;
+            user.button(BUTTON_PRESS_EVENT)?;
+            for step in 1..=10 {
+                user.move_to((x + step * LENGTH / 10, y + step * LENGTH / 10))?;
+                tokio::time::sleep(Duration::from_millis(8)).await;
+                // Ctrl goes down first, so that is what screenyap hears of first.
+                match step {
+                    4 => assert!(overlay.set_tool(Some(Tool::Pen)).await?.is_none()),
+                    6 => assert!(overlay.set_tool(Some(tool)).await?.is_none()),
+                    _ => {}
+                }
+            }
+            user.button(BUTTON_RELEASE_EVENT)?;
+            user.keys(KEY_RELEASE_EVENT, chord(tool))?;
+            overlay.set_tool(None).await?;
+        }
+        for (_, x, y) in &expected {
+            assert!(user.sees_ink_at(x + LENGTH, y + LENGTH).await?);
+        }
+        // Answered after every event before it, so each drawing has been sent.
+        assert!(overlay.set_armed(false).await?.is_none());
+        let mut drawn = Vec::new();
+        while let Ok(drawing) = drawings.try_recv() {
+            let bounds = drawing.bounds;
+            // The bounds include half the ink's width on every side.
+            let ink = (bounds.width - f64::from(LENGTH)) / 2.0;
+            drawn.push((
+                drawing.shape,
+                rounded(bounds.x + ink),
+                rounded(bounds.y + ink),
+            ));
+            assert!((0.0..20.0).contains(&ink), "{bounds:?} is not a whole drag");
+        }
+        assert_eq!(drawn, expected);
+        Ok(())
+    }
+
+    #[expect(clippy::cast_possible_truncation, reason = "a place on the screen")]
+    fn rounded(at: f64) -> i16 {
+        at.round() as i16
+    }
+
+    /// Disarming in the middle of a drag finishes its drawing and leaves the pointer and the next
+    /// press to the apps.
+    #[tokio::test]
+    async fn disarming_gives_the_pointer_back() -> eyre::Result<()> {
+        let (sender, mut drawings) = mpsc::unbounded_channel();
+        let overlay = armed(sender).await?;
+        let user = User::new()?;
+        user.move_to((300, 300))?;
+        user.keys(KEY_PRESS_EVENT, chord(Tool::Pen))?;
+        user.button(BUTTON_PRESS_EVENT)?;
+        user.move_to((400, 400))?;
+        assert!(!user.pointer_is_free()?);
+
+        let finished = overlay.set_armed(false).await?;
+        let free = user.pointer_is_free()?;
+        user.button(BUTTON_RELEASE_EVENT)?;
+        user.button(BUTTON_PRESS_EVENT)?;
+        let free_after_press = user.pointer_is_free()?;
+        user.button(BUTTON_RELEASE_EVENT)?;
+        user.keys(KEY_RELEASE_EVENT, chord(Tool::Pen))?;
+        assert!(finished.is_some_and(|drawing| drawing.shape == Shape::Pen));
+        assert!(free && free_after_press);
+
+        assert!(overlay.set_armed(false).await?.is_none());
+        assert!(drawings.try_recv().is_err());
         Ok(())
     }
 }

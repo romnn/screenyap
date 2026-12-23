@@ -44,7 +44,7 @@ Stop a traced daemon with Ctrl-C (SIGINT), which finishes the trace; SIGTERM end
 ## Tests
 
 Unit tests are fast and hermetic and run in the `default` nextest profile.
-End-to-end tests drive a real session with injected input and live in test binaries named `e2e*`, which only the `integration` and `ci` profiles run ([ADR 10](adr/0010-ci-records-real-drawings-end-to-end-on-every-platform.md)).
+End-to-end tests drive a real session with injected input and live in modules named `integration_tests`, which only the `integration` and `ci` profiles run ([ADR 10](adr/0010-ci-records-real-drawings-end-to-end-on-every-platform.md)).
 An end-to-end test that cannot capture, inject input or draw fails; it never skips.
 
 ## Code map
@@ -64,8 +64,8 @@ The binary's crate is `crates/screenyap`; each module owns one part of the workf
 | `platform/` | everything that differs per platform, behind one API (`platform/mod.rs`), and the rules both backends share: the capture's timeline (`timing.rs`) and which monitor a recording covers (`placement.rs`) |
 | `platform/linux/input/` | the keyboard reader (`mod.rs`) and how `screenyap setup` grants it the keyboards, through a udev rule or the `input` group (`access.rs`) |
 | `platform/linux/frames.rs` | frames read back from a finished video, through GStreamer |
-| `platform/linux/capture/` | the ScreenCast portal (`portal.rs`), the GStreamer pipeline (`pipeline.rs`) and the crop (`crop.rs`) |
-| `platform/linux/x11/` | the X11 overlay: its API (`mod.rs`), X resources (`setup.rs`), pointer and modes (`state.rs`), painting (`paint.rs`), the ink in its bitmap (`ink.rs`), the recording pill (`pill.rs`), the clipboard (`clipboard.rs`), and what the X server says about the desktop (`desktop.rs`) |
+| `platform/linux/capture/` | the ScreenCast portal (`portal.rs`), the X server's screen (`x11.rs`), the GStreamer pipeline (`pipeline.rs`) and the crop (`crop.rs`) |
+| `platform/linux/x11/` | the X11 overlay: its API (`mod.rs`), X resources (`setup.rs`), pointer and modes (`state.rs`), the presses the X server hands over (`chords.rs`), painting (`paint.rs`), the ink in its bitmap (`ink.rs`), the recording pill (`pill.rs`), the clipboard (`clipboard.rs`), and what the X server says about the desktop (`desktop.rs`) |
 | `platform/linux/gnome_shell/` | the optional GNOME Shell extension: the D-Bus client (`mod.rs`), installing it (`install.rs`), and its JavaScript (`extension/`) |
 | `platform/macos/` | AppKit on the main thread (`app.rs`), the event tap (`input.rs`), the overlay panel (`overlay.rs`), ScreenCaptureKit into `AVAssetWriter` (`capture.rs`), frames read back from a finished video (`frames.rs`), the host clock (`clock.rs`), displays (`displays.rs`), the focused window (`window.rs`), and the clipboard and notifications (`system.rs`) |
 

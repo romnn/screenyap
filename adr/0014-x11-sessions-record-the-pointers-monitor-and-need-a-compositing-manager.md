@@ -1,6 +1,6 @@
 # 14. X11 sessions record the pointer's monitor, name the focused window, and need a compositing manager
 
-**Status:** accepted · **Date:** 2026-12-04 · **Amends:** [ADR 6](0006-capture-with-the-portal-and-gstreamer-on-linux-and-screencapturekit-on-macos.md), [ADR 12](0012-window-recordings-record-the-focused-window-or-a-dragged-area.md)
+**Status:** accepted; how the screen is read amended by [ADR 45](0045-x11-frames-are-shrunk-by-the-x-server-before-they-are-copied.md) · **Date:** 2026-12-04 · **Amends:** [ADR 6](0006-capture-with-the-portal-and-gstreamer-on-linux-and-screencapturekit-on-macos.md), [ADR 12](0012-window-recordings-record-the-focused-window-or-a-dragged-area.md)
 
 ## Context
 

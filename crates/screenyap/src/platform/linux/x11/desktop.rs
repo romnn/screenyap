@@ -38,6 +38,14 @@ pub(super) fn pointer(connection: &RustConnection, setup: &Setup) -> Result<Poin
     })
 }
 
+/// How many X screen pixels the desktop draws one logical pixel with, such as 2 on a high-density
+/// screen: the text resolution it tells every X client, over the 96 dots per inch of scale one.
+pub(super) fn scale(connection: &RustConnection, _: &Setup) -> Result<f64, ReplyError> {
+    let resources = x11rb::resource_manager::new_from_default(connection)?;
+    let dpi = resources.get_value::<f64>("Xft.dpi", "").ok().flatten();
+    Ok(dpi.map_or(1.0, |dpi| (dpi / 96.0).max(1.0)))
+}
+
 /// Whether a compositing manager runs, which blends the overlay's transparent windows.
 ///
 /// Under XWayland the Wayland compositor blends them whatever this says.

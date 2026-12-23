@@ -1,6 +1,6 @@
 # 6. Capture with the ScreenCast portal and GStreamer on Linux and ScreenCaptureKit on macOS
 
-**Status:** accepted, its Linux encoding amended by [ADR 20](0020-linux-encodes-at-constant-quality-without-a-rate-cap.md); amended by [ADR 14](0014-x11-sessions-record-the-pointers-monitor-and-need-a-compositing-manager.md), which picks the X11 monitor · **Date:** 2026-12-04
+**Status:** accepted, its Linux encoding amended by [ADR 20](0020-linux-encodes-at-constant-quality-without-a-rate-cap.md); amended by [ADR 14](0014-x11-sessions-record-the-pointers-monitor-and-need-a-compositing-manager.md), which picks the X11 monitor, and by [ADR 45](0045-x11-frames-are-shrunk-by-the-x-server-before-they-are-copied.md), which replaces `ximagesrc` · **Date:** 2026-12-04
 
 ## Context
 

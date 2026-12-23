@@ -21,6 +21,7 @@
 mod crop;
 mod pipeline;
 mod portal;
+mod x11;
 
 use std::os::fd::AsRawFd as _;
 use std::sync::Arc;
@@ -36,7 +37,7 @@ use crate::geometry::{Point, Rect};
 use crate::platform::placement::{Placement, place_on_monitors};
 use crate::platform::timing::Timing;
 use crate::platform::{CaptureRequest, CaptureSummary};
-use crate::video::{Frame, VideoMapping};
+use crate::video::{Frame, VideoMapping, VideoSize};
 use pipeline::Progress;
 use portal::PortalSession;
 
@@ -54,12 +55,6 @@ pub struct Capture {
     progress: watch::Receiver<Progress>,
     frames: watch::Receiver<Option<Arc<Frame>>>,
     portal: Option<PortalSession>,
-    /// Ends the source when the X screen changes under an X11 capture; stopped with the capture.
-    #[expect(
-        dead_code,
-        reason = "held only so that dropping the capture stops the task that watches the screen"
-    )]
-    screen_watch: Option<pipeline::Watch>,
 }
 
 /// Where a capture's screen comes from.
@@ -78,6 +73,8 @@ pub enum Screen<'a> {
     X11 {
         monitors: &'a [Rect],
         pointer: Point,
+        /// Screen pixels per logical pixel.
+        scale: f64,
         changes: watch::Receiver<u64>,
     },
 }
@@ -89,11 +86,9 @@ pub fn check_portal() -> eyre::Result<()> {
 
 /// Fails when GStreamer cannot record an X server's screen.
 pub fn check_x11() -> eyre::Result<()> {
-    pipeline::check(&pipeline::x11_source(Rect {
-        x: 0.0,
-        y: 0.0,
-        width: 1.0,
-        height: 1.0,
+    pipeline::check(&x11::source(VideoSize {
+        width: 2,
+        height: 2,
     }))
 }
 
@@ -132,8 +127,13 @@ impl Capture {
             Screen::X11 {
                 monitors,
                 pointer,
+                scale,
                 changes,
-            } => Self::start_x11(request, monitors, pointer, changes).await,
+            } => {
+                let mut capture = Self::start_x11(request, monitors, pointer, changes).await?;
+                capture.overlay_scale = scale;
+                Ok(capture)
+            }
         }
     }
 
@@ -180,17 +180,15 @@ impl Capture {
         changes: watch::Receiver<u64>,
     ) -> eyre::Result<Self> {
         let Placement { region, .. } = place_on_monitors(monitors, pointer, request.region)?;
-        // The source reads only the region, so nothing needs cropping afterwards.
-        let source = pipeline::x11_source(region);
-        let guard = pipeline::ScreenGuard {
+        let screen = x11::Screen {
             area: region,
             changes,
         };
-        Self::launch(&source, &request, region, region, Some(guard)).await
+        // The source's frames show the region alone, so nothing is cropped afterwards.
+        Self::launch(&screen.source(), &request, region, region, Some(&screen)).await
     }
 
-    /// Builds and starts the pipeline from `source`; with `guard`, the source ends when the X
-    /// screen changes, guarded from before the first frame on.
+    /// Builds and starts the pipeline from `source`, which reads `screen` in an X11 session.
     ///
     /// Each encoder in [`pipeline::Encoder::candidates`] is tried in turn until a capture starts,
     /// so a GPU that cannot encode this take, for want of a free session or for its size, leaves
@@ -200,12 +198,11 @@ impl Capture {
         request: &CaptureRequest,
         monitor: Rect,
         region: Rect,
-        guard: Option<pipeline::ScreenGuard>,
+        screen: Option<&x11::Screen>,
     ) -> eyre::Result<Self> {
         let mut encoders = pipeline::Encoder::candidates().into_iter().peekable();
         while let Some(encoder) = encoders.next() {
-            let started =
-                Self::start_with(source, request, monitor, region, guard.clone(), encoder).await;
+            let started = Self::start_with(source, request, monitor, region, screen, encoder).await;
             match started {
                 Ok(capture) => {
                     tracing::info!(?encoder, "capture started");
@@ -232,7 +229,7 @@ impl Capture {
         request: &CaptureRequest,
         monitor: Rect,
         region: Rect,
-        guard: Option<pipeline::ScreenGuard>,
+        screen: Option<&x11::Screen>,
         encoder: pipeline::Encoder,
     ) -> eyre::Result<Self> {
         let description =
@@ -252,13 +249,22 @@ impl Capture {
         let frames = pipeline::forward_frames(&pipeline, &timing)?;
         let first_output = pipeline::first_encoded(&pipeline)?;
         let progress = pipeline::watch_bus(&pipeline)?;
-        let screen_watch = guard
-            .map(|guard| pipeline::end_on_change(&pipeline, guard))
+        let reader = screen
+            .map(|screen| {
+                let source = pipeline::app_source(&pipeline)?;
+                eyre::Ok((x11::Reader::open(screen.clone())?, source))
+            })
             .transpose()?;
 
         if let Err(err) = pipeline.set_state(gst::State::Playing) {
             pipeline::shut_down(&pipeline);
             return Err(err).wrap_err("failed to start the capture pipeline");
+        }
+        if let Some((reader, source)) = reader
+            && let Err(err) = reader.start(source, Arc::clone(&timing))
+        {
+            pipeline::shut_down(&pipeline);
+            return Err(err);
         }
 
         let started = tokio::time::timeout(
@@ -288,7 +294,6 @@ impl Capture {
             progress,
             frames,
             portal: None,
-            screen_watch,
         })
     }
 

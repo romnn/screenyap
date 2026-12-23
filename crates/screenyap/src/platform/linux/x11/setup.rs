@@ -7,7 +7,7 @@ use x11rb::protocol::shape::{self, ConnectionExt as _};
 use x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEventMask};
 use x11rb::protocol::xproto::{
     self, Atom, ChangeWindowAttributesAux, ClipOrdering, ColormapAlloc, ConnectionExt as _,
-    CreateGCAux, CreateWindowAux, EventMask, Gcontext, Window, WindowClass,
+    CreateGCAux, CreateWindowAux, Cursor, EventMask, Gcontext, Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::{COPY_DEPTH_FROM_PARENT, NONE};
@@ -28,6 +28,8 @@ pub(super) struct Setup {
     pub(super) windows: Windows,
     /// For drawing on the 32-bit windows.
     pub(super) gc: Gcontext,
+    /// The cursor while a tool has the pointer.
+    pub(super) crosshair: Cursor,
     pub(super) atoms: Atoms,
     pub(super) size: (u16, u16),
     /// Whether only a compositing manager makes the overlay's windows transparent, as in an X11
@@ -154,6 +156,7 @@ impl Setup {
                 control,
             },
             gc,
+            crosshair,
             atoms,
             size,
             needs_compositing_manager,
