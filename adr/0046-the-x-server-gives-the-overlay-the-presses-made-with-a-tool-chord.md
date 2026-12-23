@@ -10,9 +10,9 @@ On a busy machine the key passes through several threads first, so more strokes 
 
 ## Decision
 
-- In an X11 session, during a take, the overlay asks the X server for every left and right press made with exactly a tool chord's modifiers, whatever locks are on.
+- In an X11 session, during a take, the overlay asks the X server for every left and right press made with exactly a tool chord's modifiers, with Caps Lock and Num Lock on or off.
   The server decides when the button goes down, and the modifiers it reports name the tool.
-- Such a drag follows its own events until its release: it ends when their modifiers no longer are its chord's.
+- Such a drag follows its own events until its release: it ends at the first of them whose modifiers are no longer its chord's, so letting go of the chord and pressing it again without moving changes nothing.
   What screenyap hears of the keys can be older than the press, so it never changes that drag.
 - The window is still mapped while a chord is held, for the crosshair and so that scrolling does not reach the app.
 - A chord that names a side of the keyboard, such as `RightCtrl`, keeps to the window alone, since the X server does not tell the sides apart.
