@@ -14,6 +14,7 @@ use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
 use rustix::net::{Shutdown, shutdown};
 use tokio::sync::{mpsc, oneshot};
 use x11rb::connection::{Connection as _, RequestConnection as _};
+use x11rb::errors::{ParseError, ReplyError};
 use x11rb::protocol::record::{self, CS, ConnectionExt as _, Range, Range8};
 use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _};
 use x11rb::protocol::xinput;
@@ -71,11 +72,13 @@ pub(super) fn record_except(
                     return;
                 }
             };
-            if opened.send(Arc::clone(&recorder.connection)).is_ok()
-                && let Err(err) = recorder.run(&clicks)
-            {
-                // This is how the end of the take shows.
-                tracing::debug!(?err, "the recording of clicks ended");
+            if opened.send(Arc::clone(&recorder.connection)).is_err() {
+                return;
+            }
+            match recorder.run(&clicks) {
+                // The end of the take ends the connection.
+                Ok(()) | Err(ReplyError::ConnectionError(_)) => {}
+                Err(err) => tracing::warn!(?err, "the rest of this recording logs no clicks"),
             }
         })
         .wrap_err("failed to start recording clicks")?;
@@ -145,7 +148,7 @@ impl Recorder {
     }
 
     /// Reads presses until the connection ends.
-    fn run(&self, clicks: &mpsc::UnboundedSender<Click>) -> eyre::Result<()> {
+    fn run(&self, clicks: &mpsc::UnboundedSender<Click>) -> Result<(), ReplyError> {
         // The presses made that no app has got, oldest first.
         let mut made: Vec<ButtonPressEvent> = Vec::new();
         for reply in self.connection.record_enable_context(self.context)? {
@@ -198,7 +201,7 @@ impl Recorder {
     ///
     /// Every other event, which includes the keys that apps get through `XInput`, is dropped here
     /// with only its kind read.
-    fn delivered(&self, event: &[u8; 32]) -> eyre::Result<Option<Delivered>> {
+    fn delivered(&self, event: &[u8; 32]) -> Result<Option<Delivered>, ParseError> {
         match event[0] {
             BUTTON_PRESS_EVENT => {
                 let (press, _) = ButtonPressEvent::try_parse(event)?;
@@ -225,18 +228,22 @@ impl Recorder {
 }
 
 /// Every connection of screenyap, whose presses draw, and of the window manager.
-///
-/// A window manager can get presses on another connection than the one it says it runs by, so
-/// these are all the connections of the two processes.
-pub(super) fn screenyap_and_window_manager(
+fn screenyap_and_window_manager(
     connection: &RustConnection,
     root: Window,
 ) -> eyre::Result<Vec<u32>> {
     let setup = connection.setup();
-    let known = [
-        setup.resource_id_base,
-        window_manager(connection, root)? & !setup.resource_id_mask,
-    ];
+    let manager = window_manager(connection, root)? & !setup.resource_id_mask;
+    connections_of_processes(connection, [setup.resource_id_base, manager])
+}
+
+/// Every connection of the processes that the `known` ones belong to.
+///
+/// A window manager can get presses on another connection than the one it says it runs by.
+pub(super) fn connections_of_processes(
+    connection: &RustConnection,
+    known: [u32; 2],
+) -> eyre::Result<Vec<u32>> {
     let every_client = ClientIdSpec {
         client: x11rb::NONE,
         mask: ClientIdMask::LOCAL_CLIENT_PID,
@@ -252,7 +259,7 @@ pub(super) fn screenyap_and_window_manager(
         .collect();
     eyre::ensure!(
         processes.len() == known.len(),
-        "the X server does not name the window manager's process"
+        "the X server does not name the process of every client"
     );
     Ok(clients
         .iter()

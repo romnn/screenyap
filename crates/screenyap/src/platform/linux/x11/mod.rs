@@ -326,9 +326,7 @@ mod integration_tests {
 
     use x11rb::protocol::Event;
     use x11rb::protocol::xinput::{self, ConnectionExt as _, XIEventMask};
-    use x11rb::protocol::xproto::{
-        Allow, AtomEnum, ButtonIndex, CreateWindowAux, ModMask, PropMode, WindowClass,
-    };
+    use x11rb::protocol::xproto::{Allow, ButtonIndex, CreateWindowAux, ModMask, WindowClass};
     use x11rb::protocol::xproto::{
         BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, GrabMode, GrabStatus, ImageFormat,
         KEY_PRESS_EVENT, KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT,
@@ -492,44 +490,11 @@ mod integration_tests {
         Ok(connection)
     }
 
-    /// Says that a window manager runs, by `window`, as one does: on the root window and on that.
-    fn name_window_manager(
-        connection: &RustConnection,
-        root: Window,
-        window: Window,
-    ) -> eyre::Result<()> {
-        let check = connection
-            .intern_atom(false, b"_NET_SUPPORTING_WM_CHECK")?
-            .reply()?
-            .atom;
-        for on in [root, window] {
-            connection
-                .change_property32(PropMode::REPLACE, on, check, AtomEnum::WINDOW, &[window])?
-                .check()?;
-        }
-        Ok(())
-    }
-
     /// A window manager that takes every drag with Super, as to move the window under it, and
     /// holds a press of the middle button until it lets the app have it.
     fn window_manager() -> eyre::Result<RustConnection> {
         let (connection, number) = x11rb::connect(None)?;
         let root = connection.setup().roots[number].root;
-        let window = connection.generate_id()?;
-        connection.create_window(
-            0,
-            window,
-            root,
-            -1,
-            -1,
-            1,
-            1,
-            0,
-            WindowClass::INPUT_ONLY,
-            x11rb::COPY_FROM_PARENT,
-            &CreateWindowAux::new(),
-        )?;
-        name_window_manager(&connection, root, window)?;
         for (button, modifiers, pointer) in [
             (ButtonIndex::M1, ModMask::M4, GrabMode::ASYNC),
             (ButtonIndex::M2, ModMask::default(), GrabMode::SYNC),
@@ -646,28 +611,23 @@ mod integration_tests {
         Ok(())
     }
 
-    /// The connections that get no clicks are all those of screenyap's process and of the window
-    /// manager's, for which the compositing manager stands in, as a program of its own.
+    /// One connection of a process leads to all of them, and to no other program's.
     #[test]
-    fn screenyap_and_the_window_manager_are_all_connections_of_their_processes() -> eyre::Result<()>
-    {
+    fn a_connection_leads_to_all_of_its_process() -> eyre::Result<()> {
         let (connection, screen) = x11rb::connect(None)?;
         let (other, _) = x11rb::connect(None)?;
-        let root = connection.setup().roots[screen].root;
+        let [own, other] = [&connection, &other].map(|client| client.setup().resource_id_base);
+        // The compositing manager is another program that runs here.
         let selection = connection
             .intern_atom(false, format!("_NET_WM_CM_S{screen}").as_bytes())?
             .reply()?
             .atom;
         let window = connection.get_selection_owner(selection)?.reply()?.owner;
-        name_window_manager(&connection, root, window)?;
+        let compositing_manager = window & !connection.setup().resource_id_mask;
 
-        let found = clicks::screenyap_and_window_manager(&connection, root)?;
-        for base in [
-            connection.setup().resource_id_base,
-            other.setup().resource_id_base,
-            window & !connection.setup().resource_id_mask,
-        ] {
-            assert!(found.contains(&base), "{base:x} is not in {found:x?}");
+        let found = clicks::connections_of_processes(&connection, [own, compositing_manager])?;
+        for client in [own, other, compositing_manager] {
+            assert!(found.contains(&client), "{client:x} is not in {found:x?}");
         }
         // The X server is a client of itself, in a process of its own.
         assert!(!found.contains(&0), "{found:x?}");
