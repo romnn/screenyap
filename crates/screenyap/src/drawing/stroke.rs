@@ -74,6 +74,27 @@ impl Stroke {
         }
     }
 
+    /// Makes this a drawing of `shape` from where it started to where it is now.
+    ///
+    /// What it covered before needs repainting.
+    pub fn reshape(&mut self, shape: Shape) {
+        self.shape = shape;
+        if shape == Shape::Rectangle {
+            let end = self.end();
+            self.points.truncate(1);
+            self.points.push(end);
+        }
+    }
+
+    /// Where the drawing has got to.
+    #[must_use]
+    pub fn end(&self) -> Point {
+        self.points
+            .last()
+            .copied()
+            .unwrap_or(Point { x: 0.0, y: 0.0 })
+    }
+
     /// The drawing's geometry, without the ink's width.
     #[must_use]
     pub fn bounds(&self) -> Rect {
@@ -336,5 +357,25 @@ mod tests {
 
         // The radius grows with the scale.
         assert!(stroke.touched_by(at(50.0, 20.0), at(60.0, 20.0), 2.0));
+    }
+
+    /// A pen stroke whose rectangle key came late is the rectangle from its start to its end.
+    #[test]
+    fn a_reshaped_stroke_is_a_rectangle_from_its_start() {
+        let mut stroke = Stroke::new(Shape::Pen, at(10.0, 10.0), time());
+        stroke.extend(&[at(90.0, 5.0), at(60.0, 40.0)]);
+        stroke.reshape(Shape::Rectangle);
+        assert_eq!(
+            stroke.bounds(),
+            Rect::spanning(at(10.0, 10.0), at(60.0, 40.0))
+        );
+        stroke.extend(&[at(110.0, 80.0)]);
+
+        let drawing = stroke.finish(time(), 1.0);
+        assert_eq!(drawing.shape, Shape::Rectangle);
+        assert_eq!(
+            stroke.bounds(),
+            Rect::spanning(at(10.0, 10.0), at(110.0, 80.0))
+        );
     }
 }

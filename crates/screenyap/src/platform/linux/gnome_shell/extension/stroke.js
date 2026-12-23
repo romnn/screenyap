@@ -41,14 +41,19 @@ export class Stroke {
             return;
         if (this.shape === 'rectangle') {
             this.points[1] = point;
-            // Every edge moves, so the tiles under the old outline are drawn afresh.
-            for (const tile of this._tiles.values())
-                tile.segments = [];
-            this._draw(this.segments(), new Set(this._tiles.values()));
+            this._redraw();
         } else {
             this.points.push(point);
             this._draw([this.points.slice(-2)]);
         }
+    }
+
+    // Makes this a drawing of `shape` from where it started to where it is now.
+    reshape(shape) {
+        this.shape = shape;
+        if (shape === 'rectangle')
+            this.points = [this.points[0], this.points.at(-1)];
+        this._redraw();
     }
 
     // The drawing's bounds without the stroke width, in stage coordinates.
@@ -110,6 +115,13 @@ export class Stroke {
     _corners() {
         const [[x0, y0], [x1, y1] = [x0, y0]] = this.points;
         return [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]];
+    }
+
+    // Draws every segment afresh, with the tiles under the old ones.
+    _redraw() {
+        for (const tile of this._tiles.values())
+            tile.segments = [];
+        this._draw(this.segments(), new Set(this._tiles.values()));
     }
 
     // Adds `segments` to the tiles they touch and repaints those tiles and the `stale` ones.

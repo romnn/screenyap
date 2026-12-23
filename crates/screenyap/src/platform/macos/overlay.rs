@@ -50,7 +50,9 @@ pub enum Pointer {
     Drag { at: Point },
     /// The button came up.
     Release { at: Point, time: MonotonicTime },
-    /// The chord changed or the take stopped, which ends a stroke in progress.
+    /// A key added to the chord made it this tool's, and with it a stroke in progress.
+    Grow { tool: Tool },
+    /// The chord changed otherwise or the take stopped, which ends a stroke in progress.
     Finish { time: MonotonicTime },
     /// A right-click: every drawing goes.
     Clear,
@@ -320,6 +322,7 @@ impl Overlay {
                 self.handle(Pointer::Drag { at });
                 self.finish_drag(time);
             }
+            (Mode::Drawing { .. }, Pointer::Grow { tool }) => self.grow_drag(tool, origin),
             (Mode::Drawing { .. }, Pointer::Finish { time }) => self.finish_drag(time),
             (Mode::Drawing { strokes, drag, .. }, Pointer::Clear) => {
                 for drawn in strokes.drain(..).chain(match drag.take() {
@@ -367,6 +370,28 @@ impl Overlay {
             _ => {}
         }
         false
+    }
+
+    /// Goes on with a stroke in progress as if it had been `tool`'s from its press.
+    fn grow_drag(&mut self, tool: Tool, origin: Point) {
+        let Mode::Drawing { drag, .. } = &mut self.mode else {
+            return;
+        };
+        // An eraser has nothing to reshape and goes on erasing.
+        let Some(Drag::Ink(drawn)) = drag else {
+            return;
+        };
+        match tool {
+            Tool::Pen => drawn.stroke.reshape(Shape::Pen),
+            Tool::Rectangle => drawn.stroke.reshape(Shape::Rectangle),
+            Tool::Eraser => {
+                let last = drawn.stroke.end();
+                drawn.remove();
+                *drag = Some(Drag::Erase { last });
+                return;
+            }
+        }
+        drawn.update(origin);
     }
 
     /// Ends the drag in progress and sends the drawing it made, if one was meant.

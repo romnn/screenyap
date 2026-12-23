@@ -50,6 +50,21 @@ export class Overlay {
         }
     }
 
+    // Goes on with `tool`, whose chord a key added to the last tool's makes: a stroke in progress
+    // becomes this tool's from where it started, since the key only came late.
+    growTool(tool) {
+        this.setTool(tool);
+        if (!this._active)
+            return;
+        if (tool === 'eraser') {
+            this._erasingFrom = this._active.points.at(-1);
+            this._active.actor.destroy();
+            this._active = null;
+        } else {
+            this._active.reshape(tool);
+        }
+    }
+
     // Whether the recording pill shows.
     get showsPill() {
         return this._pill.shown;

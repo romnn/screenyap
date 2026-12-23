@@ -91,6 +91,9 @@ enum Command {
         /// The drawing a tool change finished, which no pointer event reports.
         finished: oneshot::Sender<Option<FinishedDrawing>>,
     },
+    /// Goes on with `tool`, whose chord a key added to the active tool's makes, and with it a
+    /// drag in progress.
+    GrowTool { tool: Tool },
     /// Lets the user drag out an area of the screen.
     SelectArea { area: oneshot::Sender<Option<Rect>> },
     /// Takes the clipboard and offers `text` on it, and says whether it owns the clipboard now.
@@ -212,6 +215,11 @@ impl Overlay {
         let (finished, reply) = oneshot::channel();
         self.send(Command::SetTool { tool, finished })?;
         reply.await.wrap_err("the drawing overlay stopped")
+    }
+
+    /// Goes on with `tool` in place of the active one, also in a drag in progress.
+    pub fn grow_tool(&self, tool: Tool) -> eyre::Result<()> {
+        self.send(Command::GrowTool { tool })
     }
 
     /// Lets the user drag out an area of the screen; `None` when they cancel.
@@ -487,6 +495,42 @@ mod integration_tests {
     #[expect(clippy::cast_possible_truncation, reason = "a place on the screen")]
     fn rounded(at: f64) -> i16 {
         at.round() as i16
+    }
+
+    /// Shift pressed after the drag began makes it the rectangle from its start, moved after it or
+    /// not, and letting go of Shift before the mouse leaves it one.
+    #[tokio::test]
+    async fn a_late_shift_makes_the_drag_a_rectangle() -> eyre::Result<()> {
+        let (sender, mut drawings) = mpsc::unbounded_channel();
+        let overlay = armed(sender).await?;
+        let user = User::new()?;
+        for (y, moves_after) in [(200, true), (500, false)] {
+            user.move_to((300, y))?;
+            user.keys(KEY_PRESS_EVENT, &[LEFT_CTRL])?;
+            user.button(BUTTON_PRESS_EVENT)?;
+            user.move_to((310, y + 90))?;
+            if !moves_after {
+                user.move_to((500, y + 100))?;
+            }
+            user.keys(KEY_PRESS_EVENT, &[LEFT_SHIFT])?;
+            if moves_after {
+                user.move_to((400, y + 40))?;
+                user.move_to((500, y + 100))?;
+                user.keys(KEY_RELEASE_EVENT, &[LEFT_SHIFT])?;
+            }
+            user.button(BUTTON_RELEASE_EVENT)?;
+            user.keys(KEY_RELEASE_EVENT, &[LEFT_SHIFT, LEFT_CTRL])?;
+        }
+        assert!(overlay.set_armed(false).await?.is_none());
+        for y in [200.0, 500.0] {
+            let drawing = drawings.try_recv()?;
+            assert_eq!(drawing.shape, Shape::Rectangle);
+            let (center, ink) = (drawing.bounds.center(), drawing.bounds.width - 200.0);
+            assert!((0.0..20.0).contains(&ink), "{:?}", drawing.bounds);
+            assert!((center.x - 400.0).abs() < 1.0 && (center.y - (y + 50.0)).abs() < 1.0);
+        }
+        assert!(drawings.try_recv().is_err());
+        Ok(())
     }
 
     /// Disarming in the middle of a drag finishes its drawing and leaves the pointer and the next

@@ -31,6 +31,9 @@ pub enum Action {
     Toggle(Toggle),
     /// Hand the pointer to the overlay with this tool, or back to the apps with `None`.
     SetTool(Option<Tool>),
+    /// Go on with this tool, whose chord a key added to the last tool's makes: a drag in progress
+    /// becomes this tool's too, since its key only came late.
+    GrowTool(Tool),
 }
 
 /// The configured shortcuts and chords, validated.
@@ -135,6 +138,7 @@ impl KeyTracker {
     /// order.
     pub fn handle(&mut self, event: KeyEvent, at: Instant) -> Vec<Action> {
         let mut actions = Vec::new();
+        let added = matches!(event, KeyEvent::Pressed { .. });
         match event {
             KeyEvent::Pressed { device, key } => {
                 // Key repeat arrives as presses of a key that is already down, so only an
@@ -164,8 +168,11 @@ impl KeyTracker {
         }
         let tool = self.held_tool();
         if tool != self.tool {
-            self.tool = tool;
-            actions.push(Action::SetTool(tool));
+            let last = std::mem::replace(&mut self.tool, tool);
+            actions.push(match (last, tool) {
+                (Some(_), Some(tool)) if added => Action::GrowTool(tool),
+                _ => Action::SetTool(tool),
+            });
         }
         actions
     }
@@ -406,10 +413,11 @@ mod tests {
         );
         assert_eq!(
             keys.handle(press(LEFT_SHIFT)),
-            [Action::SetTool(Some(Tool::Rectangle))]
+            [Action::GrowTool(Tool::Rectangle)]
         );
 
-        // Releasing Shift falls back to the pen, releasing Ctrl hands the pointer back.
+        // Releasing Shift falls back to the pen without growing it, so it ends a rectangle in
+        // progress, and releasing Ctrl hands the pointer back.
         assert_eq!(
             keys.handle(release(LEFT_SHIFT)),
             [Action::SetTool(Some(Tool::Pen))]

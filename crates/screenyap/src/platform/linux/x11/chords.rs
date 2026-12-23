@@ -64,6 +64,17 @@ impl Chords {
             .map(|(tool, _)| *tool)
     }
 
+    /// Whether `to`'s chord is `from`'s with modifiers added.
+    pub(super) fn grows(&self, from: Tool, to: Tool) -> bool {
+        let mask = |wanted: Tool| {
+            self.0
+                .iter()
+                .find(|(tool, _)| *tool == wanted)
+                .map(|(_, mask)| *mask)
+        };
+        matches!((mask(from), mask(to)), (Some(from), Some(to)) if from != to && from & to == from)
+    }
+
     /// Has the X server give `root`'s client every left and right press made with a chord, and
     /// the pointer until its release, showing `cursor` meanwhile.
     ///
@@ -160,6 +171,8 @@ mod tests {
         );
         assert_eq!(state(KeyButMask::CONTROL | KeyButMask::MOD1), None);
         assert_eq!(state(KeyButMask::default()), None);
+        assert!(chords.grows(Tool::Pen, Tool::Rectangle));
+        assert!(!chords.grows(Tool::Rectangle, Tool::Pen));
         Ok(())
     }
 }
