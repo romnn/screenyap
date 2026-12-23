@@ -195,9 +195,9 @@ impl Capture {
                     tracing::info!(?encoder, "capture started");
                     return Ok(capture);
                 }
-                // A retry writes the same file anew, so it follows only an attempt that left no
-                // video in it.
-                Err(err) if encoders.peek().is_some() && !pipeline::holds_video(&request.video) => {
+                // A start fails only before the first encoded frame, so the next attempt, which
+                // writes the same file anew, replaces no video.
+                Err(err) if encoders.peek().is_some() => {
                     tracing::warn!(
                         ?err,
                         ?encoder,
