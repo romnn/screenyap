@@ -91,8 +91,7 @@ enum Command {
         /// The drawing a tool change finished, which no pointer event reports.
         finished: oneshot::Sender<Option<FinishedDrawing>>,
     },
-    /// Goes on with `tool`, whose chord a key added to the active tool's makes, and with it a
-    /// drag in progress.
+    /// Goes on with `tool` in place of the active one, also in a drag in progress.
     GrowTool { tool: Tool },
     /// Lets the user drag out an area of the screen.
     SelectArea { area: oneshot::Sender<Option<Rect>> },
@@ -371,18 +370,19 @@ mod integration_tests {
             keys.iter().try_for_each(|key| self.input(kind, *key, 0, 0))
         }
 
-        /// Whether the screen shows ink at a point, now or within five seconds.
-        async fn sees_ink_at(&self, x: i16, y: i16) -> eyre::Result<bool> {
+        /// Whether the screen comes to show ink at a point, or none, within five seconds.
+        async fn sees_ink_at(&self, x: i16, y: i16, wanted: bool) -> eyre::Result<bool> {
             let asked = Instant::now();
             while asked.elapsed() < Duration::from_secs(5) {
                 let seen = self
                     .connection
                     .get_image(ImageFormat::Z_PIXMAP, self.root, x, y, 1, 1, u32::MAX)?
                     .reply()?;
-                if let [_, green, red, ..] = seen.data.as_slice()
-                    && *red > 128
-                    && *green < 128
-                {
+                let ink = matches!(
+                    seen.data.as_slice(),
+                    [_, green, red, ..] if *red > 128 && *green < 128
+                );
+                if ink == wanted {
                     return Ok(true);
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -463,6 +463,7 @@ mod integration_tests {
                 // Ctrl goes down first, so that is what screenyap hears of first.
                 match step {
                     4 => assert!(overlay.set_tool(Some(Tool::Pen)).await?.is_none()),
+                    5 => overlay.grow_tool(Tool::Eraser)?,
                     6 => assert!(overlay.set_tool(Some(tool)).await?.is_none()),
                     _ => {}
                 }
@@ -472,7 +473,7 @@ mod integration_tests {
             overlay.set_tool(None).await?;
         }
         for (_, x, y) in &expected {
-            assert!(user.sees_ink_at(x + LENGTH, y + LENGTH).await?);
+            assert!(user.sees_ink_at(x + LENGTH, y + LENGTH, true).await?);
         }
         // Answered after every event before it, so each drawing has been sent.
         assert!(overlay.set_armed(false).await?.is_none());
@@ -498,7 +499,7 @@ mod integration_tests {
     }
 
     /// Shift pressed after the drag began makes it the rectangle from its start, moved after it or
-    /// not, and letting go of Shift before the mouse leaves it one.
+    /// not, takes the pen's ink away, and lets the rectangle end where Shift goes before the mouse.
     #[tokio::test]
     async fn a_late_shift_makes_the_drag_a_rectangle() -> eyre::Result<()> {
         let (sender, mut drawings) = mpsc::unbounded_channel();
@@ -512,14 +513,17 @@ mod integration_tests {
             if !moves_after {
                 user.move_to((500, y + 100))?;
             }
+            assert!(user.sees_ink_at(310, y + 80, true).await?);
             user.keys(KEY_PRESS_EVENT, &[LEFT_SHIFT])?;
             if moves_after {
                 user.move_to((400, y + 40))?;
                 user.move_to((500, y + 100))?;
                 user.keys(KEY_RELEASE_EVENT, &[LEFT_SHIFT])?;
+                user.move_to((600, y + 200))?;
             }
             user.button(BUTTON_RELEASE_EVENT)?;
             user.keys(KEY_RELEASE_EVENT, &[LEFT_SHIFT, LEFT_CTRL])?;
+            assert!(user.sees_ink_at(310, y + 80, false).await?);
         }
         assert!(overlay.set_armed(false).await?.is_none());
         for y in [200.0, 500.0] {

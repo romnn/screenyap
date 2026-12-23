@@ -31,8 +31,8 @@ pub enum Action {
     Toggle(Toggle),
     /// Hand the pointer to the overlay with this tool, or back to the apps with `None`.
     SetTool(Option<Tool>),
-    /// Go on with this tool, whose chord a key added to the last tool's makes: a drag in progress
-    /// becomes this tool's too, since its key only came late.
+    /// Hand the pointer to the overlay with this tool, because a key was added to the ones held
+    /// for the last tool. A drag in progress becomes this tool's too: the key only came late.
     GrowTool(Tool),
 }
 

@@ -53,26 +53,11 @@ impl Chords {
 
     /// The tool whose modifiers are exactly the ones held in `state`.
     pub(super) fn tool(&self, state: KeyButMask) -> Option<Tool> {
-        let all = CHORD_MODIFIERS
-            .map(mask)
-            .into_iter()
-            .fold(0, |all, one| all | one);
-        let held = u16::from(state) & all;
+        let held = held(state);
         self.0
             .iter()
             .find(|(_, mask)| *mask == held)
             .map(|(tool, _)| *tool)
-    }
-
-    /// Whether `to`'s chord is `from`'s with modifiers added.
-    pub(super) fn grows(&self, from: Tool, to: Tool) -> bool {
-        let mask = |wanted: Tool| {
-            self.0
-                .iter()
-                .find(|(tool, _)| *tool == wanted)
-                .map(|(_, mask)| *mask)
-        };
-        matches!((mask(from), mask(to)), (Some(from), Some(to)) if from != to && from & to == from)
     }
 
     /// Has the X server give `root`'s client every left and right press made with a chord, and
@@ -136,6 +121,15 @@ impl Chords {
     }
 }
 
+/// The modifiers a chord can be made of that `state` holds.
+pub(super) fn held(state: KeyButMask) -> u16 {
+    let all = CHORD_MODIFIERS
+        .map(mask)
+        .into_iter()
+        .fold(0, |all, one| all | one);
+    u16::from(state) & all
+}
+
 /// The bit of a modifier in the X server's state.
 fn mask(modifier: Modifier) -> u16 {
     u16::from(match modifier {
@@ -171,8 +165,6 @@ mod tests {
         );
         assert_eq!(state(KeyButMask::CONTROL | KeyButMask::MOD1), None);
         assert_eq!(state(KeyButMask::default()), None);
-        assert!(chords.grows(Tool::Pen, Tool::Rectangle));
-        assert!(!chords.grows(Tool::Rectangle, Tool::Pen));
         Ok(())
     }
 }

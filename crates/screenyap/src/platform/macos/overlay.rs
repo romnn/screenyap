@@ -372,13 +372,14 @@ impl Overlay {
         false
     }
 
-    /// Goes on with a stroke in progress as if it had been `tool`'s from its press.
+    /// Goes on with a stroke in progress as if it had been `tool`'s from its press; an erase ends,
+    /// since what it took is gone.
     fn grow_drag(&mut self, tool: Tool, origin: Point) {
         let Mode::Drawing { drag, .. } = &mut self.mode else {
             return;
         };
-        // An eraser has nothing to reshape and goes on erasing.
         let Some(Drag::Ink(drawn)) = drag else {
+            *drag = None;
             return;
         };
         match tool {
@@ -388,6 +389,7 @@ impl Overlay {
                 let last = drawn.stroke.end();
                 drawn.remove();
                 *drag = Some(Drag::Erase { last });
+                self.erase(last, last);
                 return;
             }
         }

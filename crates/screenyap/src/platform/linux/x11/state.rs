@@ -18,7 +18,7 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 use super::Command;
-use super::chords::Chords;
+use super::chords::{self, Chords};
 use super::desktop;
 use super::ink;
 use super::pill::Pill;
@@ -68,11 +68,11 @@ pub(super) enum Mode {
 /// A press of the primary button that has not been released yet.
 pub(super) struct Drag {
     pub(super) gesture: Gesture,
-    /// The tool the X server gave this press to the overlay for.
+    /// The modifiers the X server gave this press to the overlay for.
     ///
     /// The modifiers in the drag's own events then say when its chord is released, since what
     /// screenyap hears of the keys can be older than the press.
-    chord: Option<Tool>,
+    chord: Option<u16>,
 }
 
 /// What a drag does.
@@ -172,11 +172,17 @@ impl State {
                     && matches!(self.mode, Mode::Drawing { armed: true, .. })
                 {
                     let point = root_point(press.root_x, press.root_y);
-                    self.press(press.detail, Some(tool), point)?;
+                    let chord = Some(chords::held(press.state));
+                    self.press(press.detail, Some(tool), chord, point)?;
                 }
             }
             Event::ButtonPress(press) if press.event == windows.catch => {
-                self.press(press.detail, None, root_point(press.root_x, press.root_y))?;
+                let tool = match self.mode {
+                    Mode::Drawing { tool, .. } => tool,
+                    _ => None,
+                };
+                let point = root_point(press.root_x, press.root_y);
+                self.press(press.detail, tool, None, point)?;
             }
             Event::MotionNotify(motion)
                 if [windows.catch, self.setup.root].contains(&motion.event) =>
@@ -362,7 +368,7 @@ impl State {
         };
         *active = Some(tool);
         if drag.as_ref().is_some_and(|drag| drag.chord.is_none()) {
-            self.grow_drag(tool);
+            self.grow_drag(tool, None);
         }
     }
 
@@ -378,44 +384,50 @@ impl State {
         else {
             return Ok(());
         };
-        let held = self.chords.tool(state);
-        if held == Some(chord) {
+        let held = chords::held(state);
+        if held == chord {
             return Ok(());
         }
         // The change came after the motions before it.
         self.follow_pointer()?;
-        match held {
-            Some(tool) if self.chords.grows(chord, tool) => self.grow_drag(tool),
+        match self.chords.tool(state) {
+            Some(tool) if held & chord == chord => self.grow_drag(tool, Some(held)),
             _ => self.end_drag(),
         }
         Ok(())
     }
 
-    /// Goes on with the drag in progress as if it had been `tool`'s from its press.
-    fn grow_drag(&mut self, tool: Tool) {
-        let Mode::Drawing {
-            drag: Some(drag), ..
-        } = &mut self.mode
+    /// Goes on with a stroke in progress as if it had been `tool`'s from its press; an erase ends,
+    /// since what it took is gone.
+    fn grow_drag(&mut self, tool: Tool, held: Option<u16>) {
+        let Mode::Drawing { drag, .. } = &mut self.mode else {
+            return;
+        };
+        let Some(Drag {
+            gesture: Gesture::Ink(stroke),
+            chord,
+        }) = drag
         else {
+            *drag = None;
             return;
         };
-        if let Some(chord) = &mut drag.chord {
-            *chord = tool;
-        }
-        // An eraser has nothing to reshape and goes on erasing.
-        let Gesture::Ink(stroke) = &mut drag.gesture else {
-            return;
-        };
+        *chord = held;
         self.damage
             .push(stroke.bounds().grown(ink::reach(self.scale)));
-        match tool {
-            Tool::Pen => stroke.reshape(Shape::Pen),
-            Tool::Rectangle => stroke.reshape(Shape::Rectangle),
+        let shape = match tool {
+            Tool::Pen => Shape::Pen,
+            Tool::Rectangle => Shape::Rectangle,
             Tool::Eraser => {
                 let last = stroke.end();
-                drag.gesture = Gesture::Erase { last };
+                *drag = Some(Drag {
+                    gesture: Gesture::Erase { last },
+                    chord: held,
+                });
+                self.erase(last, last);
+                return;
             }
-        }
+        };
+        stroke.reshape(shape);
     }
 
     /// Lets presses made with a tool's chord draw.
@@ -498,11 +510,13 @@ impl State {
         Ok(finished)
     }
 
-    fn press(&mut self, button: u8, chord: Option<Tool>, point: Point) -> eyre::Result<()> {
-        let tool = match self.mode {
-            Mode::Drawing { tool, .. } => chord.or(tool),
-            _ => None,
-        };
+    fn press(
+        &mut self,
+        button: u8,
+        tool: Option<Tool>,
+        chord: Option<u16>,
+        point: Point,
+    ) -> eyre::Result<()> {
         match (&mut self.mode, tool) {
             (Mode::Drawing { drag, .. }, Some(tool)) if button == PRIMARY_BUTTON => {
                 let now = monotonic_now();

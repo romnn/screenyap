@@ -10,10 +10,14 @@ Any change of the chord finished the drawing, so a dot stayed and the rest of th
 
 ## Decision
 
-- A key added during a drag that completes another tool's chord makes the drag that tool's, as if it had been from its press: a stroke becomes the rectangle from its start, and an eraser takes the stroke away.
+- A key added during a drag that completes another tool's chord makes the drag that tool's, as if it had been from its press.
+  A stroke becomes the rectangle from its start, and with the eraser's chord it goes, and what is under the pointer is erased.
+  An erase that gets a drawing tool's chord ends, since what it took is gone, and the next press draws.
 - Letting go of a key still finishes the drawing as it is.
   The keys rarely come up together, so a rectangle whose Shift goes first must not turn into a stroke.
+  Keys pressed after that no longer change it.
 - This follows from the chords, not from the tools, so it holds for any configuration.
+  In an X11 session a chord that names a side of the keyboard is the exception: the X server does not tell the sides apart, so its key ends the drawing.
 
 ## Consequences
 

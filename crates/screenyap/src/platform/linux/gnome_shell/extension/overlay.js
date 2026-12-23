@@ -24,6 +24,8 @@ export class Overlay {
         this._tool = null;
         this._active = null;
         this._erasingFrom = null;
+        // Whether every change of the keys since the drag's press added one.
+        this._grows = false;
         this._grab = null;
         this._buttonsUpWait = 0;
 
@@ -38,7 +40,13 @@ export class Overlay {
         this._layer.connect('button-release-event', (_actor, event) => this._onRelease(event));
     }
 
+    // Uses `tool`, whose keys a drag in progress was not begun with, or none.
     setTool(tool) {
+        this._grows = false;
+        this._useTool(tool);
+    }
+
+    _useTool(tool) {
         this._tool = tool;
         if (tool) {
             // Stay above chrome added since the recording began, such as a notification.
@@ -50,16 +58,19 @@ export class Overlay {
         }
     }
 
-    // Goes on with `tool`, whose chord a key added to the last tool's makes: a stroke in progress
-    // becomes this tool's from where it started, since the key only came late.
+    // Goes on with `tool` once a key was added to the last tool's: a stroke in progress becomes
+    // this tool's from where it started, and an erase ends, since what it took is gone.
     growTool(tool) {
-        this.setTool(tool);
-        if (!this._active)
+        this._useTool(tool);
+        this._erasingFrom = null;
+        if (!this._active || !this._grows)
             return;
         if (tool === 'eraser') {
-            this._erasingFrom = this._active.points.at(-1);
+            const point = this._active.points.at(-1);
             this._active.actor.destroy();
             this._active = null;
+            this._erasingFrom = point;
+            this._erase(point, point);
         } else {
             this._active.reshape(tool);
         }
@@ -153,6 +164,7 @@ export class Overlay {
         if (button !== PRIMARY_BUTTON || !this._tool)
             return Clutter.EVENT_STOP;
         const point = event.get_coords();
+        this._grows = true;
         if (this._tool === 'eraser') {
             this._erasingFrom = point;
             this._erase(point, point);
