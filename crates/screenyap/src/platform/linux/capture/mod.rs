@@ -21,6 +21,7 @@
 mod crop;
 mod pipeline;
 mod portal;
+mod repaints;
 mod x11;
 
 use std::os::fd::AsRawFd as _;

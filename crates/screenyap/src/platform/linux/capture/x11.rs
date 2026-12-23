@@ -4,11 +4,12 @@
 //! screen costs the server, which also draws the desktop, and the copy no more than the video's
 //! own pixels.
 //! One thread per capture owns its X connection and pushes the frames into the pipeline.
+//! It reads the screen between two repaints ([`super::repaints`]).
 
 use std::fs::File;
 use std::os::unix::fs::FileExt as _;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
 use gstreamer as gst;
@@ -17,17 +18,17 @@ use gstreamer_app as gst_app;
 use tokio::sync::watch;
 use x11rb::connection::Connection as _;
 use x11rb::cookie::Cookie;
-use x11rb::protocol::Event;
 use x11rb::protocol::render::{
     ConnectionExt as _, CreatePictureAux, PictOp, PictType, Pictformat, Picture, Transform,
 };
-use x11rb::protocol::shm::{ConnectionExt as _, GetImageReply, Seg};
+use x11rb::protocol::shm::{ConnectionExt as _, Seg};
 use x11rb::protocol::xfixes::{ConnectionExt as _, GetCursorImageReply};
 use x11rb::protocol::xproto::{
-    ConnectionExt as _, CreateGCAux, Gcontext, ImageFormat, Pixmap, SubwindowMode, Window,
+    ConnectionExt as _, CreateGCAux, Drawable, Gcontext, ImageFormat, Pixmap, SubwindowMode, Window,
 };
 use x11rb::rust_connection::RustConnection;
 
+use super::repaints::Repaints;
 use crate::geometry::Rect;
 use crate::platform::timing::Timing;
 use crate::platform::{FRAMES_PER_SECOND, MAX_LONG_EDGE};
@@ -73,6 +74,19 @@ pub(super) fn source(video: VideoSize) -> String {
     )
 }
 
+/// How many lines of the screen are looked at again to tell whether a picture was finished, which
+/// finds any window higher than a thirtieth of the screen.
+const LINES: u16 = 32;
+
+/// How many pictures in a row are left out as unfinished before one is taken as it is, so the
+/// video goes on whatever the screen does.
+const MOST_REFUSED: u32 = 5;
+
+/// The bytes of [`LINES`] lines of `area`, twice.
+fn lines_size(area: Rect) -> u32 {
+    pixels(area.width) * 4 * u32::from(LINES) * 2
+}
+
 /// Reads the screen, with the pointer in it, into frames of the video's size.
 pub(super) struct Reader {
     connection: RustConnection,
@@ -92,23 +106,24 @@ pub(super) struct Reader {
     /// The shared memory the X server copies `output` into, in turns: it fills one while the
     /// picture in the other is copied out.
     copies: [Copy; 2],
+    /// [`LINES`] lines of the picture, and below them the same ones of the screen a moment later.
+    lines: Pixmap,
+    lines_copy: Copy,
     /// Reuses the frames' memory once the pipeline is done with it: the system takes longer to
     /// hand out fresh memory of a frame's size than the copy into it takes.
     frames: gst::BufferPool,
 }
 
-/// Memory of a frame's size shared with the X server.
+/// Memory shared with the X server.
 struct Copy {
     segment: Seg,
     memory: File,
 }
 
-/// A picture the X server was asked for, and the pointer in it.
+/// A picture of the screen the X server was asked to keep in `whole`, and the pointer in it.
 struct Asked<'a> {
     /// The pipeline's running time when it was asked for; `None` before the pipeline plays.
     at: Option<gst::ClockTime>,
-    copy: &'a Copy,
-    copied: Cookie<'a, RustConnection, GetImageReply>,
     pointer: Cookie<'a, RustConnection, GetCursorImageReply>,
 }
 
@@ -119,6 +134,8 @@ struct Taken<'a> {
     read: Option<gst::ClockTime>,
     copy: &'a Copy,
     pointer: GetCursorImageReply,
+    /// Whether the screen still looked the same a moment later, as a finished one does.
+    finished: bool,
 }
 
 /// One composite of `source`, through its transform, onto a target of `width` by `height`.
@@ -179,6 +196,16 @@ impl Reader {
             &formats,
             to_output,
         )?;
+        let lines = connection.generate_id()?;
+        connection.create_pixmap(
+            root.root_depth,
+            lines,
+            root.root,
+            short(pixels(area.width)),
+            LINES * 2,
+        )?;
+        let lines_copy = Copy::share(&connection, lines_size(area))?;
+
         let bytes = video.width * video.height * 4;
         let frames = gst::BufferPool::new();
         let mut config = frames.config();
@@ -203,6 +230,8 @@ impl Reader {
             steps,
             output,
             copies,
+            lines,
+            lines_copy,
             frames,
         })
     }
@@ -226,27 +255,38 @@ impl Reader {
     }
 
     fn feed(&self, source: &gst_app::AppSrc, timing: &Timing) -> eyre::Result<()> {
-        let period = Duration::from_secs(1) / FRAMES_PER_SECOND;
         let output = source
             .static_pad("src")
             .ok_or_eyre("the screen source has no output")?;
-        let mut due = Instant::now();
+        let mut repaints = Repaints::follow(&self.connection, self.root)?;
+        let mut refused = 0;
         let mut last: Option<Taken<'_>> = None;
         for copy in self.copies.iter().cycle() {
-            let asked = self.ask(source.current_running_time(), copy)?;
-            // The X server takes this picture while the last one is copied out.
+            let asked_at = Instant::now();
+            let asked = self.ask(source.current_running_time())?;
+            // Meanwhile the last picture is copied out.
             let frame = match last.take() {
                 Some(Taken {
                     at: Some(at),
                     read: Some(read),
                     copy,
                     pointer,
+                    finished,
                     // The X server copied the screen somewhere between the two, so a cut that began
                     // in between may already be in the picture.
                 }) if timing.kept(at.nseconds(), read.nseconds())
                     == [(at.nseconds(), read.nseconds())] =>
                 {
-                    Some(self.frame(copy, &pointer, at)?)
+                    refused = if finished || refused == MOST_REFUSED {
+                        0
+                    } else {
+                        refused + 1
+                    };
+                    if refused == 0 {
+                        Some(self.frame(copy, &pointer, at)?)
+                    } else {
+                        None
+                    }
                 }
                 _ => None,
             };
@@ -261,26 +301,24 @@ impl Reader {
             {
                 return Ok(());
             }
-            last = Some(self.take(asked, source)?);
+            repaints.wait_to_look_again()?;
+            last = Some(self.take(asked, copy, source)?);
             // The stop has ended the stream, or the pipeline has shut down.
             if output.pad_flags().contains(gst::PadFlags::EOS)
                 || source.current_state() == gst::State::Null
             {
                 return Ok(());
             }
-            // A late picture moves the next ones instead of making them hurry, so a slow X server
-            // is never asked for more.
-            due = (due + period).max(Instant::now());
-            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            repaints.wait_to_read(asked_at)?;
         }
         Ok(())
     }
 
-    /// Asks the X server for a picture of the screen in `copy`.
+    /// Asks the X server to keep a picture of the screen.
     ///
     /// The picture's time is when it is asked for, not when its copy is done: overlay events are
     /// placed on the same clock.
-    fn ask<'a>(&'a self, at: Option<gst::ClockTime>, copy: &'a Copy) -> eyre::Result<Asked<'a>> {
+    fn ask(&self, at: Option<gst::ClockTime>) -> eyre::Result<Asked<'_>> {
         let area = self.screen.area;
         self.connection.copy_area(
             self.root,
@@ -292,6 +330,57 @@ impl Reader {
             0,
             short(pixels(area.width)),
             short(pixels(area.height)),
+        )?;
+        let pointer = self.connection.xfixes_get_cursor_image()?;
+        self.copy_lines(self.whole, (0, 0), 0)?;
+        self.connection.flush()?;
+        Ok(Asked { at, pointer })
+    }
+
+    /// Copies [`LINES`] lines spread over the area at `from` in `source` into the lines' pixmap,
+    /// from its line `to` on.
+    fn copy_lines(&self, source: Drawable, from: (u32, u32), to: u16) -> eyre::Result<()> {
+        let (left, top) = from;
+        let (width, height) = (
+            pixels(self.screen.area.width),
+            pixels(self.screen.area.height),
+        );
+        for line in 0..LINES {
+            self.connection.copy_area(
+                source,
+                self.lines,
+                self.copying,
+                i16::try_from(left)?,
+                i16::try_from(top + u32::from(line) * height / u32::from(LINES))?,
+                0,
+                i16::try_from(to + line)?,
+                short(width),
+                1,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Has the X server look at the screen again and copy the picture it kept to `copy`, and
+    /// waits for it.
+    fn take<'a>(
+        &self,
+        asked: Asked<'_>,
+        copy: &'a Copy,
+        source: &gst_app::AppSrc,
+    ) -> eyre::Result<Taken<'a>> {
+        let area = self.screen.area;
+        self.copy_lines(self.root, (pixels(area.x), pixels(area.y)), LINES)?;
+        let looked = self.connection.shm_get_image(
+            self.lines,
+            0,
+            0,
+            short(pixels(area.width)),
+            LINES * 2,
+            u32::MAX,
+            ImageFormat::Z_PIXMAP.into(),
+            self.lines_copy.segment,
+            0,
         )?;
         for step in &self.steps {
             self.connection.render_composite(
@@ -309,7 +398,6 @@ impl Reader {
                 step.height,
             )?;
         }
-        let pointer = self.connection.xfixes_get_cursor_image()?;
         let copied = self.connection.shm_get_image(
             self.output,
             0,
@@ -321,36 +409,25 @@ impl Reader {
             copy.segment,
             0,
         )?;
-        self.connection.flush()?;
-        Ok(Asked {
-            at,
-            copy,
-            copied,
-            pointer,
-        })
-    }
-
-    /// Waits until the X server has copied the picture.
-    fn take<'a>(&self, asked: Asked<'a>, source: &gst_app::AppSrc) -> eyre::Result<Taken<'a>> {
-        let Asked {
-            at,
-            copy,
-            copied,
-            pointer,
-        } = asked;
+        let Asked { at, pointer } = asked;
         let pointer = pointer.reply().wrap_err("failed to read the pointer")?;
+        looked
+            .reply()
+            .wrap_err("failed to look at the screen again")?;
         copied.reply().wrap_err("failed to copy the screen")?;
-        // The copy and the composites have no reply, so their errors arrive as events.
-        while let Some(event) = self.connection.poll_for_event()? {
-            if let Event::Error(err) = event {
-                eyre::bail!("the X server failed to shrink the screen: {err:?}");
-            }
-        }
+        let read = source.current_running_time();
+        let mut lines = vec![0; usize::try_from(lines_size(area))?];
+        self.lines_copy
+            .memory
+            .read_exact_at(&mut lines, 0)
+            .wrap_err("failed to read the shared memory")?;
+        let (then, now) = lines.split_at(lines.len() / 2);
         Ok(Taken {
             at,
-            read: source.current_running_time(),
+            read,
             copy,
             pointer,
+            finished: then == now,
         })
     }
 
@@ -644,6 +721,7 @@ mod integration_tests {
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
 
     use x11rb::COPY_DEPTH_FROM_PARENT;
     use x11rb::protocol::xproto::{
@@ -811,13 +889,19 @@ mod integration_tests {
         // The counter wraps, so a distance between two of its values is taken around it.
         let wrap = 1_i64 << BITS;
         let distance = |from: i64, to: i64| (to - from + wrap / 2).rem_euclid(wrap) - wrap / 2;
-        let (mut on_time, mut moved, mut still, mut longest) = (0, 0, 0, 0);
+        let (mut on_time, mut wrong, mut moved, mut still, mut longest) = (0, 0, 0, 0, 0);
         let mut newest = None;
         for (at, counter) in &seen {
             let counter = i64::try_from(counter.ok_or_eyre("the frame is too small")?)?;
             let due = (origin + u64::try_from(at.as_nanos())?) * TICKS / 1_000_000_000;
             let behind = distance(counter, i64::try_from(due % (1 << BITS))?);
             on_time += u32::from((-1..=4).contains(&behind));
+            // More than a second off is no late picture, nor an early one from a slow X server, but
+            // one without the counter, as when the desktop was half painted.
+            if !(-60..=60).contains(&behind) {
+                wrong += 1;
+                continue;
+            }
             // Only a newer picture than any before it is progress.
             if newest.is_none_or(|newest| distance(newest, counter) > 0) {
                 newest = Some(counter);
@@ -829,14 +913,14 @@ mod integration_tests {
             }
         }
         let report = format!(
-            "of {} frames, {moved} show a newer picture and {on_time} are on time; the longest \
-             standstill is {longest} frames",
+            "of {} frames, {moved} show a newer picture and {on_time} are on time; {wrong} \
+             are wrong, and the longest standstill is {longest} frames",
             seen.len()
         );
         eprintln!("{report}");
         // How many pictures a second there are depends on the machine: one without a GPU shows few.
         // Whichever they are, they are current, and none stays for half a second.
-        assert!(on_time >= 120 && longest < 30, "{report}");
+        assert!(wrong == 0 && on_time >= 120 && longest < 30, "{report}");
         Ok(())
     }
 }

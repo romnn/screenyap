@@ -7,6 +7,7 @@
 - **On Linux, recording no longer needs `gstreamer1.0-plugins-bad`, without which every recording failed to start.** Only encoding on an NVIDIA GPU still uses it.
 - **On Linux, screenyap refuses to start when GStreamer lacks something it records with, and names what is missing.**
 - **The start chime plays only once the recording runs, so a recording that fails to start no longer chimes.**
+- **In X11 sessions on NVIDIA GPUs, recordings no longer flash a half-painted desktop now and then.**
 - **In X11 sessions, recording a large screen shows about twice as many pictures a second and slows the desktop far less.**
 - **In X11 sessions, a stroke draws from its press on, also right after its keys go down on a busy machine, and the ink keeps up with a fast mouse.**
 - **In X11 sessions, the recording pill and the ink follow the desktop's scale instead of being tiny on a high-density screen.**
