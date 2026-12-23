@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **On Linux, a recording whose video encoder fails keeps everything recorded until then, even when that is less than a second.** It says what failed.
+
 ## v0.3.0
 
 - **Pressing Shift just after a drag has begun makes it a rectangle from where it started, instead of leaving a dot.** Alt makes it the eraser in the same way.
