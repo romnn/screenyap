@@ -2,7 +2,9 @@
 //! capture's timeline.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
 use futures_util::StreamExt as _;
@@ -24,18 +26,59 @@ use crate::video::{Frame, VideoMapping};
 /// would show new ink up to half the gap early; repeating frames keeps that under half a frame.
 const KEEPALIVE_MS: u32 = 1000 / FRAMES_PER_SECOND;
 
+/// How long starting a capture may take.
+const START_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// The name of the application message a source posts when its stream ends.
 const SOURCE_ENDED: &str = "screenyap-source-ended";
 
-/// How the capture is going, as its bus reports it.
+/// How the capture is going.
+///
+/// The encoder's first frame and a failure meet here, so whether the take started has one answer:
+/// until that frame another encoder may write the file instead, and from it on the file is kept.
 #[derive(Clone, Debug)]
 pub(super) enum Progress {
+    /// No frame is encoded yet.
+    Starting,
+    /// The capture ended before it started, for this reason.
+    Rejected(String),
     Running,
-    /// A source stopped on its own or a part of the capture failed; the capture ends.
-    Ending,
+    /// A source stopped, or a part failed for this reason; the capture's owner now stops it.
+    Ending(Option<String>),
     /// The video is finalized.
     Finished,
     Failed(String),
+}
+
+impl Progress {
+    /// The encoder put out its first frame.
+    fn start(&mut self) -> bool {
+        let starts = matches!(self, Self::Starting);
+        if starts {
+            *self = Self::Running;
+        }
+        starts
+    }
+
+    /// The capture has to end, because of `failure` if there is one; the first one counts.
+    fn end(&mut self, failure: Option<String>) -> bool {
+        *self = match self {
+            Self::Starting => Self::Rejected(failure.unwrap_or_else(|| "it ended".to_owned())),
+            Self::Running => Self::Ending(failure),
+            Self::Ending(None) if failure.is_some() => Self::Ending(failure),
+            _ => return false,
+        };
+        true
+    }
+
+    /// Nothing more reaches the file, because of `failure` unless it is finalized.
+    fn finish(&mut self, failure: Option<String>) -> bool {
+        self.end(failure);
+        if let Self::Ending(failure) = self {
+            *self = failure.take().map_or(Self::Finished, Self::Failed);
+        }
+        true
+    }
 }
 
 pub(super) fn shut_down(pipeline: &gst::Pipeline) {
@@ -168,10 +211,10 @@ pub(super) fn description(
          ! videorate name=rate ! video/x-raw,framerate={FRAMES_PER_SECOND}/1 \
          ! {BACKLOG} \
          ! tee name=split \
-         split. ! queue name=stills max-size-buffers=2 leaky=downstream \
+         split. ! queue max-size-buffers=2 leaky=downstream \
              ! videoconvert ! video/x-raw,format=BGRx \
              ! appsink name=frames max-buffers=1 drop=true sync=false async=false \
-         split. ! {video_encoder} \
+         split.src_1 ! {video_encoder} \
              ! video/x-h264,profile=high ! queue name=encoded_video ! mux. \
          {microphone} ! audioconvert ! audioresample \
              ! audio/x-raw,rate=48000,channels=1 \
@@ -280,19 +323,9 @@ pub(super) fn start_tracks_together(
     pipeline: &gst::Pipeline,
     timing: &Arc<Timing>,
 ) -> eyre::Result<()> {
-    let rate = element(pipeline, "rate")?;
-    let gate = static_pad(&rate, "sink")?;
-    let after_rate = static_pad(&rate, "src")?;
+    let gate = static_pad(&element(pipeline, "rate")?, "sink")?;
     let gate_timing = Arc::clone(timing);
     gate.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-        // `videorate` can go on taking frames that the encoder behind it refuses, and the take
-        // would go on without a video; the source ends once it is told.
-        if let Err(refused @ (gst::FlowError::Error | gst::FlowError::NotNegotiated)) =
-            after_rate.last_flow_result()
-        {
-            info.flow_res = Err(refused);
-            return gst::PadProbeReturn::Handled;
-        }
         let Some(running) = info
             .buffer()
             .and_then(|buffer| buffer.pts())
@@ -493,101 +526,125 @@ pub(super) fn report_sources_ending(pipeline: &gst::Pipeline) -> eyre::Result<()
     Ok(())
 }
 
-/// Ends the track of the part that failed right before the muxer, behind what the encoder has put
-/// out, since the end that a stop sends no longer gets past that part.
+/// Keeps each encoder's failure to its own track, which ends with what the encoder has put out.
 ///
-/// The other track takes the stop's end as always: cut short before its first data, it would leave
-/// the file with a track that no player understands.
-fn end_failed_track(pipeline: &gst::Pipeline, failed: &str) -> eyre::Result<()> {
-    // An element that fails says so itself, or the queue that feeds it does.
-    let queues: &[&str] = match failed {
-        // The backlog feeds the stills too.
-        "encoder" | "backlog" => &["encoded_video", "stills"],
-        "audio_encoder" | "mixed" => &["encoded_audio"],
-        _ => &["encoded_audio", "encoded_video", "stills"],
-    };
-    for queue in queues {
-        static_pad(&element(pipeline, queue)?, "sink")?.send_event(gst::event::Eos::new());
+/// The parts before a failed encoder would otherwise fail one after another, down to the source
+/// and the other track, and the end that a stop sends would no longer reach the muxer, which
+/// finalizes the video only once both tracks have ended.
+pub(super) fn contain_failures(pipeline: &gst::Pipeline) -> eyre::Result<()> {
+    for (feeder, pad, encoder, output) in [
+        ("split", "src_1", "encoder", "encoded_video"),
+        ("mixed", "src", "audio_encoder", "encoded_audio"),
+    ] {
+        let feeder = static_pad(&element(pipeline, feeder)?, pad)?;
+        let input = feeder
+            .peer()
+            .ok_or_else(|| eyre::eyre!("nothing takes what {encoder} is to encode"))?;
+        let encoder = element(pipeline, encoder)?;
+        let output = static_pad(&element(pipeline, output)?, "sink")?;
+        let failed = AtomicBool::new(false);
+        let probe = gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM;
+        feeder.add_probe(probe, move |_, info| {
+            if let Some(buffer) = info.take_buffer() {
+                info.flow_res = Ok(gst::FlowSuccess::Ok);
+                if failed.load(Ordering::Relaxed) {
+                    return gst::PadProbeReturn::Handled;
+                }
+                match input.chain(buffer) {
+                    Ok(_) => {}
+                    // The pipeline is shutting down.
+                    Err(gst::FlowError::Flushing) => {
+                        info.flow_res = Err(gst::FlowError::Flushing);
+                    }
+                    Err(err) => {
+                        failed.store(true, Ordering::Relaxed);
+                        gst::element_error!(
+                            encoder,
+                            gst::StreamError::Encode,
+                            ("it took no more ({err:?})")
+                        );
+                    }
+                }
+                return gst::PadProbeReturn::Handled;
+            }
+            if info
+                .event()
+                .is_none_or(|event| event.type_() != gst::EventType::Eos)
+            {
+                return gst::PadProbeReturn::Ok;
+            }
+            if let Some(end) = info.take_event() {
+                // This returns once the encoder has put out what it still held.
+                input.send_event(end);
+                if !output.pad_flags().contains(gst::PadFlags::EOS) {
+                    gst::element_error!(encoder, gst::StreamError::Encode, ("it did not end"));
+                    output.send_event(gst::event::Eos::new());
+                }
+            }
+            gst::PadProbeReturn::Handled
+        });
     }
     Ok(())
 }
 
-/// Reads the bus for the whole capture and reports its progress.
+/// Follows the whole capture on its bus and from the encoder's first frame.
 ///
-/// When a source ends or a part of the capture fails, the capture's owner stops it, which
+/// When a source ends, or one of them or an encoder fails, the capture's owner stops it, which
 /// finalizes the video with what was recorded until then; after a failure the finished capture is
 /// a failed one, with its reason, so the recording says what is missing.
-/// It fails at once when the part that writes the file does, and before the encoder has put out
-/// a frame, when there is no video to keep and another encoder may write the file instead.
-pub(super) fn watch_bus(
-    pipeline: &gst::Pipeline,
-    encoded: watch::Receiver<bool>,
-) -> eyre::Result<watch::Receiver<Progress>> {
+/// Any other part would hold back the end that finalizes the video, so its failure ends the
+/// capture at once, with the video that is on disk.
+pub(super) fn watch_progress(pipeline: &gst::Pipeline) -> eyre::Result<watch::Sender<Progress>> {
     let bus = pipeline
         .bus()
         .ok_or_eyre("the capture pipeline has no bus")?;
-    let (progress, receiver) = watch::channel(Progress::Running);
-    let mut messages = bus.stream();
-    let pipeline = pipeline.downgrade();
-    tokio::spawn(async move {
-        let mut failure = None;
-        while let Some(message) = messages.next().await {
-            let next = match message.view() {
-                gst::MessageView::Eos(_) => match failure.take() {
-                    Some(reason) => Progress::Failed(reason),
-                    None => Progress::Finished,
-                },
-                gst::MessageView::Error(err) => {
-                    let from = message
-                        .src()
-                        .map_or_else(Default::default, gst::Object::name);
-                    let reason = format!("{from} failed: {}", err.error());
-                    tracing::warn!(%reason, debug = ?err.debug(), "a part of the capture failed");
-                    match from.as_str() {
-                        "mux" | "file" => Progress::Failed(reason),
-                        _ if !*encoded.borrow() => Progress::Failed(reason),
-                        // A source ends its own stream, behind what it has delivered.
-                        "src" | "mic" => {
-                            failure.get_or_insert(reason);
-                            Progress::Ending
-                        }
-                        _ => {
-                            if let Some(pipeline) = pipeline.upgrade() {
-                                // Its queue may be full, and then takes the end only with time.
-                                tokio::task::spawn_blocking(move || {
-                                    if let Err(err) = end_failed_track(&pipeline, &from) {
-                                        tracing::error!(?err, "failed to end the failed track");
-                                    }
-                                });
-                            }
-                            failure.get_or_insert(reason);
-                            Progress::Ending
-                        }
+    let progress = watch::Sender::new(Progress::Starting);
+    static_pad(&element(pipeline, "encoder")?, "src")?.add_probe(gst::PadProbeType::BUFFER, {
+        let progress = progress.clone();
+        move |_, _| {
+            progress.send_if_modified(Progress::start);
+            gst::PadProbeReturn::Remove
+        }
+    });
+    tokio::spawn({
+        let progress = progress.clone();
+        let mut messages = bus.stream();
+        async move {
+            while let Some(message) = messages.next().await {
+                match message.view() {
+                    gst::MessageView::Eos(_) => {
+                        progress.send_if_modified(|now| now.finish(None));
                     }
+                    gst::MessageView::Error(err) => {
+                        let from = message
+                            .src()
+                            .map_or_else(Default::default, gst::Object::name);
+                        let reason = Some(format!("{from} failed: {}", err.error()));
+                        tracing::warn!(?reason, debug = ?err.debug(), "a part of the capture failed");
+                        progress.send_if_modified(|now| match from.as_str() {
+                            "src" | "mic" | "encoder" | "audio_encoder" => now.end(reason),
+                            _ => now.finish(reason),
+                        });
+                    }
+                    gst::MessageView::Application(application)
+                        if application
+                            .structure()
+                            .is_some_and(|structure| structure.name() == SOURCE_ENDED) =>
+                    {
+                        progress.send_if_modified(|now| now.end(None));
+                    }
+                    _ => {}
                 }
-                gst::MessageView::Application(application)
-                    if application
-                        .structure()
-                        .is_some_and(|structure| structure.name() == SOURCE_ENDED) =>
-                {
-                    Progress::Ending
+                if matches!(
+                    *progress.borrow(),
+                    Progress::Rejected(_) | Progress::Finished | Progress::Failed(_)
+                ) {
+                    break;
                 }
-                _ => continue,
-            };
-            // Only the first sign of the capture ending counts; the stop's own end of stream
-            // reaches the sources too.
-            if matches!(next, Progress::Ending) && !matches!(*progress.borrow(), Progress::Running)
-            {
-                continue;
-            }
-            let done = matches!(next, Progress::Finished | Progress::Failed(_));
-            progress.send_replace(next);
-            if done {
-                break;
             }
         }
     });
-    Ok(receiver)
+    Ok(progress)
 }
 
 /// Ends every stream but the microphone's own source, so the muxer finalizes the file; returns
@@ -603,18 +660,6 @@ pub(super) fn end_streams(pipeline: &gst::Pipeline) -> eyre::Result<bool> {
     let microphone =
         static_pad(&element(pipeline, "audio")?, "sink")?.send_event(gst::event::Eos::new());
     Ok(screen && silence && microphone)
-}
-
-/// Whether the encoder has put out its first frame, so a take counts as started only once its
-/// video is being written, and an encoder that cannot work here fails the start.
-pub(super) fn first_encoded(pipeline: &gst::Pipeline) -> eyre::Result<watch::Receiver<bool>> {
-    let output = static_pad(&element(pipeline, "encoder")?, "src")?;
-    let (sender, receiver) = watch::channel(false);
-    output.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-        sender.send_replace(true);
-        gst::PadProbeReturn::Remove
-    });
-    Ok(receiver)
 }
 
 /// Publishes every scaled frame for the still-image search.
@@ -661,56 +706,42 @@ fn frame_from_sample(sample: &gst::Sample, timing: &Timing) -> Option<Frame> {
     })
 }
 
-/// Waits for the caps to fix the mapping and for the tracks to fix time zero, failing when the
-/// capture ends first.
+/// Waits for the encoder's first frame, so that a take counts as started only once its video is
+/// being written, and returns the mapping, which is known before it.
+///
+/// # Errors
+///
+/// Returns an error when the capture ended before that frame or it did not come in time; another
+/// encoder may then write the same file.
 pub(super) async fn wait_for_start(
     mapping: oneshot::Receiver<VideoMapping>,
-    mut encoded: watch::Receiver<bool>,
     timing: &Timing,
-    mut progress: watch::Receiver<Progress>,
+    progress: &watch::Sender<Progress>,
 ) -> eyre::Result<VideoMapping> {
-    let mut started = timing.started();
-    let committed = encoded.clone();
-    let ready = async {
-        let mapping = mapping
-            .await
-            .wrap_err("the capture stopped before its first frame")?;
-        started
-            .wait_for(|started| *started)
-            .await
-            .wrap_err("the capture stopped before it started")?;
-        encoded
-            .wait_for(|encoded| *encoded)
-            .await
-            .wrap_err("the capture stopped before it encoded a frame")?;
-        eyre::Ok(mapping)
-    };
-    tokio::pin!(ready);
-    let ended = tokio::select! {
-        biased;
-        mapping = &mut ready => return mapping,
-        ended = async {
-            progress
-                .wait_for(|progress| !matches!(progress, Progress::Running))
-                .await
-                .map(|progress| progress.clone())
-        } => ended,
-    };
-    // From the first encoded frame on the take is kept however it goes on, so it did start; a
-    // frame is only encoded once everything else has started.
-    if *committed.borrow() {
-        return ready.await;
+    let mut changes = progress.subscribe();
+    let decided = changes.wait_for(|now| !matches!(now, Progress::Starting));
+    if tokio::time::timeout(START_TIMEOUT, decided).await.is_err() {
+        let missing = if timing.video_started() {
+            "the microphone delivered no audio"
+        } else {
+            "the screen capture delivered no frame"
+        };
+        // The frame may still come first.
+        progress.send_if_modified(|now| {
+            matches!(now, Progress::Starting) && now.end(Some(missing.to_owned()))
+        });
     }
-    match ended {
-        Ok(Progress::Failed(err)) => eyre::bail!("the capture failed to start: {err}"),
-        _ => eyre::bail!("the capture ended before it started"),
+    if let Progress::Rejected(reason) = &*progress.borrow() {
+        eyre::bail!("the capture failed to start: {reason}");
     }
+    mapping
+        .await
+        .wrap_err("the capture encoded a frame of unknown size")
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicI32, Ordering};
-    use std::time::Duration;
+    use std::sync::atomic::AtomicU32;
 
     use super::*;
     use crate::video::VideoSize;
@@ -782,6 +813,7 @@ mod tests {
         .downcast::<gst::Pipeline>()
         .map_err(|_| eyre::eyre!("not a pipeline"))?;
         start_tracks_together(&pipeline, timing)?;
+        contain_failures(&pipeline)?;
         // Nothing takes the frames here, which the appsink would otherwise wait for at the end.
         element(&pipeline, "frames")?.set_property("wait-on-eos", false);
         Ok(pipeline)
@@ -986,13 +1018,21 @@ mod tests {
         Ok(())
     }
 
-    /// Makes `encoder` refuse everything after its first `buffers`, and report that itself if it
-    /// `reports`, as some encoders leave that to the element that feeds them.
-    fn fail_after(encoder: &gst::Element, buffers: i32, reports: bool) -> eyre::Result<()> {
-        let left = AtomicI32::new(buffers);
+    /// Makes `encoder` take nothing after its first `buffers`, not even the end, and report that
+    /// itself if it `reports`, as not every encoder does.
+    fn fail_after(encoder: &gst::Element, buffers: u32, reports: bool) -> eyre::Result<()> {
+        let taken = AtomicU32::new(0);
         let failing = encoder.clone();
-        static_pad(encoder, "sink")?.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-            if left.fetch_sub(1, Ordering::Relaxed) > 0 {
+        let probe = gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM;
+        static_pad(encoder, "sink")?.add_probe(probe, move |_, info| {
+            if info.buffer().is_none() {
+                return if taken.load(Ordering::Relaxed) > buffers {
+                    gst::PadProbeReturn::Drop
+                } else {
+                    gst::PadProbeReturn::Ok
+                };
+            }
+            if taken.fetch_add(1, Ordering::Relaxed) < buffers {
                 return gst::PadProbeReturn::Ok;
             }
             if reports {
@@ -1004,93 +1044,104 @@ mod tests {
         Ok(())
     }
 
-    /// A capture whose sound fails keeps the video recorded until the stop that follows.
-    #[tokio::test]
-    async fn a_failed_audio_encoder_leaves_the_video() -> eyre::Result<()> {
-        gst::init()?;
-        for reports in [true, false] {
-            let folder = tempfile::tempdir()?;
-            let video = folder.path().join("failed.mp4");
-            let pipeline = test_capture(&video, &Arc::new(Timing::new()))?;
-            let mut progress = watch_bus(&pipeline, first_encoded(&pipeline)?)?;
-            // The sound comes in hundredths of a second.
-            fail_after(&element(&pipeline, "audio_encoder")?, 150, reports)?;
-            pipeline.set_state(gst::State::Playing)?;
-            progress
-                .wait_for(|progress| !matches!(progress, Progress::Running))
-                .await?;
-            end_streams(&pipeline)?;
-            let ended = tokio::time::timeout(
-                Duration::from_secs(30),
-                progress.wait_for(|progress| matches!(progress, Progress::Failed(_))),
-            )
-            .await??
-            .clone();
-            pipeline.set_state(gst::State::Null)?;
-            assert!(
-                matches!(&ended, Progress::Failed(why) if why.contains("failed")),
-                "{ended:?}"
-            );
-            let times = [Duration::ZERO, Duration::from_secs(1)];
-            let played = crate::platform::read_frames(&video, &times, |at, _| at)?;
-            assert_eq!(played, times, "reported: {reports}");
-        }
-        Ok(())
+    /// Counts the buffers that pass `pad`.
+    fn count(pad: &gst::Pad) -> Arc<AtomicU32> {
+        let passed = Arc::new(AtomicU32::new(0));
+        pad.add_probe(gst::PadProbeType::BUFFER, {
+            let passed = Arc::clone(&passed);
+            move |_, _| {
+                passed.fetch_add(1, Ordering::Relaxed);
+                gst::PadProbeReturn::Ok
+            }
+        });
+        passed
     }
 
-    /// A capture whose encoder fails, even right after its first frame, has started and keeps
-    /// every frame encoded until then; one whose encoder never puts out a frame does not start.
+    /// How many frames the MP4 at `video` holds.
+    fn frames_in(video: &Path) -> eyre::Result<u32> {
+        let reader = gst::parse::launch(&format!(
+            "filesrc location=\"{}\" ! qtdemux ! video/x-h264 ! fakesink name=sink",
+            video.display()
+        ))?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| eyre::eyre!("not a pipeline"))?;
+        let frames = count(&static_pad(&element(&reader, "sink")?, "sink")?);
+        reader.set_state(gst::State::Playing)?;
+        let ended = reader.bus().ok_or_eyre("no bus")?.timed_pop_filtered(
+            gst::ClockTime::from_seconds(30),
+            &[gst::MessageType::Eos, gst::MessageType::Error],
+        );
+        reader.set_state(gst::State::Null)?;
+        assert!(
+            matches!(&ended, Some(ended) if ended.type_() == gst::MessageType::Eos),
+            "{ended:?}"
+        );
+        Ok(frames.load(Ordering::Relaxed))
+    }
+
+    /// An encoder that fails ends only its own track: the file holds every frame that was
+    /// encoded, up to the stop when it is the sound that fails, and the take says what failed.
+    /// Only a failure before the first encoded frame fails the start.
     #[tokio::test]
-    async fn a_failed_encoder_leaves_every_frame_it_encoded() -> eyre::Result<()> {
+    async fn a_failed_encoder_ends_only_its_own_track() -> eyre::Result<()> {
         gst::init()?;
-        for (frames, reports) in [(0, true), (1, true), (90, true), (90, false)] {
-            let folder = tempfile::tempdir()?;
-            let video = folder.path().join("failed.mp4");
-            let timing = Arc::new(Timing::new());
-            let pipeline = test_capture(&video, &timing)?;
-            let area = Rect {
-                x: 0.0,
-                y: 0.0,
-                width: 320.0,
-                height: 180.0,
-            };
-            let mapping = size_from_negotiated_caps(&pipeline, area, area)?;
-            let encoded = first_encoded(&pipeline)?;
-            let mut progress = watch_bus(&pipeline, encoded.clone())?;
-            fail_after(&element(&pipeline, "encoder")?, frames, reports)?;
-            pipeline.set_state(gst::State::Playing)?;
-            let started = wait_for_start(mapping, encoded, &timing, progress.clone()).await;
-            assert_eq!(started.is_ok(), frames > 0, "{started:?}");
-            if frames > 0 {
-                progress
-                    .wait_for(|progress| !matches!(progress, Progress::Running))
+        // The sound comes in hundredths of a second.
+        for (part, buffers) in [
+            ("encoder", 0),
+            ("encoder", 1),
+            ("encoder", 90),
+            ("audio_encoder", 150),
+        ] {
+            for reports in [true, false] {
+                let folder = tempfile::tempdir()?;
+                let video = folder.path().join("failed.mp4");
+                let timing = Arc::new(Timing::new());
+                let pipeline = test_capture(&video, &timing)?;
+                let area = Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 320.0,
+                    height: 180.0,
+                };
+                let mapping = size_from_negotiated_caps(&pipeline, area, area)?;
+                let encoded = count(&static_pad(&element(&pipeline, "encoder")?, "src")?);
+                let progress = watch_progress(&pipeline)?;
+                let mut changes = progress.subscribe();
+                fail_after(&element(&pipeline, part)?, buffers, reports)?;
+                pipeline.set_state(gst::State::Playing)?;
+
+                // The start is looked at only after the failure, as on a busy machine.
+                changes
+                    .wait_for(|now| !matches!(now, Progress::Starting | Progress::Running))
                     .await?;
+                let started = wait_for_start(mapping, &timing, &progress).await;
+                assert_eq!(started.is_ok(), buffers > 0, "{started:?}");
+                if started.is_err() {
+                    pipeline.set_state(gst::State::Null)?;
+                    continue;
+                }
                 end_streams(&pipeline)?;
+                let ended = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    changes.wait_for(|now| !matches!(now, Progress::Ending(_))),
+                )
+                .await??
+                .clone();
+                pipeline.set_state(gst::State::Null)?;
+
+                let reason = if reports { "out of order" } else { part };
+                assert!(
+                    matches!(&ended, Progress::Failed(why) if why.contains(reason)),
+                    "{ended:?}"
+                );
+                let encoded = encoded.load(Ordering::Relaxed);
+                if part == "encoder" {
+                    assert_eq!(encoded, buffers);
+                }
+                assert_eq!(frames_in(&video)?, encoded, "{part} after {buffers}");
+                let played = crate::platform::read_frames(&video, &[Duration::ZERO], |at, _| at)?;
+                assert_eq!(played, [Duration::ZERO], "{part} after {buffers}");
             }
-            let ended = tokio::time::timeout(
-                Duration::from_secs(30),
-                progress.wait_for(|progress| matches!(progress, Progress::Failed(_))),
-            )
-            .await??
-            .clone();
-            pipeline.set_state(gst::State::Null)?;
-            let reason = if reports { "out of order" } else { "failed" };
-            assert!(
-                matches!(&ended, Progress::Failed(why) if why.contains(reason)),
-                "{ended:?}"
-            );
-            let Some(last) = u32::try_from(frames)?.checked_sub(1) else {
-                continue;
-            };
-            // The reader finds no frame for a time past the last one's.
-            let frame = Duration::from_secs(1) / FRAMES_PER_SECOND;
-            let times = [frame * last, frame * (last + 2)];
-            let played = crate::platform::read_frames(&video, &times, |at, _| at)?;
-            assert_eq!(
-                played,
-                [frame * last],
-                "{frames} frames, reported: {reports}"
-            );
         }
         Ok(())
     }

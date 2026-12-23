@@ -232,6 +232,10 @@ impl Timing {
     }
 
     /// Becomes true when time zero is known.
+    #[allow(
+        dead_code,
+        reason = "only macOS waits for it; a Linux take starts with the encoder's first frame"
+    )]
     pub fn started(&self) -> watch::Receiver<bool> {
         self.started.subscribe()
     }

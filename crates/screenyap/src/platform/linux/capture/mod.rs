@@ -41,9 +41,6 @@ use crate::video::{Frame, VideoMapping};
 use pipeline::Progress;
 use portal::PortalSession;
 
-/// How long the pipeline may take to deliver its first frame.
-const START_TIMEOUT: Duration = Duration::from_secs(15);
-
 /// A running capture; [`Capture::stop`] finalizes the video.
 #[derive(Debug)]
 pub struct Capture {
@@ -234,8 +231,8 @@ impl Capture {
         pipeline::start_tracks_together(&pipeline, &timing)?;
         pipeline::report_sources_ending(&pipeline)?;
         let frames = pipeline::forward_frames(&pipeline, &timing)?;
-        let first_output = pipeline::first_encoded(&pipeline)?;
-        let progress = pipeline::watch_bus(&pipeline, first_output.clone())?;
+        pipeline::contain_failures(&pipeline)?;
+        let progress = pipeline::watch_progress(&pipeline)?;
         let reader = screen
             .map(|screen| {
                 let source = pipeline::app_source(&pipeline)?;
@@ -254,23 +251,11 @@ impl Capture {
             return Err(err);
         }
 
-        let started = tokio::time::timeout(
-            START_TIMEOUT,
-            pipeline::wait_for_start(mapping, first_output, &timing, progress.clone()),
-        )
-        .await;
-        let mapping = match started {
-            Ok(Ok(mapping)) => mapping,
-            Ok(Err(err)) => {
+        let mapping = match pipeline::wait_for_start(mapping, &timing, &progress).await {
+            Ok(mapping) => mapping,
+            Err(err) => {
                 pipeline::shut_down(&pipeline);
                 return Err(err);
-            }
-            Err(_) => {
-                pipeline::shut_down(&pipeline);
-                if timing.video_started() {
-                    eyre::bail!("the microphone delivered no audio");
-                }
-                eyre::bail!("the screen capture delivered no frame");
             }
         };
         Ok(Self {
@@ -278,7 +263,7 @@ impl Capture {
             mapping,
             overlay_scale: 1.0,
             timing,
-            progress,
+            progress: progress.subscribe(),
             frames,
             portal: None,
         })
