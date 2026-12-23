@@ -73,10 +73,11 @@ impl Progress {
 
     /// Nothing more reaches the file, because of `failure` unless it is finalized.
     fn finish(&mut self, failure: Option<String>) -> bool {
-        self.end(failure);
-        if let Self::Ending(failure) = self {
-            *self = failure.take().map_or(Self::Finished, Self::Failed);
-        }
+        let ended = self.end(failure);
+        let Self::Ending(failure) = self else {
+            return ended;
+        };
+        *self = failure.take().map_or(Self::Finished, Self::Failed);
         true
     }
 }
@@ -602,8 +603,12 @@ pub(super) fn watch_progress(pipeline: &gst::Pipeline) -> eyre::Result<watch::Se
     static_pad(&element(pipeline, "encoder")?, "src")?.add_probe(gst::PadProbeType::BUFFER, {
         let progress = progress.clone();
         move |_, _| {
-            progress.send_if_modified(Progress::start);
-            gst::PadProbeReturn::Remove
+            if progress.send_if_modified(Progress::start) {
+                gst::PadProbeReturn::Remove
+            } else {
+                // The start was rejected, and the file may be another encoder's by now.
+                gst::PadProbeReturn::Drop
+            }
         }
     });
     tokio::spawn({
@@ -1060,7 +1065,7 @@ mod tests {
     /// How many frames the MP4 at `video` holds.
     fn frames_in(video: &Path) -> eyre::Result<u32> {
         let reader = gst::parse::launch(&format!(
-            "filesrc location=\"{}\" ! qtdemux ! video/x-h264 ! fakesink name=sink",
+            r#"filesrc location="{}" ! qtdemux ! video/x-h264 ! fakesink name=sink"#,
             video.display()
         ))?
         .downcast::<gst::Pipeline>()
@@ -1120,6 +1125,16 @@ mod tests {
                     pipeline.set_state(gst::State::Null)?;
                     continue;
                 }
+                if part != "encoder" {
+                    // The video goes on until the stop.
+                    let so_far = encoded.load(Ordering::Relaxed);
+                    tokio::time::timeout(Duration::from_secs(30), async {
+                        while encoded.load(Ordering::Relaxed) < so_far + 30 {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await?;
+                }
                 end_streams(&pipeline)?;
                 let ended = tokio::time::timeout(
                     Duration::from_secs(30),
@@ -1143,6 +1158,30 @@ mod tests {
                 assert_eq!(played, [Duration::ZERO], "{part} after {buffers}");
             }
         }
+        Ok(())
+    }
+
+    /// Once a start is rejected, the frames its encoder still puts out stay out of the file, which
+    /// the next encoder writes anew.
+    #[tokio::test]
+    async fn a_rejected_start_writes_no_frame() -> eyre::Result<()> {
+        gst::init()?;
+        let folder = tempfile::tempdir()?;
+        let pipeline = test_capture(&folder.path().join("late.mp4"), &Arc::new(Timing::new()))?;
+        let encoded = count(&static_pad(&element(&pipeline, "encoder")?, "src")?);
+        let written = count(&static_pad(&element(&pipeline, "encoded_video")?, "sink")?);
+        let progress = watch_progress(&pipeline)?;
+        progress.send_if_modified(|now| now.end(Some("the microphone failed".to_owned())));
+        pipeline.set_state(gst::State::Playing)?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while encoded.load(Ordering::Relaxed) < 10 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        pipeline.set_state(gst::State::Null)?;
+        assert_eq!(written.load(Ordering::Relaxed), 0);
+        assert!(matches!(*progress.borrow(), Progress::Rejected(_)));
         Ok(())
     }
 
