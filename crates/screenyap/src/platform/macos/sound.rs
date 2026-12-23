@@ -39,15 +39,16 @@ pub async fn play(chime: Chime, turn: Turn) -> eyre::Result<()> {
     let wav = chime.wav();
     let (done, finished) = oneshot::channel();
     let started = app::on_main(move |main| {
-        if !turn.is_current() {
-            return None;
-        }
         let data = NSData::with_bytes(&wav);
         let Some(sound) = NSSound::initWithData(NSSound::alloc(), &data) else {
             return Some(false);
         };
         let end = SoundEnd::new(main, done);
         sound.setDelegate(Some(ProtocolObject::from_ref(&*end)));
+        // Checked last, since a stop can come while the sound is prepared.
+        if !turn.is_current() {
+            return None;
+        }
         let playing = sound.play();
         if playing {
             PLAYING.with(|slot| *slot.borrow_mut() = Some((sound, end)));

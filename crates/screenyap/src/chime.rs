@@ -41,10 +41,7 @@ pub struct Chimes {
 struct Request {
     chime: Chime,
     turn: Turn,
-    #[expect(
-        dead_code,
-        reason = "the microphone hears again once the request is dropped, after its chime"
-    )]
+    /// Keeps the microphone from hearing the chime.
     muted: Option<Muted>,
 }
 
@@ -77,10 +74,15 @@ impl Chimes {
     {
         let (requests, mut queue) = mpsc::unbounded_channel::<Request>();
         tokio::spawn(async move {
-            while let Some(request) = queue.recv().await {
-                let chime = request.chime;
-                if request.turn.is_current()
-                    && let Err(err) = play(chime, request.turn.clone()).await
+            // The microphone hears again after each round, once the chime is over.
+            while let Some(Request {
+                chime,
+                turn,
+                muted: _muted,
+            }) = queue.recv().await
+            {
+                if turn.is_current()
+                    && let Err(err) = play(chime, turn).await
                 {
                     // A recording goes on without its chime.
                     tracing::warn!(?err, ?chime, "failed to play the chime");
@@ -252,6 +254,8 @@ mod tests {
     #[tokio::test]
     async fn only_the_newest_waiting_chime_sounds() {
         let mut output = Output::new();
+        // Lets a chime that should have stayed silent end, so the test goes on and says so.
+        output.finished.add_permits(4);
         output.chimes.ask(Chime::Start, None);
         assert_eq!(output.opening.recv().await, Some(Chime::Start));
         output.chimes.ask(Chime::Stop, None);

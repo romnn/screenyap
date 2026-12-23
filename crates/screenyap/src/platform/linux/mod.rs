@@ -18,8 +18,8 @@ use std::time::Duration;
 use color_eyre::eyre;
 use tokio::sync::{mpsc, oneshot};
 
-pub use capture::{Capture, Muted};
 use capture::Screen;
+pub use capture::{Capture, Muted};
 pub use frames::read_frames;
 pub use input::setup;
 pub use sound::play;
