@@ -37,7 +37,7 @@ use crate::geometry::{Point, Rect};
 use crate::keys::Bindings;
 use crate::platform::WindowInfo;
 use chords::Chords;
-pub use clicks::record_clicks;
+pub use clicks::{Clicks, record_clicks};
 use pill::Pill;
 use setup::Setup;
 use state::State;
@@ -492,6 +492,24 @@ mod integration_tests {
         Ok(connection)
     }
 
+    /// Says that a window manager runs, by `window`, as one does: on the root window and on that.
+    fn name_window_manager(
+        connection: &RustConnection,
+        root: Window,
+        window: Window,
+    ) -> eyre::Result<()> {
+        let check = connection
+            .intern_atom(false, b"_NET_SUPPORTING_WM_CHECK")?
+            .reply()?
+            .atom;
+        for on in [root, window] {
+            connection
+                .change_property32(PropMode::REPLACE, on, check, AtomEnum::WINDOW, &[window])?
+                .check()?;
+        }
+        Ok(())
+    }
+
     /// A window manager that takes every drag with Super, as to move the window under it, and
     /// holds a press of the middle button until it lets the app have it.
     fn window_manager() -> eyre::Result<RustConnection> {
@@ -511,25 +529,7 @@ mod integration_tests {
             x11rb::COPY_FROM_PARENT,
             &CreateWindowAux::new(),
         )?;
-        let check = connection
-            .intern_atom(false, b"_NET_SUPPORTING_WM_CHECK")?
-            .reply()?
-            .atom;
-        connection.change_property32(
-            PropMode::REPLACE,
-            root,
-            check,
-            AtomEnum::WINDOW,
-            &[window],
-        )?;
-        // It names itself on its own window too.
-        connection.change_property32(
-            PropMode::REPLACE,
-            window,
-            check,
-            AtomEnum::WINDOW,
-            &[window],
-        )?;
+        name_window_manager(&connection, root, window)?;
         for (button, modifiers, pointer) in [
             (ButtonIndex::M1, ModMask::M4, GrabMode::ASYNC),
             (ButtonIndex::M2, ModMask::default(), GrabMode::SYNC),
@@ -576,8 +576,8 @@ mod integration_tests {
     /// manager gets, one on the empty desktop and a wheel's step are none.
     #[tokio::test]
     async fn only_presses_that_reach_an_app_are_clicks() -> eyre::Result<()> {
-        let (drawings, _drawings) = mpsc::unbounded_channel();
-        let overlay = armed(drawings).await?;
+        let (sender, mut drawings) = mpsc::unbounded_channel();
+        let overlay = armed(sender).await?;
         let window_manager = window_manager()?;
         let core = app(100, 100, false)?;
         let modern = app(500, 100, true)?;
@@ -586,7 +586,7 @@ mod integration_tests {
         let not_apps = [&*overlay.connection, &window_manager]
             .map(|connection| connection.setup().resource_id_base)
             .to_vec();
-        let recorded = clicks::record_except(move |_, _| Ok(not_apps), sender);
+        let recorded = clicks::record_except(move |_, _| Ok(not_apps), sender)?;
 
         let user = User::new()?;
         let press = |button, at| {
@@ -619,6 +619,9 @@ mod integration_tests {
         window_manager.sync()?;
         assert_eq!(presses(&core)?, [(1, 10, 20), (4, 11, 21), (2, 50, 60)]);
         assert_eq!(presses(&modern)?, [(3, 30, 40)]);
+        // The press with the pen's chord drew, which is known once the overlay is disarmed.
+        assert!(overlay.set_armed(false).await?.is_none());
+        assert!(drawings.try_recv().is_ok());
 
         let mut places = Vec::new();
         while places.len() < 3 {
@@ -636,25 +639,38 @@ mod integration_tests {
         }
         assert_eq!(places, [(110, 120), (530, 140), (150, 160)]);
 
-        // Nothing is left to come, and the recording ends with its task.
+        // Nothing is left to come, and the recording ends with its thread.
         drop(recorded);
         let rest = tokio::time::timeout(Duration::from_secs(5), clicks.recv()).await?;
         assert_eq!(rest, None);
         Ok(())
     }
 
-    /// The window manager is found through the window it names, with every connection of its
-    /// process, on any of which it may get presses.
+    /// The connections that get no clicks are all those of screenyap's process and of the window
+    /// manager's, for which the compositing manager stands in, as a program of its own.
     #[test]
-    fn a_window_manager_is_all_connections_of_its_process() -> eyre::Result<()> {
-        let window_manager = window_manager()?;
-        let (other, screen) = x11rb::connect(None)?;
-        let found = clicks::screenyap_and_window_manager(&other, other.setup().roots[screen].root)?;
-        for connection in [&window_manager, &other] {
-            assert!(found.contains(&connection.setup().resource_id_base));
+    fn screenyap_and_the_window_manager_are_all_connections_of_their_processes() -> eyre::Result<()>
+    {
+        let (connection, screen) = x11rb::connect(None)?;
+        let (other, _) = x11rb::connect(None)?;
+        let root = connection.setup().roots[screen].root;
+        let selection = connection
+            .intern_atom(false, format!("_NET_WM_CM_S{screen}").as_bytes())?
+            .reply()?
+            .atom;
+        let window = connection.get_selection_owner(selection)?.reply()?.owner;
+        name_window_manager(&connection, root, window)?;
+
+        let found = clicks::screenyap_and_window_manager(&connection, root)?;
+        for base in [
+            connection.setup().resource_id_base,
+            other.setup().resource_id_base,
+            window & !connection.setup().resource_id_mask,
+        ] {
+            assert!(found.contains(&base), "{base:x} is not in {found:x?}");
         }
-        // The X server lists itself as a client too, in a process of its own.
-        assert!(!found.contains(&0));
+        // The X server is a client of itself, in a process of its own.
+        assert!(!found.contains(&0), "{found:x?}");
         Ok(())
     }
 

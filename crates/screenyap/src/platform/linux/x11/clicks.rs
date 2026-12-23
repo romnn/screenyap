@@ -5,16 +5,16 @@
 //! RECORD cuts an `XInput` event, which most apps get their presses as, before the position, so
 //! that comes from the device's own press, which has the same time.
 //!
-//! This has a connection and threads of its own, so it holds up neither drawing nor a stop, and a
+//! This has a connection and a thread of its own, so it holds up neither drawing nor a stop, and a
 //! take goes on without clicks when it fails.
 
 use std::sync::Arc;
 
 use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
-use tokio::sync::mpsc;
-use tokio::task::{JoinSet, spawn_blocking};
+use rustix::net::{Shutdown, shutdown};
+use tokio::sync::{mpsc, oneshot};
 use x11rb::connection::{Connection as _, RequestConnection as _};
-use x11rb::protocol::record::{CS, ConnectionExt as _, Range, Range8};
+use x11rb::protocol::record::{self, CS, ConnectionExt as _, Range, Range8};
 use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _};
 use x11rb::protocol::xinput;
 use x11rb::protocol::xproto::{
@@ -28,8 +28,29 @@ use crate::clock::MonotonicTime;
 use crate::geometry::Point;
 use crate::platform::{Click, ClickPosition};
 
-/// Sends every press that reaches an app to `clicks` until the returned task is dropped.
-pub fn record_clicks(clicks: mpsc::UnboundedSender<Click>) -> JoinSet<()> {
+/// Reports a take's clicks until it is dropped.
+#[derive(Debug)]
+pub struct Clicks {
+    /// The connection that the clicks come in on, once its thread has opened it.
+    connection: oneshot::Receiver<Arc<RustConnection>>,
+}
+
+impl Drop for Clicks {
+    /// Ends the connection, and with it the thread, without waiting for the X server, which then
+    /// frees what the connection asked for.
+    fn drop(&mut self) {
+        // A thread that opens its connection only after this finds nobody to give it to and ends.
+        self.connection.close();
+        if let Ok(connection) = self.connection.try_recv()
+            && let Err(err) = shutdown(connection.stream(), Shutdown::Both)
+        {
+            tracing::debug!(?err, "failed to stop recording clicks");
+        }
+    }
+}
+
+/// Sends every press that reaches an app to `clicks` until the returned [`Clicks`] is dropped.
+pub fn record_clicks(clicks: mpsc::UnboundedSender<Click>) -> eyre::Result<Clicks> {
     record_except(screenyap_and_window_manager, clicks)
 }
 
@@ -38,40 +59,32 @@ pub fn record_clicks(clicks: mpsc::UnboundedSender<Click>) -> JoinSet<()> {
 pub(super) fn record_except(
     not_apps: impl FnOnce(&RustConnection, Window) -> eyre::Result<Vec<u32>> + Send + 'static,
     clicks: mpsc::UnboundedSender<Click>,
-) -> JoinSet<()> {
-    let mut recording = JoinSet::new();
-    recording.spawn(async move {
-        if let Err(err) = run(not_apps, clicks).await {
-            tracing::warn!(?err, "the rest of this recording logs no clicks");
-        }
-    });
-    recording
-}
-
-async fn run(
-    not_apps: impl FnOnce(&RustConnection, Window) -> eyre::Result<Vec<u32>> + Send + 'static,
-    clicks: mpsc::UnboundedSender<Click>,
-) -> eyre::Result<()> {
-    let recorder = spawn_blocking(move || Recorder::connect(not_apps)).await??;
-    let _connection = ShutOnDrop(Arc::clone(&recorder.connection));
-    spawn_blocking(move || recorder.run(&clicks)).await?
-}
-
-/// Ends a connection, and a read from it on another thread, without waiting for the X server.
-///
-/// The X server then frees what the connection asked for.
-struct ShutOnDrop(Arc<RustConnection>);
-
-impl Drop for ShutOnDrop {
-    fn drop(&mut self) {
-        if let Err(err) = rustix::net::shutdown(self.0.stream(), rustix::net::Shutdown::Both) {
-            tracing::debug!(?err, "failed to stop recording clicks");
-        }
-    }
+) -> eyre::Result<Clicks> {
+    let (opened, connection) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("clicks".to_owned())
+        .spawn(move || {
+            let recorder = match Recorder::connect(not_apps) {
+                Ok(recorder) => recorder,
+                Err(err) => {
+                    tracing::warn!(?err, "this recording logs no clicks");
+                    return;
+                }
+            };
+            if opened.send(Arc::clone(&recorder.connection)).is_ok()
+                && let Err(err) = recorder.run(&clicks)
+            {
+                // This is how the end of the take shows.
+                tracing::debug!(?err, "the recording of clicks ended");
+            }
+        })
+        .wrap_err("failed to start recording clicks")?;
+    Ok(Clicks { connection })
 }
 
 struct Recorder {
     connection: Arc<RustConnection>,
+    context: record::Context,
     root: Window,
     /// The major opcode that marks `XInput`'s events.
     xinput: Option<u8>,
@@ -101,18 +114,8 @@ impl Recorder {
             .map(|extension| extension.major_opcode);
         let not_apps = not_apps(&connection, root)
             .wrap_err("cannot tell the window manager's presses from the apps'")?;
-        Ok(Self {
-            connection: Arc::new(connection),
-            root,
-            xinput,
-            not_apps,
-        })
-    }
-
-    /// Reads presses until the connection ends.
-    fn run(&self, clicks: &mpsc::UnboundedSender<Click>) -> eyre::Result<()> {
-        let context = self.connection.generate_id()?;
-        self.connection
+        let context = connection.generate_id()?;
+        connection
             .record_create_context(
                 context,
                 0,
@@ -132,9 +135,20 @@ impl Recorder {
             )?
             .check()
             .wrap_err("the X server records no presses")?;
+        Ok(Self {
+            connection: Arc::new(connection),
+            context,
+            root,
+            xinput,
+            not_apps,
+        })
+    }
+
+    /// Reads presses until the connection ends.
+    fn run(&self, clicks: &mpsc::UnboundedSender<Click>) -> eyre::Result<()> {
         // The presses made that no app has got, oldest first.
         let mut made: Vec<ButtonPressEvent> = Vec::new();
-        for reply in self.connection.record_enable_context(context)? {
+        for reply in self.connection.record_enable_context(self.context)? {
             let reply = reply?;
             let (events, _) = reply.data.as_chunks::<32>();
             for event in events {

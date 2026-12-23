@@ -17,8 +17,8 @@ In an X11 session the X server decides that, and its RECORD extension reports bo
 - The events are asked for as one range of types, from the core press to XInput's events.
   With a range for each, X.Org 21.1 reports none of XInput's presses.
   What else the range holds, the keys that apps get through XInput included, is dropped as it is read, with only its kind looked at.
-- This runs on a connection and threads of its own.
-  A take starts without waiting for it and ends it by closing its connection, so it holds up neither drawing nor a stop, and a take whose clicks fail goes on without them.
+- This runs on a connection and a thread of its own.
+  A take starts without waiting for it and ends it by shutting its connection down, so it holds up neither drawing nor a stop, and a take whose clicks fail goes on without them.
 - Under Wayland no clicks are logged, since nothing tells which presses reach the apps.
 
 ## Consequences
@@ -27,4 +27,5 @@ A press that moves a window, draws, turns the wheel or lands on the empty deskto
 Neither is one on a panel or menu that the window manager draws itself, as GNOME Shell does; those of other programs are clicks.
 A touch that an app takes as a touch, rather than as a press, is not logged.
 A program that watches presses on the whole screen counts as an app that gets them.
+The connections are looked up when a take starts, so a window manager that restarts during it, on a desktop where that does not end the take, counts as an app until the next one.
 On Xvfb, with about 400 pointer motions a second over a GTK app, the X server used no more processor time than without it, and a reader that stalled for four seconds cost it under 100 kB.

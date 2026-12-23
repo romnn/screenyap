@@ -608,7 +608,9 @@ impl Desktop {
                 let pointer = self.overlays.x11.pointer().await?;
                 let scale = self.overlays.x11.scale().await?;
                 // Under Wayland nothing tells which presses reach the apps.
-                let clicks = x11::record_clicks(self.clicks.clone());
+                let clicks = x11::record_clicks(self.clicks.clone())
+                    .inspect_err(|err| tracing::warn!(?err, "this recording logs no clicks"))
+                    .ok();
                 let mut capture = Capture::start(
                     request,
                     Screen::X11 {
