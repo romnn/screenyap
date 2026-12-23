@@ -946,6 +946,26 @@ mod tests {
         Ok(())
     }
 
+    /// The muted stretch begins and ends at the first sample at or after its times, as a cut does.
+    #[test]
+    fn a_muted_stretch_ends_on_whole_samples() -> eyre::Result<()> {
+        gst::init()?;
+        let layout =
+            gst_audio::AudioInfo::builder(gst_audio::AudioFormat::S16le, 48_000, 1).build()?;
+        let timing = Timing::new();
+        // Samples are 20.8 µs apart, so these fall after the second and after the fourth.
+        timing.mute(1_000_030_000);
+        timing.unmute(1_000_070_000);
+        let mut buffer = gst::Buffer::from_mut_slice(vec![1_u8; 12]);
+        buffer
+            .make_mut()
+            .set_pts(gst::ClockTime::from_nseconds(1_000_000_000));
+        silence_muted(&mut buffer, &layout, &timing);
+        let bytes = buffer.map_readable()?;
+        assert_eq!(bytes.as_slice(), [1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1]);
+        Ok(())
+    }
+
     /// While the microphone is muted, as for the start chime, the take is silent, and nothing in
     /// it moves: what is heard before and after stays at its own time.
     #[test]

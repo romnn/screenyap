@@ -14,7 +14,7 @@ use objc2_foundation::NSData;
 use tokio::sync::oneshot;
 
 use super::app;
-use crate::chime::Chime;
+use crate::chime::{Chime, Turn};
 
 /// How long a sound may take beyond its own length before playing it counts as failed.
 const SLACK: Duration = Duration::from_secs(2);
@@ -26,22 +26,25 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
-/// Plays `chime` and returns once `NSSound` reports that it has finished.
+/// Plays `chime` and returns once `NSSound` reports that it has finished, or at once when its
+/// `turn` has passed.
 ///
-/// It sounds at once, so there is no wait for `superseded` to end.
 /// Only one may play at a time, which the slot for it relies on.
 ///
 /// # Errors
 ///
 /// Returns an error when macOS cannot play the sound or it does not finish in time; the sound is
 /// stopped either way.
-pub async fn play(chime: Chime, _superseded: impl Future<Output = ()>) -> eyre::Result<()> {
+pub async fn play(chime: Chime, turn: Turn) -> eyre::Result<()> {
     let wav = chime.wav();
     let (done, finished) = oneshot::channel();
     let started = app::on_main(move |main| {
+        if !turn.is_current() {
+            return None;
+        }
         let data = NSData::with_bytes(&wav);
         let Some(sound) = NSSound::initWithData(NSSound::alloc(), &data) else {
-            return false;
+            return Some(false);
         };
         let end = SoundEnd::new(main, done);
         sound.setDelegate(Some(ProtocolObject::from_ref(&*end)));
@@ -49,9 +52,12 @@ pub async fn play(chime: Chime, _superseded: impl Future<Output = ()>) -> eyre::
         if playing {
             PLAYING.with(|slot| *slot.borrow_mut() = Some((sound, end)));
         }
-        playing
+        Some(playing)
     })
     .await?;
+    let Some(started) = started else {
+        return Ok(());
+    };
     eyre::ensure!(started, "macOS could not play the sound");
     let ended = tokio::time::timeout(Chime::duration() + SLACK, finished).await;
     // Released on the main thread, which also silences a sound that never reported its end.

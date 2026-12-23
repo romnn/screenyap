@@ -2,11 +2,11 @@
 //! falling to stop, as a WAV file that each platform plays.
 
 use std::f64::consts::TAU;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use color_eyre::eyre;
-use futures_util::FutureExt as _;
-use futures_util::future::BoxFuture;
 use tokio::sync::mpsc;
 
 use crate::platform::Muted;
@@ -32,23 +32,65 @@ const LEVEL: f64 = 0.25;
 /// The audio output can take a second to open, by when the recording may have stopped: a chime
 /// that has not sounded yet when the next is asked for is out of date and never does.
 #[derive(Clone, Debug)]
-pub struct Chimes(mpsc::UnboundedSender<Request>);
+pub struct Chimes {
+    requests: mpsc::UnboundedSender<Request>,
+    /// The number of the last chime asked for.
+    latest: Arc<AtomicU64>,
+}
 
 struct Request {
     chime: Chime,
-    /// Keeps the microphone from hearing the chime.
+    turn: Turn,
+    #[expect(
+        dead_code,
+        reason = "the microphone hears again once the request is dropped, after its chime"
+    )]
     muted: Option<Muted>,
+}
+
+/// A chime's place among those asked for.
+#[derive(Clone, Debug)]
+pub struct Turn {
+    number: u64,
+    latest: Arc<AtomicU64>,
+}
+
+impl Turn {
+    /// Whether no newer chime has been asked for; a player asks right before the chime sounds.
+    #[must_use]
+    pub fn is_current(&self) -> bool {
+        self.latest.load(Ordering::Acquire) == self.number
+    }
 }
 
 impl Chimes {
     /// Starts the player, which runs until every handle to it is gone.
     #[must_use]
     pub fn new() -> Self {
-        let (requests, queue) = mpsc::unbounded_channel();
-        tokio::spawn(play_in_turn(queue, |chime, superseded| {
-            crate::platform::play(chime, superseded).boxed()
-        }));
-        Self(requests)
+        Self::played_by(crate::platform::play)
+    }
+
+    fn played_by<F, P>(play: F) -> Self
+    where
+        F: Fn(Chime, Turn) -> P + Send + Sync + 'static,
+        P: Future<Output = eyre::Result<()>> + Send,
+    {
+        let (requests, mut queue) = mpsc::unbounded_channel::<Request>();
+        tokio::spawn(async move {
+            while let Some(request) = queue.recv().await {
+                let chime = request.chime;
+                if request.turn.is_current()
+                    && let Err(err) = play(chime, request.turn.clone()).await
+                {
+                    // A recording goes on without its chime.
+                    tracing::warn!(?err, ?chime, "failed to play the chime");
+                }
+            }
+        });
+        Self {
+            requests,
+            latest: Arc::new(AtomicU64::new(0)),
+        }
     }
 
     /// Says that a take records, with its microphone `muted` until the chime is over.
@@ -62,37 +104,14 @@ impl Chimes {
     }
 
     fn ask(&self, chime: Chime, muted: Option<Muted>) {
-        if self.0.send(Request { chime, muted }).is_err() {
+        let turn = Turn {
+            number: self.latest.fetch_add(1, Ordering::AcqRel) + 1,
+            latest: Arc::clone(&self.latest),
+        };
+        let request = Request { chime, turn, muted };
+        if self.requests.send(request).is_err() {
             tracing::warn!(?chime, "the chimes' player stopped");
         }
-    }
-}
-
-/// Plays each chime in `queue` with `play`, which gives up one that has not sounded yet when the
-/// future it gets resolves: once the next chime is asked for.
-///
-/// A chime that fails is logged, since a recording goes on without it.
-async fn play_in_turn(
-    mut queue: mpsc::UnboundedReceiver<Request>,
-    play: impl for<'a> Fn(Chime, BoxFuture<'a, ()>) -> BoxFuture<'a, eyre::Result<()>>,
-) {
-    let mut next = queue.recv().await;
-    while let Some(Request { chime, muted }) = next {
-        let mut newer = None;
-        let superseded = async {
-            newer = queue.recv().await;
-            if newer.is_none() {
-                std::future::pending::<()>().await;
-            }
-        };
-        if let Err(err) = play(chime, superseded.boxed()).await {
-            tracing::warn!(?err, ?chime, "failed to play the chime");
-        }
-        drop(muted);
-        next = match newer {
-            Some(newer) => Some(newer),
-            None => queue.recv().await,
-        };
     }
 }
 
@@ -184,75 +203,82 @@ fn note(frequency: f64, time: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use parking_lot::Mutex;
+    use tokio::sync::Semaphore;
 
     use super::*;
 
-    /// Plays `asked`, each a chime and when it is asked for, on an output that takes `opening` to
-    /// open, and returns when each chime began to sound.
-    async fn heard(asked: &[(Chime, Duration)], opening: Duration) -> Vec<(Chime, Duration)> {
-        let began = tokio::time::Instant::now();
-        let heard = Arc::new(Mutex::new(Vec::new()));
-        let (requests, queue) = mpsc::unbounded_channel();
-        let player = tokio::spawn(play_in_turn(queue, {
-            let heard = Arc::clone(&heard);
-            move |chime, superseded| {
-                let heard = Arc::clone(&heard);
-                async move {
-                    tokio::select! {
-                        () = superseded => return Ok(()),
-                        () = tokio::time::sleep(opening) => {}
+    /// An audio output that opens, and finishes a chime, when the test lets it.
+    struct Output {
+        chimes: Chimes,
+        opening: mpsc::UnboundedReceiver<Chime>,
+        opened: Arc<Semaphore>,
+        sounding: mpsc::UnboundedReceiver<Chime>,
+        finished: Arc<Semaphore>,
+    }
+
+    impl Output {
+        fn new() -> Self {
+            let (opens, opening) = mpsc::unbounded_channel();
+            let (sounds, sounding) = mpsc::unbounded_channel();
+            let (opened, finished) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+            let chimes = Chimes::played_by({
+                let (opened, finished) = (Arc::clone(&opened), Arc::clone(&finished));
+                move |chime, turn| {
+                    let (opens, sounds) = (opens.clone(), sounds.clone());
+                    let (opened, finished) = (Arc::clone(&opened), Arc::clone(&finished));
+                    async move {
+                        opens.send(chime)?;
+                        opened.acquire().await?.forget();
+                        if turn.is_current() {
+                            sounds.send(chime)?;
+                            finished.acquire().await?.forget();
+                        }
+                        Ok(())
                     }
-                    heard.lock().push((chime, began.elapsed()));
-                    tokio::time::sleep(Chime::duration()).await;
-                    Ok(())
                 }
-                .boxed()
+            });
+            Self {
+                chimes,
+                opening,
+                opened,
+                sounding,
+                finished,
             }
-        }));
-        for &(chime, at) in asked {
-            tokio::time::sleep_until(began + at).await;
-            assert!(requests.send(Request { chime, muted: None }).is_ok());
-        }
-        drop(requests);
-        assert!(player.await.is_ok());
-        heard.lock().clone()
-    }
-
-    /// Whichever chime is overtaken before it sounds stays silent: a start by its own stop, and a
-    /// stop by the next take's start.
-    #[tokio::test(start_paused = true)]
-    async fn a_chime_overtaken_before_it_sounds_never_does() {
-        let opening = Duration::from_millis(500);
-        for (first, second) in [(Chime::Start, Chime::Stop), (Chime::Stop, Chime::Start)] {
-            let asked = [
-                (first, Duration::ZERO),
-                (second, Duration::from_millis(200)),
-            ];
-            assert_eq!(
-                heard(&asked, opening).await,
-                [(second, Duration::from_millis(700))]
-            );
         }
     }
 
-    /// A take stopped while its start chime sounds has both chimes, one after the other.
-    #[tokio::test(start_paused = true)]
+    /// Chimes overtaken before they sound stay silent, whether the output was opening for them or
+    /// they still waited behind another.
+    #[tokio::test]
+    async fn only_the_newest_waiting_chime_sounds() {
+        let mut output = Output::new();
+        output.chimes.ask(Chime::Start, None);
+        assert_eq!(output.opening.recv().await, Some(Chime::Start));
+        output.chimes.ask(Chime::Stop, None);
+        output.chimes.ask(Chime::Start, None);
+        output.chimes.ask(Chime::Stop, None);
+
+        // The first finds itself overtaken, and the output next opens for the last.
+        output.opened.add_permits(1);
+        assert_eq!(output.opening.recv().await, Some(Chime::Stop));
+        assert!(output.sounding.try_recv().is_err());
+        output.opened.add_permits(1);
+        assert_eq!(output.sounding.recv().await, Some(Chime::Stop));
+        assert!(output.opening.try_recv().is_err());
+    }
+
+    /// A take stopped while its start chime sounds has both, one after the other.
+    #[tokio::test]
     async fn a_chime_that_sounds_is_heard_out() {
-        let asked = [
-            (Chime::Start, Duration::ZERO),
-            (Chime::Stop, Duration::from_millis(100)),
-        ];
-        let heard = heard(&asked, Duration::from_millis(10)).await;
-        assert_eq!(
-            heard,
-            [
-                (Chime::Start, Duration::from_millis(10)),
-                (Chime::Stop, Duration::from_millis(20) + Chime::duration()),
-            ]
-        );
+        let mut output = Output::new();
+        output.opened.add_permits(2);
+        output.chimes.ask(Chime::Start, None);
+        assert_eq!(output.sounding.recv().await, Some(Chime::Start));
+        output.chimes.ask(Chime::Stop, None);
+        tokio::task::yield_now().await;
+        assert!(output.sounding.try_recv().is_err());
+        output.finished.add_permits(1);
+        assert_eq!(output.sounding.recv().await, Some(Chime::Stop));
     }
 
     /// The 16-bit samples of a WAV file this module wrote.
