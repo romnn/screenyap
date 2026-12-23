@@ -7,6 +7,7 @@ use color_eyre::eyre::{self, WrapErr as _};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use crate::chime::Chimes;
 use crate::drawing::FinishedDrawing;
 use crate::keys::KeyTracker;
 use crate::keys::{RecordingKind, Toggle};
@@ -41,6 +42,7 @@ pub async fn run(options: Options) -> eyre::Result<()> {
         sounds,
     } = options;
     let _instance = lock_instance()?;
+    let chimes = sounds.then(Chimes::new);
     let (toggle_sender, mut toggles) = mpsc::unbounded_channel();
     let (drawing_sender, drawings) = mpsc::unbounded_channel();
     let (stop_sender, mut stops) = mpsc::unbounded_channel();
@@ -78,7 +80,7 @@ pub async fn run(options: Options) -> eyre::Result<()> {
                     (Toggle::Recording(kind), None) => {
                         takes += 1;
                         let take = TakeId(takes);
-                        recording = start(&desktop, take, kind, &output_dir, sounds).await;
+                        recording = start(&desktop, take, kind, &output_dir, chimes.clone()).await;
                     }
                     (Toggle::Recording(_), Some(active)) => {
                         saving = Some(stop(active, &desktop, &mut events, &deliveries).await);
@@ -171,9 +173,9 @@ async fn start(
     take: TakeId,
     kind: RecordingKind,
     output_dir: &Path,
-    sounds: bool,
+    chimes: Option<Chimes>,
 ) -> Option<ActiveRecording> {
-    match ActiveRecording::start(desktop, take, kind, output_dir, sounds).await {
+    match ActiveRecording::start(desktop, take, kind, output_dir, chimes).await {
         Ok(started) => {
             if let Some(active) = &started {
                 desktop.show_indicator(active.take()).await;
