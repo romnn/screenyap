@@ -172,17 +172,12 @@ impl State {
                     && matches!(self.mode, Mode::Drawing { armed: true, .. })
                 {
                     let point = root_point(press.root_x, press.root_y);
-                    let chord = Some(chords::held(press.state));
-                    self.press(press.detail, Some(tool), chord, point)?;
+                    let grabbed = Some((chords::held(press.state), tool));
+                    self.press(press.detail, grabbed, point)?;
                 }
             }
             Event::ButtonPress(press) if press.event == windows.catch => {
-                let tool = match self.mode {
-                    Mode::Drawing { tool, .. } => tool,
-                    _ => None,
-                };
-                let point = root_point(press.root_x, press.root_y);
-                self.press(press.detail, tool, None, point)?;
+                self.press(press.detail, None, root_point(press.root_x, press.root_y))?;
             }
             Event::MotionNotify(motion)
                 if [windows.catch, self.setup.root].contains(&motion.event) =>
@@ -412,8 +407,8 @@ impl State {
             return;
         };
         *chord = held;
-        self.damage
-            .push(stroke.bounds().grown(ink::reach(self.scale)));
+        let reach = ink::reach(self.scale);
+        self.damage.push(stroke.bounds().grown(reach));
         let shape = match tool {
             Tool::Pen => Shape::Pen,
             Tool::Rectangle => Shape::Rectangle,
@@ -428,6 +423,8 @@ impl State {
             }
         };
         stroke.reshape(shape);
+        // The pointer's path can lead outside the rectangle between its ends.
+        self.damage.push(stroke.bounds().grown(reach));
     }
 
     /// Lets presses made with a tool's chord draw.
@@ -513,10 +510,14 @@ impl State {
     fn press(
         &mut self,
         button: u8,
-        tool: Option<Tool>,
-        chord: Option<u16>,
+        grabbed: Option<(u16, Tool)>,
         point: Point,
     ) -> eyre::Result<()> {
+        let (chord, tool) = match (grabbed, &self.mode) {
+            (Some((chord, tool)), _) => (Some(chord), Some(tool)),
+            (None, Mode::Drawing { tool, .. }) => (None, *tool),
+            (None, _) => (None, None),
+        };
         match (&mut self.mode, tool) {
             (Mode::Drawing { drag, .. }, Some(tool)) if button == PRIMARY_BUTTON => {
                 let now = monotonic_now();

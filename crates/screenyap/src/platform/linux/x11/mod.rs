@@ -421,12 +421,21 @@ mod integration_tests {
 
     /// An overlay shown for a take of the whole screen that tool chords draw on.
     async fn armed(drawings: mpsc::UnboundedSender<FinishedDrawing>) -> eyre::Result<Overlay> {
+        armed_with("Ctrl", "Ctrl+Shift", drawings).await
+    }
+
+    /// As [`armed`], with these chords for the pen and the rectangle.
+    async fn armed_with(
+        pen: &str,
+        rectangle: &str,
+        drawings: mpsc::UnboundedSender<FinishedDrawing>,
+    ) -> eyre::Result<Overlay> {
         let bindings = Bindings::parse(&BindingsSpec {
             record_screen: "Alt Alt",
             record_window: "Ctrl+Super+W",
             hide: "Ctrl+Super+H",
-            pen: "Ctrl",
-            rectangle: "Ctrl+Shift",
+            pen,
+            rectangle,
             eraser: "Ctrl+Alt",
         })?;
         let overlay = Overlay::connect(drawings, Some(&bindings))?;
@@ -534,6 +543,30 @@ mod integration_tests {
             assert!((center.x - 400.0).abs() < 1.0 && (center.y - (y + 50.0)).abs() < 1.0);
         }
         assert!(drawings.try_recv().is_err());
+        Ok(())
+    }
+
+    /// With the chords the other way round, a late Shift shows the pen's whole path, also where it
+    /// led outside the rectangle.
+    #[tokio::test]
+    async fn a_late_shift_can_make_the_rectangle_a_stroke() -> eyre::Result<()> {
+        let (sender, mut drawings) = mpsc::unbounded_channel();
+        let overlay = armed_with("Ctrl+Shift", "Ctrl", sender).await?;
+        let user = User::new()?;
+        user.move_to((400, 300))?;
+        user.keys(KEY_PRESS_EVENT, &[LEFT_CTRL])?;
+        user.button(BUTTON_PRESS_EVENT)?;
+        user.move_to((200, 300))?;
+        user.move_to((600, 500))?;
+        // The rectangle is on the screen before Shift changes it.
+        assert!(user.sees_ink_at(600, 400, true).await?);
+        user.keys(KEY_PRESS_EVENT, &[LEFT_SHIFT])?;
+        user.button(BUTTON_RELEASE_EVENT)?;
+        user.keys(KEY_RELEASE_EVENT, &[LEFT_SHIFT, LEFT_CTRL])?;
+        assert!(user.sees_ink_at(220, 300, true).await?);
+        assert!(user.sees_ink_at(600, 400, false).await?);
+        assert!(overlay.set_armed(false).await?.is_none());
+        assert_eq!(drawings.try_recv()?.shape, Shape::Pen);
         Ok(())
     }
 
