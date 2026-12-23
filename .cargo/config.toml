@@ -1,5 +1,11 @@
 [env]
 CARGO_WORKSPACE_DIR = { value = "", relative = true }
+# On Linux the binary links the static GStreamer that `task build:gstreamer` makes, and pkg-config
+# looks nowhere else.
+PKG_CONFIG_PATH_x86_64_unknown_linux_gnu = { value = "target/gstreamer/lib/pkgconfig", relative = true }
+PKG_CONFIG_LIBDIR_x86_64_unknown_linux_gnu = { value = "target/gstreamer/lib/gstreamer-1.0/pkgconfig", relative = true }
+PKG_CONFIG_PATH_aarch64_unknown_linux_gnu = { value = "target/gstreamer/lib/pkgconfig", relative = true }
+PKG_CONFIG_LIBDIR_aarch64_unknown_linux_gnu = { value = "target/gstreamer/lib/gstreamer-1.0/pkgconfig", relative = true }
 
 [alias]
 c = "check --workspace --all-targets"

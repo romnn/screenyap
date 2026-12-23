@@ -1,6 +1,6 @@
 # 9. screenyap ships as a single CLI binary per platform
 
-**Status:** accepted, amended by [ADR 19](0019-releases-are-built-on-each-platform-and-published-by-a-script.md), which publishes the Linux binaries through the Homebrew tap too · **Date:** 2026-12-04
+**Status:** accepted, amended by [ADR 19](0019-releases-are-built-on-each-platform-and-published-by-a-script.md), which publishes the Linux binaries through the Homebrew tap too, and amended by [ADR 48](0048-the-linux-binary-contains-its-gstreamer.md), which links GStreamer statically on Linux · **Date:** 2026-12-04
 
 ## Context
 

@@ -28,6 +28,12 @@ tasks:
     cmds:
       - ./scripts/package.sh
 
+  package:source:
+    desc: "pack the complete source of the Linux binary into dist/, for the GPL (needs Docker)"
+    platforms: [linux]
+    cmds:
+      - ./scripts/source.sh
+
   release:
     desc: "publish dist/ as the tag's GitHub release and update the Homebrew cask"
     cmds:
@@ -38,19 +44,20 @@ tasks:
     cmds:
       - ./scripts/release.sh --dry-run
 
+  build:gstreamer:
+    desc: "build the static GStreamer that the Linux binary links into target/gstreamer (needs Docker)"
+    platforms: [linux]
+    cmds:
+      - docker build --output type=local,dest=target/gstreamer gstreamer
+      # The files keep the time they were built, which Cargo would take for an old build of them.
+      - touch target/gstreamer/lib
+
   install:linux-deps:
-    desc: "install the system packages the Linux build links (CI)"
+    desc: "install the libraries the Linux binary loads from the system (CI)"
     platforms: [linux]
     cmds:
       - sudo apt-get update
-      - sudo apt-get install --yes --no-install-recommends libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
-
-  install:linux-test-deps:
-    desc: "install the system packages the Linux build links, and the GStreamer plugins the tests encode and decode video with (CI)"
-    platforms: [linux]
-    cmds:
-      - task: install:linux-deps
-      - sudo apt-get install --yes --no-install-recommends gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly gstreamer1.0-libav
+      - sudo apt-get install --yes --no-install-recommends libpulse0 libpipewire-0.3-0t64
 
   test:integration:xvfb:
     desc: "run the end-to-end tests on a virtual X11 desktop, larger than a video may be (CI)"
@@ -64,7 +71,7 @@ tasks:
     desc: "install the virtual X11 desktop the end-to-end tests run on (CI)"
     platforms: [linux]
     cmds:
-      - task: install:linux-test-deps
+      - sudo apt-get update
       - sudo apt-get install --yes --no-install-recommends xvfb xauth picom
 
   format:

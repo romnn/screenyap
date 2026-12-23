@@ -4,8 +4,8 @@
 
 - **Pressing Shift just after a drag has begun makes it a rectangle from where it started, instead of leaving a dot.** Alt makes it the eraser in the same way.
 - **A recording stopped right after it started no longer plays its start chime last.** A chime that is late is skipped once the next one is due.
-- **On Linux, recording no longer needs `gstreamer1.0-plugins-bad`, without which every recording failed to start.** Only encoding on an NVIDIA GPU still uses it.
-- **On Linux, screenyap refuses to start when GStreamer lacks something it records with, and names what is missing.**
+- **Breaking: on Linux, `cargo install --git` no longer builds screenyap.** Install it with Homebrew or from the release archive, or build a checkout as the README describes.
+- **On Linux, nothing has to be installed to record: GStreamer and the video encoders are in the binary.** Besides glibc it needs only the client libraries of PulseAudio and PipeWire, which desktops come with. The binary is under the GPL, since it contains x264; screenyap's source stays MIT.
 - **The start chime plays only once the recording runs, so a recording that fails to start no longer chimes.**
 - **In X11 sessions, recording a large screen shows about twice as many pictures a second and slows the desktop far less.**
 - **In X11 sessions, a stroke draws from its press on, also right after its keys go down on a busy machine, and the ink keeps up with a fast mouse.**

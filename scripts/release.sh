@@ -39,6 +39,14 @@ for platform in darwin_amd64 darwin_arm64 linux_amd64 linux_arm64; do
 	sha[$platform]=$(sha256sum "dist/$name" | cut -d' ' -f1)
 	echo "${sha[$platform]}  ${name}" >>dist/checksums.txt
 done
+# The Linux binaries are under the GPL, so they are never published without their source.
+source="screenyap_${version}_source.tar.gz"
+[ -f "dist/$source" ] || {
+	echo "missing dist/${source}" >&2
+	exit 1
+}
+archives+=("dist/$source")
+(cd dist && sha256sum "$source") >>dist/checksums.txt
 
 # Writes the cask for the archives' hashes to the path it is given.
 write_cask() {
@@ -91,10 +99,7 @@ cask "screenyap" do
 
   caveats <<~EOS
     On Linux, screenyap needs Ubuntu 24.04 or newer, or another system with glibc 2.39,
-    and records through the system's GStreamer. On Debian and Ubuntu:
-      sudo apt install gstreamer1.0-pipewire gstreamer1.0-plugins-good \\\\
-        gstreamer1.0-plugins-ugly gstreamer1.0-libav
-    With an NVIDIA GPU, gstreamer1.0-plugins-bad lets it encode the video on the GPU.
+    and the client libraries of PulseAudio and PipeWire, which desktops come with.
     Then run \`screenyap setup\` once.
   EOS
 end

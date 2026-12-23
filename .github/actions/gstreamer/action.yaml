@@ -1,0 +1,18 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/SchemaStore/schemastore/refs/heads/master/src/schemas/json/github-action.json
+# Puts the static GStreamer in target/gstreamer, from the cache unless its recipe changed.
+# It runs after rust-cache, which restores the rest of target/.
+name: Static GStreamer
+description: Build or restore the static GStreamer that the Linux binary links
+runs:
+    using: composite
+    steps:
+        - id: cache
+          uses: actions/cache@v6
+          with:
+              path: target/gstreamer
+              key: gstreamer-${{ runner.arch }}-${{ hashFiles('gstreamer/**') }}
+        - if: steps.cache.outputs.cache-hit != 'true'
+          shell: bash
+          run: task build:gstreamer
+        - shell: bash
+          run: task install:linux-deps
