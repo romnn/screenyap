@@ -28,7 +28,7 @@ const MIN_RECTANGLE_SIDE: f64 = 2.0;
 #[derive(Clone, Debug)]
 pub struct Stroke {
     shape: Shape,
-    /// The pen's path, or a rectangle's two opposite corners.
+    /// Where the pointer went; a rectangle lies between the first and the last point.
     points: Vec<Point>,
     started_at: MonotonicTime,
 }
@@ -66,27 +66,42 @@ impl Stroke {
             }
             Shape::Rectangle => {
                 let mut changed = self.edges();
-                self.points.truncate(1);
-                self.points.push(end);
+                self.points.extend(points);
                 changed.extend(self.edges());
                 changed
             }
         }
     }
 
+    /// Makes this a drawing of `shape` from where it started to where it is now.
+    ///
+    /// What it covered before needs repainting.
+    pub fn reshape(&mut self, shape: Shape) {
+        self.shape = shape;
+    }
+
+    /// Where the drawing has got to.
+    #[must_use]
+    pub fn end(&self) -> Point {
+        self.points
+            .last()
+            .copied()
+            .unwrap_or(Point { x: 0.0, y: 0.0 })
+    }
+
     /// The drawing's geometry, without the ink's width.
     #[must_use]
     pub fn bounds(&self) -> Rect {
-        let first = self
-            .points
-            .first()
-            .copied()
-            .unwrap_or(Point { x: 0.0, y: 0.0 });
-        self.points
-            .iter()
-            .fold(Rect::spanning(first, first), |bounds, &point| {
-                bounds.including(point)
-            })
+        let first = self.points.first().copied().unwrap_or(self.end());
+        match self.shape {
+            Shape::Rectangle => Rect::spanning(first, self.end()),
+            Shape::Pen => self
+                .points
+                .iter()
+                .fold(Rect::spanning(first, first), |bounds, &point| {
+                    bounds.including(point)
+                }),
+        }
     }
 
     /// Whether this is a rectangle too small to have been meant.
@@ -122,7 +137,7 @@ impl Stroke {
     #[must_use]
     pub fn outline(&self) -> Vec<Point> {
         match (self.shape, self.points.as_slice()) {
-            (Shape::Rectangle, [corner, opposite, ..]) => vec![
+            (Shape::Rectangle, [corner, .., opposite]) => vec![
                 *corner,
                 Point {
                     x: opposite.x,
@@ -336,5 +351,29 @@ mod tests {
 
         // The radius grows with the scale.
         assert!(stroke.touched_by(at(50.0, 20.0), at(60.0, 20.0), 2.0));
+    }
+
+    /// A pen stroke whose rectangle key came late is the rectangle from its start to its end.
+    #[test]
+    fn a_reshaped_stroke_is_a_rectangle_from_its_start() {
+        let mut stroke = Stroke::new(Shape::Pen, at(10.0, 10.0), time());
+        stroke.extend(&[at(90.0, 5.0), at(60.0, 40.0)]);
+        stroke.reshape(Shape::Rectangle);
+        assert_eq!(
+            stroke.bounds(),
+            Rect::spanning(at(10.0, 10.0), at(60.0, 40.0))
+        );
+        stroke.extend(&[at(110.0, 80.0)]);
+        // Nothing is lost on the way, so the other way round it is the pointer's whole path.
+        let mut path = stroke.clone();
+        path.reshape(Shape::Pen);
+        assert_eq!(path.outline().len(), 4);
+
+        let drawing = stroke.finish(time(), 1.0);
+        assert_eq!(drawing.shape, Shape::Rectangle);
+        assert_eq!(
+            stroke.bounds(),
+            Rect::spanning(at(10.0, 10.0), at(110.0, 80.0))
+        );
     }
 }

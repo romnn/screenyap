@@ -354,10 +354,17 @@ impl Tap {
                         tracing::debug!("the daemon stopped listening for recording keys");
                     }
                 }
+                Action::GrowTool(tool) => {
+                    let mut routing = self.routing.lock();
+                    routing.tool = Some(tool);
+                    if routing.left == Some(Owner::Ink) {
+                        paint(Pointer::Grow { tool });
+                    }
+                }
                 Action::SetTool(tool) => {
                     let mut routing = self.routing.lock();
                     routing.tool = tool;
-                    // Any change of chord ends the stroke, as releasing it does.
+                    // Letting go of any of the chord's keys ends the stroke.
                     if routing.left == Some(Owner::Ink) {
                         routing.left = Some(Owner::Taken);
                         paint(Pointer::Finish { time: clock::now() });

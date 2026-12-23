@@ -39,22 +39,24 @@ export class Stroke {
         const [lastX, lastY] = this.points.at(-1);
         if (point[0] === lastX && point[1] === lastY)
             return;
-        if (this.shape === 'rectangle') {
-            this.points[1] = point;
-            // Every edge moves, so the tiles under the old outline are drawn afresh.
-            for (const tile of this._tiles.values())
-                tile.segments = [];
-            this._draw(this.segments(), new Set(this._tiles.values()));
-        } else {
-            this.points.push(point);
+        this.points.push(point);
+        if (this.shape === 'rectangle')
+            this._redraw();
+        else
             this._draw([this.points.slice(-2)]);
-        }
+    }
+
+    // Makes this a drawing of `shape` from where it started to where it is now.
+    reshape(shape) {
+        this.shape = shape;
+        this._redraw();
     }
 
     // The drawing's bounds without the stroke width, in stage coordinates.
     bounds() {
-        const xs = this.points.map(([x]) => x);
-        const ys = this.points.map(([, y]) => y);
+        const points = this._outline();
+        const xs = points.map(([x]) => x);
+        const ys = points.map(([, y]) => y);
         const x = Math.min(...xs);
         const y = Math.min(...ys);
         return {x, y, width: Math.max(...xs) - x, height: Math.max(...ys) - y};
@@ -62,7 +64,7 @@ export class Stroke {
 
     // The stroke as line segments, a rectangle as its four edges.
     segments() {
-        const points = this.shape === 'rectangle' ? this._corners() : this.points;
+        const points = this._outline();
         if (points.length === 1)
             return [[points[0], points[0]]];
         const segments = [];
@@ -107,9 +109,20 @@ export class Stroke {
         return this.segments().some(([a, b]) => segmentDistance(from, to, a, b) <= reach);
     }
 
-    _corners() {
-        const [[x0, y0], [x1, y1] = [x0, y0]] = this.points;
+    // The points the ink runs through: the pointer's path, or the outline of the rectangle
+    // between its first and last point.
+    _outline() {
+        if (this.shape !== 'rectangle')
+            return this.points;
+        const [[x0, y0], [x1, y1]] = [this.points[0], this.points.at(-1)];
         return [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]];
+    }
+
+    // Draws every segment afresh, with the tiles under the old ones.
+    _redraw() {
+        for (const tile of this._tiles.values())
+            tile.segments = [];
+        this._draw(this.segments(), new Set(this._tiles.values()));
     }
 
     // Adds `segments` to the tiles they touch and repaints those tiles and the `stale` ones.

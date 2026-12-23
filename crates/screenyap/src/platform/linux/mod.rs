@@ -100,6 +100,17 @@ impl Overlays {
         }
     }
 
+    /// Goes on with `tool` in place of the one in use, also in a drag in progress.
+    async fn grow_tool(&self, tool: Tool) {
+        let grown = match self.drawing_extension() {
+            Some(extension) => extension.grow_tool(tool).await,
+            None => self.x11.grow_tool(tool),
+        };
+        if let Err(err) = grown {
+            tracing::warn!(?err, "failed to switch the drawing tool");
+        }
+    }
+
     /// Lets tool chords reach whoever draws, or puts the tool in use away and returns the drawing
     /// this finished, as [`Overlays::set_tool`] does.
     ///
@@ -193,6 +204,13 @@ async fn route_keys(
                 for action in tracker.handle(key.event, key.at) {
                     delivered &= match action {
                         Action::Toggle(toggle) => events.toggles.send(toggle).is_ok(),
+                        Action::GrowTool(tool) => {
+                            held = Some(tool);
+                            if armed && !hidden {
+                                overlays.grow_tool(tool).await;
+                            }
+                            true
+                        }
                         Action::SetTool(tool) => {
                             held = tool;
                             !armed || hidden || switch_tool(&overlays, tool, &events.drawings).await
@@ -207,12 +225,7 @@ async fn route_keys(
                     hidden = false;
                     pill = shows_pill;
                     let x11_pill = pill && overlays.drawing_extension().is_none();
-                    pill_clock = x11_pill.then(|| {
-                        // A few ticks a second, so the time turns over close to each whole second.
-                        let mut clock = tokio::time::interval(PILL_TICK);
-                        clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                        clock
-                    });
+                    pill_clock = x11_pill.then(start_pill_clock);
                     let delivered = arm(&overlays, held, &events.drawings).await;
                     if done.send(()).is_err() {
                         tracing::debug!("nobody waited for the drawing to start");
@@ -268,6 +281,13 @@ async fn route_keys(
             return;
         }
     }
+}
+
+/// A few ticks a second, so the pill's time turns over close to each whole second.
+fn start_pill_clock() -> tokio::time::Interval {
+    let mut clock = tokio::time::interval(PILL_TICK);
+    clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    clock
 }
 
 /// Lets tool chords reach whoever draws, starting with one held now; false once the daemon is

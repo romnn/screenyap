@@ -53,11 +53,7 @@ impl Chords {
 
     /// The tool whose modifiers are exactly the ones held in `state`.
     pub(super) fn tool(&self, state: KeyButMask) -> Option<Tool> {
-        let all = CHORD_MODIFIERS
-            .map(mask)
-            .into_iter()
-            .fold(0, |all, one| all | one);
-        let held = u16::from(state) & all;
+        let held = held(state);
         self.0
             .iter()
             .find(|(_, mask)| *mask == held)
@@ -123,6 +119,15 @@ impl Chords {
         }
         Ok(())
     }
+}
+
+/// The modifiers a chord can be made of that `state` holds.
+pub(super) fn held(state: KeyButMask) -> u16 {
+    let all = CHORD_MODIFIERS
+        .map(mask)
+        .into_iter()
+        .fold(0, |all, one| all | one);
+    u16::from(state) & all
 }
 
 /// The bit of a modifier in the X server's state.

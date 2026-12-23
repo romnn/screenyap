@@ -91,6 +91,8 @@ enum Command {
         /// The drawing a tool change finished, which no pointer event reports.
         finished: oneshot::Sender<Option<FinishedDrawing>>,
     },
+    /// Goes on with `tool` in place of the active one, also in a drag in progress.
+    GrowTool { tool: Tool },
     /// Lets the user drag out an area of the screen.
     SelectArea { area: oneshot::Sender<Option<Rect>> },
     /// Takes the clipboard and offers `text` on it, and says whether it owns the clipboard now.
@@ -212,6 +214,11 @@ impl Overlay {
         let (finished, reply) = oneshot::channel();
         self.send(Command::SetTool { tool, finished })?;
         reply.await.wrap_err("the drawing overlay stopped")
+    }
+
+    /// Goes on with `tool` in place of the active one, also in a drag in progress.
+    pub fn grow_tool(&self, tool: Tool) -> eyre::Result<()> {
+        self.send(Command::GrowTool { tool })
     }
 
     /// Lets the user drag out an area of the screen; `None` when they cancel.
@@ -363,18 +370,19 @@ mod integration_tests {
             keys.iter().try_for_each(|key| self.input(kind, *key, 0, 0))
         }
 
-        /// Whether the screen shows ink at a point, now or within five seconds.
-        async fn sees_ink_at(&self, x: i16, y: i16) -> eyre::Result<bool> {
+        /// Whether the screen comes to show ink at a point, or none, within five seconds.
+        async fn sees_ink_at(&self, x: i16, y: i16, wanted: bool) -> eyre::Result<bool> {
             let asked = Instant::now();
             while asked.elapsed() < Duration::from_secs(5) {
                 let seen = self
                     .connection
                     .get_image(ImageFormat::Z_PIXMAP, self.root, x, y, 1, 1, u32::MAX)?
                     .reply()?;
-                if let [_, green, red, ..] = seen.data.as_slice()
-                    && *red > 128
-                    && *green < 128
-                {
+                let ink = matches!(
+                    seen.data.as_slice(),
+                    [_, green, red, ..] if *red > 128 && *green < 128
+                );
+                if ink == wanted {
                     return Ok(true);
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -413,12 +421,21 @@ mod integration_tests {
 
     /// An overlay shown for a take of the whole screen that tool chords draw on.
     async fn armed(drawings: mpsc::UnboundedSender<FinishedDrawing>) -> eyre::Result<Overlay> {
+        armed_with("Ctrl", "Ctrl+Shift", drawings).await
+    }
+
+    /// As [`armed`], with these chords for the pen and the rectangle.
+    async fn armed_with(
+        pen: &str,
+        rectangle: &str,
+        drawings: mpsc::UnboundedSender<FinishedDrawing>,
+    ) -> eyre::Result<Overlay> {
         let bindings = Bindings::parse(&BindingsSpec {
             record_screen: "Alt Alt",
             record_window: "Ctrl+Super+W",
             hide: "Ctrl+Super+H",
-            pen: "Ctrl",
-            rectangle: "Ctrl+Shift",
+            pen,
+            rectangle,
             eraser: "Ctrl+Alt",
         })?;
         let overlay = Overlay::connect(drawings, Some(&bindings))?;
@@ -455,6 +472,7 @@ mod integration_tests {
                 // Ctrl goes down first, so that is what screenyap hears of first.
                 match step {
                     4 => assert!(overlay.set_tool(Some(Tool::Pen)).await?.is_none()),
+                    5 => overlay.grow_tool(Tool::Eraser)?,
                     6 => assert!(overlay.set_tool(Some(tool)).await?.is_none()),
                     _ => {}
                 }
@@ -464,7 +482,7 @@ mod integration_tests {
             overlay.set_tool(None).await?;
         }
         for (_, x, y) in &expected {
-            assert!(user.sees_ink_at(x + LENGTH, y + LENGTH).await?);
+            assert!(user.sees_ink_at(x + LENGTH, y + LENGTH, true).await?);
         }
         // Answered after every event before it, so each drawing has been sent.
         assert!(overlay.set_armed(false).await?.is_none());
@@ -487,6 +505,69 @@ mod integration_tests {
     #[expect(clippy::cast_possible_truncation, reason = "a place on the screen")]
     fn rounded(at: f64) -> i16 {
         at.round() as i16
+    }
+
+    /// Shift pressed after the drag began makes it the rectangle from its start, moved after it or
+    /// not, takes the pen's ink away, and lets the rectangle end where Shift goes before the mouse.
+    #[tokio::test]
+    async fn a_late_shift_makes_the_drag_a_rectangle() -> eyre::Result<()> {
+        let (sender, mut drawings) = mpsc::unbounded_channel();
+        let overlay = armed(sender).await?;
+        let user = User::new()?;
+        for (y, moves_after) in [(200, true), (500, false)] {
+            user.move_to((300, y))?;
+            user.keys(KEY_PRESS_EVENT, &[LEFT_CTRL])?;
+            user.button(BUTTON_PRESS_EVENT)?;
+            user.move_to((310, y + 90))?;
+            if !moves_after {
+                user.move_to((500, y + 100))?;
+            }
+            assert!(user.sees_ink_at(310, y + 80, true).await?);
+            user.keys(KEY_PRESS_EVENT, &[LEFT_SHIFT])?;
+            if moves_after {
+                user.move_to((400, y + 40))?;
+                user.move_to((500, y + 100))?;
+                user.keys(KEY_RELEASE_EVENT, &[LEFT_SHIFT])?;
+                user.move_to((600, y + 200))?;
+            }
+            user.button(BUTTON_RELEASE_EVENT)?;
+            user.keys(KEY_RELEASE_EVENT, &[LEFT_SHIFT, LEFT_CTRL])?;
+            assert!(user.sees_ink_at(310, y + 80, false).await?);
+        }
+        assert!(overlay.set_armed(false).await?.is_none());
+        for y in [200.0, 500.0] {
+            let drawing = drawings.try_recv()?;
+            assert_eq!(drawing.shape, Shape::Rectangle);
+            let (center, ink) = (drawing.bounds.center(), drawing.bounds.width - 200.0);
+            assert!((0.0..20.0).contains(&ink), "{:?}", drawing.bounds);
+            assert!((center.x - 400.0).abs() < 1.0 && (center.y - (y + 50.0)).abs() < 1.0);
+        }
+        assert!(drawings.try_recv().is_err());
+        Ok(())
+    }
+
+    /// With the chords the other way round, a late Shift shows the pen's whole path, also where it
+    /// led outside the rectangle.
+    #[tokio::test]
+    async fn a_late_shift_can_make_the_rectangle_a_stroke() -> eyre::Result<()> {
+        let (sender, mut drawings) = mpsc::unbounded_channel();
+        let overlay = armed_with("Ctrl+Shift", "Ctrl", sender).await?;
+        let user = User::new()?;
+        user.move_to((400, 300))?;
+        user.keys(KEY_PRESS_EVENT, &[LEFT_CTRL])?;
+        user.button(BUTTON_PRESS_EVENT)?;
+        user.move_to((200, 300))?;
+        user.move_to((600, 500))?;
+        // The rectangle is on the screen before Shift changes it.
+        assert!(user.sees_ink_at(600, 400, true).await?);
+        user.keys(KEY_PRESS_EVENT, &[LEFT_SHIFT])?;
+        user.button(BUTTON_RELEASE_EVENT)?;
+        user.keys(KEY_RELEASE_EVENT, &[LEFT_SHIFT, LEFT_CTRL])?;
+        assert!(user.sees_ink_at(220, 300, true).await?);
+        assert!(user.sees_ink_at(600, 400, false).await?);
+        assert!(overlay.set_armed(false).await?.is_none());
+        assert_eq!(drawings.try_recv()?.shape, Shape::Pen);
+        Ok(())
     }
 
     /// Disarming in the middle of a drag finishes its drawing and leaves the pointer and the next

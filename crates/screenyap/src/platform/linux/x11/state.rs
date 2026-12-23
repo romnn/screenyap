@@ -10,14 +10,15 @@ use tokio::sync::{mpsc, oneshot, watch};
 use x11rb::CURRENT_TIME;
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{
-    ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt as _, StackMode, Window,
+    ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt as _, KeyButMask, StackMode,
+    Window,
 };
 use x11rb::protocol::{ErrorKind, Event};
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 use super::Command;
-use super::chords::Chords;
+use super::chords::{self, Chords};
 use super::desktop;
 use super::ink;
 use super::pill::Pill;
@@ -67,11 +68,11 @@ pub(super) enum Mode {
 /// A press of the primary button that has not been released yet.
 pub(super) struct Drag {
     pub(super) gesture: Gesture,
-    /// The tool the X server gave this press to the overlay for.
+    /// The modifiers the X server gave this press to the overlay for.
     ///
     /// The modifiers in the drag's own events then say when its chord is released, since what
     /// screenyap hears of the keys can be older than the press.
-    chord: Option<Tool>,
+    chord: Option<u16>,
 }
 
 /// What a drag does.
@@ -171,7 +172,8 @@ impl State {
                     && matches!(self.mode, Mode::Drawing { armed: true, .. })
                 {
                     let point = root_point(press.root_x, press.root_y);
-                    self.press(press.detail, Some(tool), point)?;
+                    let grabbed = Some((chords::held(press.state), tool));
+                    self.press(press.detail, grabbed, point)?;
                 }
             }
             Event::ButtonPress(press) if press.event == windows.catch => {
@@ -180,21 +182,13 @@ impl State {
             Event::MotionNotify(motion)
                 if [windows.catch, self.setup.root].contains(&motion.event) =>
             {
-                if let Mode::Drawing {
-                    drag: Some(Drag { chord, .. }),
-                    ..
-                } = &self.mode
-                    && chord.is_some()
-                    && self.chords.tool(motion.state) != *chord
-                {
-                    self.follow_pointer()?;
-                    self.end_drag();
-                }
+                self.follow_chord(motion.state)?;
                 self.moved.push(root_point(motion.root_x, motion.root_y));
             }
             Event::ButtonRelease(release)
                 if [windows.catch, self.setup.root].contains(&release.event) =>
             {
+                self.follow_chord(release.state)?;
                 self.release(release.detail, root_point(release.root_x, release.root_y))?;
             }
             Event::Expose(expose) if expose.window == windows.ink => {
@@ -251,26 +245,7 @@ impl State {
     fn command(&mut self, command: Command) -> eyre::Result<()> {
         let windows = self.setup.windows;
         match command {
-            Command::Begin { scale, pill } => {
-                if !self.blended()? {
-                    // The capture of this take ends on the change, and the take with it.
-                    tracing::warn!("no compositing manager runs; the overlay stays hidden");
-                    self.screen_changed();
-                    return Ok(());
-                }
-                self.settle();
-                self.scale = scale;
-                self.strokes.clear();
-                self.mode = Mode::Drawing {
-                    armed: false,
-                    tool: None,
-                    drag: None,
-                };
-                self.pill = pill;
-                self.damage.extend(self.pill.as_ref().map(Pill::bounds));
-                self.connection.map_window(windows.ink)?;
-                self.raise(windows.ink)?;
-            }
+            Command::Begin { scale, pill } => self.begin(scale, pill)?,
             Command::End => {
                 self.disarm()?;
                 self.strokes.clear();
@@ -312,6 +287,7 @@ impl State {
                     tracing::debug!("nobody waited for the tool change");
                 }
             }
+            Command::GrowTool { tool } => self.grow_tool(tool),
             Command::SelectArea { area } => {
                 if !matches!(self.mode, Mode::Hidden) || !self.blended()? {
                     if area.send(None).is_err() {
@@ -350,6 +326,105 @@ impl State {
             Command::Query(ask) => ask(&self.connection, &self.setup),
         }
         Ok(())
+    }
+
+    /// Shows the ink window for a take, with the pill if there is one.
+    fn begin(&mut self, scale: f64, pill: Option<Pill>) -> eyre::Result<()> {
+        let windows = self.setup.windows;
+        if !self.blended()? {
+            // The capture of this take ends on the change, and the take with it.
+            tracing::warn!("no compositing manager runs; the overlay stays hidden");
+            self.screen_changed();
+            return Ok(());
+        }
+        self.settle();
+        self.scale = scale;
+        self.strokes.clear();
+        self.mode = Mode::Drawing {
+            armed: false,
+            tool: None,
+            drag: None,
+        };
+        self.pill = pill;
+        self.damage.extend(self.pill.as_ref().map(Pill::bounds));
+        self.connection.map_window(windows.ink)?;
+        self.raise(windows.ink)?;
+        Ok(())
+    }
+
+    /// Goes on with `tool` in place of the active one, and with it a drag the window caught; one
+    /// the X server gave the overlay follows its own events.
+    fn grow_tool(&mut self, tool: Tool) {
+        let Mode::Drawing {
+            tool: active, drag, ..
+        } = &mut self.mode
+        else {
+            return;
+        };
+        *active = Some(tool);
+        if drag.as_ref().is_some_and(|drag| drag.chord.is_none()) {
+            self.grow_drag(tool, None);
+        }
+    }
+
+    /// Has a drag the X server gave the overlay follow the modifiers in its events: added ones
+    /// that make another tool's chord make it that tool's, and any other change ends it.
+    fn follow_chord(&mut self, state: KeyButMask) -> eyre::Result<()> {
+        let Mode::Drawing {
+            drag: Some(Drag {
+                chord: Some(chord), ..
+            }),
+            ..
+        } = self.mode
+        else {
+            return Ok(());
+        };
+        let held = chords::held(state);
+        if held == chord {
+            return Ok(());
+        }
+        // The change came after the motions before it.
+        self.follow_pointer()?;
+        match self.chords.tool(state) {
+            Some(tool) if held & chord == chord => self.grow_drag(tool, Some(held)),
+            _ => self.end_drag(),
+        }
+        Ok(())
+    }
+
+    /// Goes on with a stroke in progress as if it had been `tool`'s from its press; an erase ends,
+    /// since what it took is gone.
+    fn grow_drag(&mut self, tool: Tool, held: Option<u16>) {
+        let Mode::Drawing { drag, .. } = &mut self.mode else {
+            return;
+        };
+        let Some(Drag {
+            gesture: Gesture::Ink(stroke),
+            chord,
+        }) = drag
+        else {
+            *drag = None;
+            return;
+        };
+        *chord = held;
+        let reach = ink::reach(self.scale);
+        self.damage.push(stroke.bounds().grown(reach));
+        let shape = match tool {
+            Tool::Pen => Shape::Pen,
+            Tool::Rectangle => Shape::Rectangle,
+            Tool::Eraser => {
+                let last = stroke.end();
+                *drag = Some(Drag {
+                    gesture: Gesture::Erase { last },
+                    chord: held,
+                });
+                self.erase(last, last);
+                return;
+            }
+        };
+        stroke.reshape(shape);
+        // The pointer's path can lead outside the rectangle between its ends.
+        self.damage.push(stroke.bounds().grown(reach));
     }
 
     /// Lets presses made with a tool's chord draw.
@@ -432,10 +507,16 @@ impl State {
         Ok(finished)
     }
 
-    fn press(&mut self, button: u8, chord: Option<Tool>, point: Point) -> eyre::Result<()> {
-        let tool = match self.mode {
-            Mode::Drawing { tool, .. } => chord.or(tool),
-            _ => None,
+    fn press(
+        &mut self,
+        button: u8,
+        grabbed: Option<(u16, Tool)>,
+        point: Point,
+    ) -> eyre::Result<()> {
+        let (chord, tool) = match (grabbed, &self.mode) {
+            (Some((chord, tool)), _) => (Some(chord), Some(tool)),
+            (None, Mode::Drawing { tool, .. }) => (None, *tool),
+            (None, _) => (None, None),
         };
         match (&mut self.mode, tool) {
             (Mode::Drawing { drag, .. }, Some(tool)) if button == PRIMARY_BUTTON => {

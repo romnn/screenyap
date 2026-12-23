@@ -1,6 +1,6 @@
 # 2. Drawing happens only while a key chord is held, and every other input goes to the apps
 
-**Status:** accepted; the window chord amended by [ADR 12](0012-window-recordings-record-the-focused-window-or-a-dragged-area.md), the recording keys superseded by [ADR 25](0025-a-double-tap-of-alt-records-the-screen.md) · **Date:** 2026-12-04
+**Status:** accepted; a key added to the chord during a drag amended by [ADR 47](0047-a-key-added-to-a-chord-during-a-drag-changes-its-tool.md); the window chord amended by [ADR 12](0012-window-recordings-record-the-focused-window-or-a-dragged-area.md), the recording keys superseded by [ADR 25](0025-a-double-tap-of-alt-records-the-screen.md) · **Date:** 2026-12-04
 
 ## Context
 

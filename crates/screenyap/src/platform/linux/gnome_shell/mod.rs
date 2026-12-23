@@ -17,8 +17,9 @@ use crate::geometry::{Point, Rect};
 use crate::platform::{TakeId, WindowInfo};
 
 /// The oldest version of the extension's interface, `PROTOCOL_VERSION` in
-/// `extension/service.js`, that can draw a take: 3 only added `SetHidden`, so until the next
-/// login loads the update an extension at 2 draws, and only the hide key fails.
+/// `extension/service.js`, that can draw a take: 3 only added `SetHidden` and 5 `GrowTool`, so
+/// until the next login loads the update an extension at 2 draws, and only the hide key and a key
+/// added to a chord in the middle of a drag fail.
 const OLDEST_DRAWING_VERSION: u32 = 2;
 
 /// Why the extension cannot draw a take.
@@ -43,6 +44,7 @@ trait Overlay {
     fn hide_indicator(&self) -> zbus::Result<()>;
     fn end(&self) -> zbus::Result<()>;
     fn set_tool(&self, tool: &str) -> zbus::Result<()>;
+    fn grow_tool(&self, tool: &str) -> zbus::Result<()>;
     fn focused_window(&self) -> zbus::Result<String>;
 
     #[zbus(property)]
@@ -53,6 +55,15 @@ trait Overlay {
 
     #[zbus(signal)]
     fn stop_requested(&self, take: u64) -> zbus::Result<()>;
+}
+
+/// What the extension calls `tool`.
+fn tool_name(tool: Tool) -> &'static str {
+    match tool {
+        Tool::Pen => "pen",
+        Tool::Rectangle => "rectangle",
+        Tool::Eraser => "eraser",
+    }
 }
 
 /// Whether a call failed because the running extension's interface lacks the method, as an
@@ -227,13 +238,16 @@ impl Extension {
     }
 
     pub async fn set_tool(&self, tool: Option<Tool>) -> eyre::Result<()> {
-        let name = match tool {
-            None => "",
-            Some(Tool::Pen) => "pen",
-            Some(Tool::Rectangle) => "rectangle",
-            Some(Tool::Eraser) => "eraser",
-        };
-        Ok(self.overlay.set_tool(name).await?)
+        Ok(self.overlay.set_tool(tool.map_or("", tool_name)).await?)
+    }
+
+    /// Goes on with `tool` in place of the one in use, also in a drag in progress; an extension
+    /// older than protocol 5 uses it from the next drag on.
+    pub async fn grow_tool(&self, tool: Tool) -> eyre::Result<()> {
+        match self.overlay.grow_tool(tool_name(tool)).await {
+            Err(err) if is_unknown_method(&err) => self.set_tool(Some(tool)).await,
+            grown => Ok(grown?),
+        }
     }
 
     pub async fn focused_window(&self) -> eyre::Result<Option<WindowInfo>> {

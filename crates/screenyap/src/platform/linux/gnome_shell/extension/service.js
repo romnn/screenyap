@@ -8,7 +8,7 @@ import {Indicator} from './indicator.js';
 import {Overlay} from './overlay.js';
 
 // Bumped whenever the D-Bus interface changes, so screenyap never drives an older extension.
-const PROTOCOL_VERSION = 4;
+const PROTOCOL_VERSION = 5;
 
 const BUS_NAME = 'io.github.romnn.Screenyap.Overlay';
 const OBJECT_PATH = '/io/github/romnn/Screenyap/Overlay';
@@ -31,6 +31,9 @@ const INTERFACE = `
     <method name="HideIndicator"/>
     <method name="End"/>
     <method name="SetTool">
+      <arg name="tool" type="s" direction="in"/>
+    </method>
+    <method name="GrowTool">
       <arg name="tool" type="s" direction="in"/>
     </method>
     <method name="FocusedWindow">
@@ -115,6 +118,10 @@ export class Service {
 
     SetTool(tool) {
         this._overlay?.setTool(tool || null);
+    }
+
+    GrowTool(tool) {
+        this._overlay?.growTool(tool);
     }
 
     FocusedWindow() {

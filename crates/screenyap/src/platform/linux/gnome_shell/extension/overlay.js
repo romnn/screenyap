@@ -22,8 +22,10 @@ export class Overlay {
         this._onFinished = onFinished;
         this._strokes = [];
         this._tool = null;
-        this._active = null;
-        this._erasingFrom = null;
+        // What the primary button does from its press to its release, whatever the keys do: it
+        // draws `stroke`, erases on from `erasingFrom`, or with neither only keeps the pointer.
+        // `grows` is whether every change of the keys since the press added one.
+        this._drag = null;
         this._grab = null;
         this._buttonsUpWait = 0;
 
@@ -38,15 +40,41 @@ export class Overlay {
         this._layer.connect('button-release-event', (_actor, event) => this._onRelease(event));
     }
 
+    // Uses `tool`, whose keys a drag in progress was not begun with, or none.
     setTool(tool) {
+        if (this._drag)
+            this._drag.grows = false;
+        this._useTool(tool);
+    }
+
+    _useTool(tool) {
         this._tool = tool;
         if (tool) {
             // Stay above chrome added since the recording began, such as a notification.
             Main.layoutManager.uiGroup.set_child_above_sibling(this._layer, null);
             this._takePointerWhenButtonsUp();
-        } else if (!this._active && !this._erasingFrom) {
+        } else if (!this._drag) {
             // A drag in progress keeps the pointer until its button is released.
             this._setReactive(false);
+        }
+    }
+
+    // Goes on with `tool` once a key was added to the last tool's: a stroke in progress becomes
+    // this tool's from where it started, and an erase ends, since what it took is gone.
+    growTool(tool) {
+        this._useTool(tool);
+        const drag = this._drag;
+        if (drag && tool !== 'eraser')
+            drag.erasingFrom = null;
+        if (!drag?.stroke || !drag.grows)
+            return;
+        if (tool === 'eraser') {
+            drag.erasingFrom = drag.stroke.points.at(-1);
+            drag.stroke.actor.destroy();
+            drag.stroke = null;
+            this._erase(drag.erasingFrom, drag.erasingFrom);
+        } else {
+            drag.stroke.reshape(tool);
         }
     }
 
@@ -139,22 +167,22 @@ export class Overlay {
             return Clutter.EVENT_STOP;
         const point = event.get_coords();
         if (this._tool === 'eraser') {
-            this._erasingFrom = point;
+            this._drag = {stroke: null, erasingFrom: point, grows: true};
             this._erase(point, point);
         } else {
-            this._active = new Stroke(this._tool, point, this._style);
-            this._layer.add_child(this._active.actor);
+            this._drag = {stroke: new Stroke(this._tool, point, this._style), erasingFrom: null, grows: true};
+            this._layer.add_child(this._drag.stroke.actor);
         }
         return Clutter.EVENT_STOP;
     }
 
     _onMotion(event) {
         const point = event.get_coords();
-        if (this._active) {
-            this._active.extend(point);
-        } else if (this._erasingFrom) {
-            this._erase(this._erasingFrom, point);
-            this._erasingFrom = point;
+        if (this._drag?.stroke) {
+            this._drag.stroke.extend(point);
+        } else if (this._drag?.erasingFrom) {
+            this._erase(this._drag.erasingFrom, point);
+            this._drag.erasingFrom = point;
         }
         return Clutter.EVENT_STOP;
     }
@@ -162,7 +190,7 @@ export class Overlay {
     _onRelease(event) {
         if (event.get_button() !== PRIMARY_BUTTON)
             return Clutter.EVENT_STOP;
-        this._active?.extend(event.get_coords());
+        this._drag?.stroke?.extend(event.get_coords());
         this._finishDrag();
         if (!this._tool)
             this._setReactive(false);
@@ -171,9 +199,8 @@ export class Overlay {
 
     // Ends a drag: a stroke is reported as finished, an erase just stops.
     _finishDrag() {
-        const stroke = this._active;
-        this._active = null;
-        this._erasingFrom = null;
+        const stroke = this._drag?.stroke;
+        this._drag = null;
         if (stroke) {
             if (stroke.isEmpty()) {
                 stroke.actor.destroy();

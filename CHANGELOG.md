@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Pressing Shift just after a drag has begun makes it a rectangle from where it started, instead of leaving a dot.** Alt makes it the eraser in the same way.
 - **On Linux, recording no longer needs `gstreamer1.0-plugins-bad`, without which every recording failed to start.** Only encoding on an NVIDIA GPU still uses it.
 - **On Linux, screenyap refuses to start when GStreamer lacks something it records with, and names what is missing.**
 - **The start chime plays only once the recording runs, so a recording that fails to start no longer chimes.**
