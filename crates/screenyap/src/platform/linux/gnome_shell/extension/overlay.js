@@ -64,16 +64,17 @@ export class Overlay {
     growTool(tool) {
         this._useTool(tool);
         const drag = this._drag;
-        if (!drag?.grows)
+        if (drag && tool !== 'eraser')
+            drag.erasingFrom = null;
+        if (!drag?.stroke || !drag.grows)
             return;
-        drag.erasingFrom = null;
-        if (drag.stroke && tool === 'eraser') {
+        if (tool === 'eraser') {
             drag.erasingFrom = drag.stroke.points.at(-1);
             drag.stroke.actor.destroy();
             drag.stroke = null;
             this._erase(drag.erasingFrom, drag.erasingFrom);
         } else {
-            drag.stroke?.reshape(tool);
+            drag.stroke.reshape(tool);
         }
     }
 
