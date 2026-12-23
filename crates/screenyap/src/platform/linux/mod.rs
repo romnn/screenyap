@@ -26,7 +26,7 @@ pub use sound::play;
 
 use crate::drawing::{FinishedDrawing, Tool};
 use crate::keys::{Action, KeyTracker};
-use crate::platform::{CaptureRequest, DesktopEvents, TakeId, WindowInfo};
+use crate::platform::{CaptureRequest, Click, DesktopEvents, TakeId, WindowInfo};
 use x11::Overlay;
 
 /// Runs `future` on `runtime` to its end.
@@ -63,6 +63,7 @@ pub struct Desktop {
     /// Whether the user was told that takes draw without the GNOME Shell extension, which is
     /// said once per daemon.
     told_no_extension: AtomicBool,
+    clicks: mpsc::UnboundedSender<Click>,
 }
 
 /// How often the recording pill checks whether its time turned over.
@@ -340,6 +341,7 @@ impl Desktop {
     /// no keyboard can be read.
     pub async fn connect(tracker: KeyTracker, events: DesktopEvents) -> eyre::Result<Self> {
         let drawings = events.drawings.clone();
+        let clicks = events.clicks.clone();
         gstreamer::init()?;
         let session = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
             Session::Wayland
@@ -387,6 +389,7 @@ impl Desktop {
             overlays,
             drawing,
             told_no_extension: AtomicBool::new(false),
+            clicks,
         })
     }
 
@@ -604,7 +607,9 @@ impl Desktop {
                 let monitors = self.overlays.x11.monitors().await?;
                 let pointer = self.overlays.x11.pointer().await?;
                 let scale = self.overlays.x11.scale().await?;
-                Capture::start(
+                // Under Wayland nothing tells which presses reach the apps.
+                let clicks = x11::record_clicks(self.clicks.clone());
+                let mut capture = Capture::start(
                     request,
                     Screen::X11 {
                         monitors: &monitors,
@@ -613,7 +618,9 @@ impl Desktop {
                         changes,
                     },
                 )
-                .await
+                .await?;
+                capture.clicks = clicks;
+                Ok(capture)
             }
         }
     }

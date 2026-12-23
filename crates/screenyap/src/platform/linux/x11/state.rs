@@ -774,7 +774,7 @@ fn root_point(x: i16, y: i16) -> Point {
 }
 
 /// Now on `CLOCK_MONOTONIC`, the clock the capture pipeline runs on.
-fn monotonic_now() -> MonotonicTime {
+pub(super) fn monotonic_now() -> MonotonicTime {
     let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
     let seconds = u64::try_from(now.tv_sec).unwrap_or(0);
     let nanos = u64::try_from(now.tv_nsec).unwrap_or(0);

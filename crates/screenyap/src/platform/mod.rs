@@ -69,10 +69,6 @@ pub struct DesktopEvents {
     pub stops: mpsc::UnboundedSender<TakeId>,
     /// Every press of a pointer button that reached the apps, in order; presses that draw are
     /// not clicks.
-    #[allow(
-        dead_code,
-        reason = "only macOS can tell which presses reach the apps; Linux logs no clicks (#83)"
-    )]
     pub clicks: mpsc::UnboundedSender<Click>,
 }
 

@@ -31,6 +31,7 @@ use color_eyre::eyre::{self, WrapErr as _};
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 
 use crate::clock::MonotonicTime;
 use crate::geometry::{Point, Rect};
@@ -52,6 +53,8 @@ pub struct Capture {
     progress: watch::Receiver<Progress>,
     frames: watch::Receiver<Option<Arc<Frame>>>,
     portal: Option<PortalSession>,
+    /// Reports the take's clicks in an X11 session, and ends with the capture.
+    pub(super) clicks: JoinSet<()>,
 }
 
 /// Where a capture's screen comes from.
@@ -266,6 +269,7 @@ impl Capture {
             progress: progress.subscribe(),
             frames,
             portal: None,
+            clicks: JoinSet::new(),
         })
     }
 
