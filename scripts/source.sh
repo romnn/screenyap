@@ -11,7 +11,9 @@ mkdir -p dist target
 work=$(mktemp -d "$PWD/target/source.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 git archive --prefix="$name/" HEAD | tar -x -C "$work"
-docker build --target sources --output "type=local,dest=$work/$name/gstreamer/sources" gstreamer
+mkdir "$work/$name/gstreamer/sources"
+# As one stream, since Docker is slow to write this many files one by one.
+docker build --target sources --output - gstreamer | tar -x -C "$work/$name/gstreamer/sources"
 # Cargo prints the settings that make it build from the vendored crates.
 settings=$(cd "$work/$name" && cargo vendor --locked --versioned-dirs vendor)
 printf '\n%s\n' "$settings" >>"$work/$name/.cargo/config.toml"
