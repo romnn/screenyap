@@ -26,7 +26,8 @@ files=(-C "$PWD/target/dist" screenyap -C "$PWD" LICENSE README.md
 if [ "$os" = linux ]; then
 	files+=(-C "$PWD/gstreamer" NOTICE.md -C "$PWD/target/gstreamer" licenses)
 	# Anything else the binary loads from the system may be missing on a user's machine.
-	unexpected=$(readelf --dynamic target/dist/screenyap | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' |
+	dynamic=$(readelf --dynamic target/dist/screenyap)
+	unexpected=$(sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' <<<"$dynamic" |
 		grep -vE '^(ld-linux-.*|libc|libm|libgcc_s|libstdc\+\+|libpulse|libpipewire-0\.3)\.so\.[0-9]+$' || true)
 	if [ -n "$unexpected" ]; then
 		echo "the binary needs libraries of the system it should contain: $unexpected" >&2

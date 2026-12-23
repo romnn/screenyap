@@ -14,6 +14,8 @@ env:
 jobs:
     binary:
         name: binary (${{ matrix.os }})
+        # No Linux binary is offered before the source that the GPL asks for with it.
+        needs: [source]
         runs-on: ${{ matrix.os }}
         timeout-minutes: 45
         strategy:

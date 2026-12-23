@@ -49,6 +49,8 @@ tasks:
     platforms: [linux]
     cmds:
       - docker build --output type=local,dest=target/gstreamer gstreamer
+      # The files keep the time they were built, which Cargo would take for an old build of them.
+      - touch target/gstreamer/lib
 
   install:linux-deps:
     desc: "install the libraries the Linux binary loads from the system (CI)"
@@ -69,7 +71,7 @@ tasks:
     desc: "install the virtual X11 desktop the end-to-end tests run on (CI)"
     platforms: [linux]
     cmds:
-      - task: install:linux-deps
+      - sudo apt-get update
       - sudo apt-get install --yes --no-install-recommends xvfb xauth picom
 
   format:

@@ -670,8 +670,8 @@ mod tests {
     use super::*;
     use crate::video::VideoSize;
 
-    /// The GStreamer built into the binary has every element of a capture, in either session and
-    /// with either encoder.
+    /// The GStreamer built into the binary has every element of a capture in either session, and
+    /// the plugin for NVIDIA's encoder, whose element exists only where there is such a GPU.
     #[test]
     fn every_element_of_a_capture_is_built_in() -> eyre::Result<()> {
         gst::init()?;
@@ -683,6 +683,7 @@ mod tests {
             let video = Path::new("/dev/null");
             gst::parse::launch(&description(&source, MICROPHONE, video, Encoder::X264))?;
         }
+        assert!(gst::Registry::get().find_plugin("nvcodec").is_some());
         Ok(())
     }
 
