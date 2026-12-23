@@ -291,7 +291,9 @@ mod tests {
     fn a_rectangle_repaints_its_old_and_new_edges_and_samples_its_outline() {
         let mut rectangle = Stroke::new(Shape::Rectangle, at(0.0, 0.0), time());
         rectangle.extend(&[at(100.0, 50.0)]);
-        let changed = rectangle.extend(&[at(200.0, 100.0)]);
+        // However many motions come at once, only the edges before and after them are repainted.
+        let changed = rectangle.extend(&[at(900.0, 900.0), at(20.0, 700.0), at(200.0, 100.0)]);
+        assert_eq!(changed.len(), 8);
 
         // Four edges of the old rectangle and four of the new one.
         assert_eq!(changed.len(), 8);

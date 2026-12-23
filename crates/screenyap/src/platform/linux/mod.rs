@@ -100,6 +100,18 @@ impl Overlays {
         }
     }
 
+    /// Lets tool chords reach whoever draws, or puts the tool in use away and returns the drawing
+    /// this finished, as [`Overlays::set_tool`] does.
+    ///
+    /// The extension takes the pointer only while it has a tool, so it needs no arming.
+    async fn set_armed(&self, armed: bool) -> eyre::Result<Option<FinishedDrawing>> {
+        match self.drawing_extension() {
+            Some(_) if armed => Ok(None),
+            Some(extension) => extension.set_tool(None).await.map(|()| None),
+            None => self.x11.set_armed(armed).await,
+        }
+    }
+
     /// Hides the ink and the recording pill without forgetting them, or shows them again.
     async fn set_hidden(&self, hidden: bool) -> eyre::Result<()> {
         match self.drawing_extension() {
@@ -201,7 +213,7 @@ async fn route_keys(
                         clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         clock
                     });
-                    let delivered = take_held(&overlays, held, &events.drawings).await;
+                    let delivered = arm(&overlays, held, &events.drawings).await;
                     if done.send(()).is_err() {
                         tracing::debug!("nobody waited for the drawing to start");
                     }
@@ -211,7 +223,7 @@ async fn route_keys(
                     armed = false;
                     pill_clock = None;
                     // The pointer goes back to the apps first, then the pill goes.
-                    let delivered = switch_tool(&overlays, None, &events.drawings).await;
+                    let delivered = deliver(overlays.set_armed(false).await, &events.drawings);
                     if std::mem::take(&mut pill)
                         && let Err(err) = overlays.hide_pill().await
                     {
@@ -227,7 +239,7 @@ async fn route_keys(
                     // before the ink hides.
                     let mut delivered = true;
                     if armed && hide {
-                        delivered = switch_tool(&overlays, None, &events.drawings).await;
+                        delivered = deliver(overlays.set_armed(false).await, &events.drawings);
                     }
                     let applied = overlays.set_hidden(hide).await;
                     // Showing leaves the tools put away until `Resume`, once the recording
@@ -243,7 +255,7 @@ async fn route_keys(
                 Some(Drawing::Resume { done }) => {
                     hidden = false;
                     // A chord held through the show takes the pointer again.
-                    let delivered = !armed || take_held(&overlays, held, &events.drawings).await;
+                    let delivered = !armed || arm(&overlays, held, &events.drawings).await;
                     if done.send(()).is_err() {
                         tracing::debug!("nobody waited for drawing to resume");
                     }
@@ -258,16 +270,18 @@ async fn route_keys(
     }
 }
 
-/// Hands the tool of a chord held now, if any, to whoever draws; false once the daemon is gone.
-async fn take_held(
+/// Lets tool chords reach whoever draws, starting with one held now; false once the daemon is
+/// gone.
+async fn arm(
     overlays: &Overlays,
     held: Option<Tool>,
     drawings: &mpsc::UnboundedSender<FinishedDrawing>,
 ) -> bool {
-    match held {
-        Some(tool) => switch_tool(overlays, Some(tool), drawings).await,
-        None => true,
-    }
+    deliver(overlays.set_armed(true).await, drawings)
+        && match held {
+            Some(tool) => switch_tool(overlays, Some(tool), drawings).await,
+            None => true,
+        }
 }
 
 /// Hands `tool` to whoever draws and sends the drawing this finished; false once the daemon is
@@ -278,7 +292,15 @@ async fn switch_tool(
     tool: Option<Tool>,
     drawings: &mpsc::UnboundedSender<FinishedDrawing>,
 ) -> bool {
-    match overlays.set_tool(tool).await {
+    deliver(overlays.set_tool(tool).await, drawings)
+}
+
+/// Sends the drawing a change of the tools finished; false once the daemon is gone.
+fn deliver(
+    changed: eyre::Result<Option<FinishedDrawing>>,
+    drawings: &mpsc::UnboundedSender<FinishedDrawing>,
+) -> bool {
+    match changed {
         Ok(Some(drawing)) => drawings.send(drawing).is_ok(),
         Ok(None) => true,
         Err(err) => {
@@ -423,12 +445,10 @@ impl Desktop {
     pub async fn begin_overlay(&self, capture: &Capture) -> eyre::Result<bool> {
         let pill = match self.overlays.drawing_extension() {
             Some(extension) => extension.begin_overlay(capture.mapping().source).await?,
-            None => {
-                self.overlays
-                    .x11
-                    .begin(capture.overlay_scale(), capture.mapping().source)
-                    .await?
-            }
+            None => self
+                .overlays
+                .x11
+                .begin(capture.overlay_scale(), capture.mapping().source)?,
         };
         let (done, armed) = oneshot::channel();
         self.drawing

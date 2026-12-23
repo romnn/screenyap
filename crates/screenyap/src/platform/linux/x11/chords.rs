@@ -67,8 +67,8 @@ impl Chords {
     /// Has the X server give `root`'s client every left and right press made with a chord, and
     /// the pointer until its release, showing `cursor` meanwhile.
     ///
-    /// Another client's claim on the same press makes the request fail, and the overlay's window
-    /// then catches the presses made once it shows.
+    /// A press another client has claimed on the root stays with that client, whatever windows
+    /// the overlay shows.
     pub(super) fn claim(
         &self,
         connection: &RustConnection,

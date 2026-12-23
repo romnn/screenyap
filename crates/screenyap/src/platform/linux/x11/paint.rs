@@ -9,7 +9,7 @@ use x11rb::protocol::xproto::{self, ChangeGCAux, ConnectionExt as _};
 
 use super::ink;
 use super::setup::OVERHANG;
-use super::state::{Drag, Mode, State};
+use super::state::{Drag, Gesture, Mode, State};
 use crate::geometry::{Point, Rect};
 
 /// The area outline while dragging, as an opaque premultiplied ARGB pixel in the ink's color.
@@ -34,7 +34,11 @@ impl State {
         let reach = ink::reach(self.scale);
         let in_progress = match &self.mode {
             Mode::Drawing {
-                drag: Some(Drag::Ink(stroke)),
+                drag:
+                    Some(Drag {
+                        gesture: Gesture::Ink(stroke),
+                        ..
+                    }),
                 ..
             } => Some(stroke),
             _ => None,

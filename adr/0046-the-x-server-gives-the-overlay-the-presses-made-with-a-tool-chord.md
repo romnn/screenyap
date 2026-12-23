@@ -11,14 +11,20 @@ On a busy machine the key passes through several threads first, so more strokes 
 ## Decision
 
 - In an X11 session, during a take, the overlay asks the X server for every left and right press made with exactly a tool chord's modifiers, whatever locks are on.
-  The server decides when the button goes down, and the modifiers it reports name the tool, so nothing depends on when screenyap hears of the keys.
+  The server decides when the button goes down, and the modifiers it reports name the tool.
+- Such a drag follows its own events until its release: it ends when their modifiers no longer are its chord's.
+  What screenyap hears of the keys can be older than the press, so it never changes that drag.
 - The window is still mapped while a chord is held, for the crosshair and so that scrolling does not reach the app.
 - A chord that names a side of the keyboard, such as `RightCtrl`, keeps to the window alone, since the X server does not tell the sides apart.
+  So does a press made with a lock other than Caps Lock and Num Lock on.
 - Under Wayland nothing changes: an X client gets no press meant for a Wayland window.
-- A take starts only once the X server has the overlay and these requests, so drawing works when the chime plays.
+- One switch says whether presses may draw: on once a take shows its overlay, and off while it is hidden and once it stops.
+  Turning it off also ends a drag in progress and gives the pointer back at once.
+  A take starts only once the switch is on, so drawing works when the chime plays.
 - Motions are gathered between repaints, and a rectangle is painted only where it is by then: painted one by one, they piled up behind a fast mouse and the ink fell further behind for as long as it moved.
 
 ## Consequences
 
 A stroke starts at its press however late the keys are read.
-A program that has asked for the same presses keeps them, and the overlay then catches only those made once its window shows.
+A press that another program has claimed on the whole screen stays with that program, whatever the overlay shows, and screenyap logs a warning.
+A press with a chord's modifiers draws even while another key is held, as in the middle of a shortcut.
