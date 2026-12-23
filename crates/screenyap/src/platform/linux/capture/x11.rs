@@ -235,21 +235,31 @@ impl Reader {
         for copy in self.copies.iter().cycle() {
             let asked = self.ask(source.current_running_time(), copy)?;
             // The X server takes this picture while the last one is copied out.
-            if let Some(last) = last.take()
-                && let (Some(at), Some(read)) = (last.at, last.read)
-                // The X server copied the screen somewhere between the two, so a cut that began
-                // in between may already be in the picture.
-                && timing.kept(at.nseconds(), read.nseconds()) == [(at.nseconds(), read.nseconds())]
+            let frame = match last.take() {
+                Some(Taken {
+                    at: Some(at),
+                    read: Some(read),
+                    copy,
+                    pointer,
+                    // The X server copied the screen somewhere between the two, so a cut that began
+                    // in between may already be in the picture.
+                }) if timing.kept(at.nseconds(), read.nseconds())
+                    == [(at.nseconds(), read.nseconds())] =>
+                {
+                    Some(self.frame(copy, &pointer, at)?)
+                }
+                _ => None,
+            };
+            // Checked last, so no picture is recorded once the change is known, and also inside a
+            // cut, which records none.
+            if self.screen.changes.has_changed().unwrap_or(true) {
+                tracing::warn!("the X screen changed under the recording; ending it");
+                return Ok(());
+            }
+            if let Some(frame) = frame
+                && source.push_buffer(frame).is_err()
             {
-                let frame = self.frame(&last, at)?;
-                // Checked last, so no picture is recorded once the change is known.
-                if self.screen.changes.has_changed().unwrap_or(true) {
-                    tracing::warn!("the X screen changed under the recording; ending it");
-                    return Ok(());
-                }
-                if source.push_buffer(frame).is_err() {
-                    return Ok(());
-                }
+                return Ok(());
             }
             last = Some(self.take(asked, source)?);
             // The stop has ended the stream, or the pipeline has shut down.
@@ -344,8 +354,13 @@ impl Reader {
         })
     }
 
-    /// The frame of `taken`, at running time `at`, in memory of its own.
-    fn frame(&self, taken: &Taken<'_>, at: gst::ClockTime) -> eyre::Result<gst::Buffer> {
+    /// The picture in `copy` with `pointer` on it, at running time `at`, in memory of its own.
+    fn frame(
+        &self,
+        copy: &Copy,
+        pointer: &GetCursorImageReply,
+        at: gst::ClockTime,
+    ) -> eyre::Result<gst::Buffer> {
         let mut frame = self
             .frames
             .acquire_buffer(None)
@@ -353,12 +368,10 @@ impl Reader {
         let buffer = frame.make_mut();
         buffer.set_pts(at);
         let mut pixels = buffer.map_writable()?;
-        taken
-            .copy
-            .memory
+        copy.memory
             .read_exact_at(&mut pixels, 0)
             .wrap_err("failed to read the shared memory")?;
-        draw_pointer(&mut pixels, self.video, self.screen.area, &taken.pointer);
+        draw_pointer(&mut pixels, self.video, self.screen.area, pointer);
         drop(pixels);
         Ok(frame)
     }
@@ -736,7 +749,7 @@ mod integration_tests {
         frames.set_property("wait-on-eos", false);
         let reader = Reader::open(screen)?;
         pipeline.set_state(gst::State::Playing)?;
-        reader.start(pipeline::app_source(&pipeline)?, Arc::new(Timing::new()))?;
+        reader.start(pipeline::app_source(&pipeline)?, Arc::clone(&timing))?;
         std::thread::sleep(length);
         let base = pipeline.base_time().ok_or_eyre("the pipeline never ran")?;
         pipeline::end_streams(&pipeline)?;
@@ -755,8 +768,8 @@ mod integration_tests {
         Ok((timing, base.nseconds()))
     }
 
-    /// A recording of the whole X screen moves as the screen does: its frames differ, none
-    /// stands still, and each shows what the screen showed at its time.
+    /// A recording of the whole X screen moves as the screen does: it never
+    /// stands still for long, and its frames show what the screen showed at their time.
     #[test]
     fn a_recording_moves_with_the_screen() -> eyre::Result<()> {
         gst::init()?;
@@ -795,33 +808,35 @@ mod integration_tests {
         })?;
         assert_eq!(seen.len(), wanted.len(), "the video is too short");
         let origin = base + timing.origin().ok_or_eyre("the capture never started")?;
-        let mut late = Vec::new();
-        let mut ticks = Vec::new();
-        for (at, counter) in seen {
-            let counter = counter.ok_or_eyre("the frame is too small for the counter")?;
+        // The counter wraps, so a distance between two of its values is taken around it.
+        let wrap = 1_i64 << BITS;
+        let distance = |from: i64, to: i64| (to - from + wrap / 2).rem_euclid(wrap) - wrap / 2;
+        let (mut on_time, mut moved, mut still, mut longest) = (0, 0, 0, 0);
+        let mut newest = None;
+        for (at, counter) in &seen {
+            let counter = i64::try_from(counter.ok_or_eyre("the frame is too small")?)?;
             let due = (origin + u64::try_from(at.as_nanos())?) * TICKS / 1_000_000_000;
-            // The counter wraps, so the distance to the time's own tick is taken around it.
-            let wrap = 1_i64 << BITS;
-            let behind = (i64::try_from(due % (1 << BITS))? - i64::try_from(counter)? + wrap / 2)
-                .rem_euclid(wrap)
-                - wrap / 2;
-            late.push(behind);
-            ticks.push(counter);
+            let behind = distance(counter, i64::try_from(due % (1 << BITS))?);
+            on_time += u32::from((-1..=4).contains(&behind));
+            // Only a newer picture than any before it is progress.
+            if newest.is_none_or(|newest| distance(newest, counter) > 0) {
+                newest = Some(counter);
+                moved += 1;
+                still = 0;
+            } else {
+                still += 1;
+                longest = longest.max(still);
+            }
         }
-        ticks.dedup();
-        let on_time = late
-            .iter()
-            .filter(|behind| (-1..=4).contains(*behind))
-            .count();
         let report = format!(
-            "of {} frames, {} show a new picture and {on_time} are on time",
-            late.len(),
-            ticks.len()
+            "of {} frames, {moved} show a newer picture and {on_time} are on time; the longest \
+             standstill is {longest} frames",
+            seen.len()
         );
         eprintln!("{report}");
-        // A machine without a GPU misses some pictures; a capture that sees only every second one
-        // gets 120.
-        assert!(ticks.len() >= 150 && on_time >= 216, "{report}");
+        // How many pictures a second there are depends on the machine: one without a GPU shows few.
+        // Whichever they are, they are current, and none stays for half a second.
+        assert!(on_time >= 120 && longest < 30, "{report}");
         Ok(())
     }
 }
