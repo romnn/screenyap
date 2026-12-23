@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.3.0
+
 - **Pressing Shift just after a drag has begun makes it a rectangle from where it started, instead of leaving a dot.** Alt makes it the eraser in the same way.
 - **A recording stopped right after it started no longer plays its start chime last.** A chime that is late is skipped once the next one is due.
 - **Breaking: on Linux, `cargo install --git` no longer builds screenyap.** Install it with Homebrew or from the release archive, or build a checkout as the README describes.
