@@ -26,7 +26,8 @@ enum Gate {
     Abandoned,
 }
 
-/// Plays `chime` and returns once the output has played all of it, or the sound is given up.
+/// Plays `chime` and returns once the output has played all of it, or the sound is given up:
+/// because the output does not open within a second, or `superseded` resolves before it has.
 ///
 /// `pulsesink` posts the end of the stream once the sound server has played the last sample;
 /// `autoaudiosink` could fall back to a sink that ends at once.
@@ -37,7 +38,7 @@ enum Gate {
 ///
 /// Returns an error when there is no audio output, it does not open within a second, or the
 /// sound does not finish in time.
-pub async fn play(chime: Chime) -> eyre::Result<()> {
+pub async fn play(chime: Chime, superseded: impl Future<Output = ()>) -> eyre::Result<()> {
     let wav = chime.wav();
     let gate = Arc::new(Mutex::new(Gate::Opening));
     // Opening, playing and stopping a pipeline can block, so it runs off the async workers.
@@ -45,14 +46,18 @@ pub async fn play(chime: Chime) -> eyre::Result<()> {
         let gate = Arc::clone(&gate);
         move || play_blocking(wav, Chime::duration() + SLACK, &gate)
     });
-    if let Ok(played) = tokio::time::timeout(OPEN_LIMIT, &mut player).await {
-        return played.wrap_err("the sound's thread failed")?;
-    }
+    let given_up = tokio::select! {
+        ended = &mut player => return ended.wrap_err("the sound's thread failed")?,
+        () = superseded => Ok(()),
+        () = tokio::time::sleep(OPEN_LIMIT) => {
+            Err(eyre::eyre!("the audio output did not open in time"))
+        }
+    };
     {
         let mut gate = gate.lock();
         if *gate == Gate::Opening {
             *gate = Gate::Abandoned;
-            return Err(eyre::eyre!("the audio output did not open in time"));
+            return given_up;
         }
     }
     // The sound started, so it is waited for until it has played or been stopped.

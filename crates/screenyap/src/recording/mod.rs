@@ -10,7 +10,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::arec::{self, ClickMoment, ClickPlace, DrawMoment, Evidence, Source, Still};
-use crate::chime::{self, Chime};
+use crate::chime::Chimes;
 use crate::drawing::{FinishedDrawing, Shape};
 use crate::geometry::{Point, Rect};
 use crate::keys::RecordingKind;
@@ -55,8 +55,8 @@ pub struct ActiveRecording {
     /// The last drawing, which the next pen stroke may still join.
     open: Option<OpenDrawing>,
     clicks: Vec<ClickMoment>,
-    /// Whether a chime marks the stop.
-    sounds: bool,
+    /// Marks the stop, if chimes are on.
+    chimes: Option<Chimes>,
     /// Whether the overlay shows the recording pill, which the capture records.
     recording_pill: bool,
     /// Whether everything screenyap draws is hidden, which also cuts the stretch out of the
@@ -166,7 +166,7 @@ impl ActiveRecording {
     /// Creates the recording's folder for `take`, starts the capture and shows the overlay;
     /// `None` when the user cancels choosing the window to record.
     ///
-    /// With `sounds`, a chime plays once the take records, with the microphone silenced meanwhile,
+    /// With `chimes`, one plays once the take records, with the microphone silenced meanwhile,
     /// and another at the stop, which the stop's cut keeps out.
     ///
     /// # Errors
@@ -178,7 +178,7 @@ impl ActiveRecording {
         take: TakeId,
         kind: RecordingKind,
         output_dir: &Path,
-        sounds: bool,
+        chimes: Option<Chimes>,
     ) -> eyre::Result<Option<Self>> {
         desktop.prepare_take().await?;
         let (region, source) = match kind {
@@ -231,13 +231,10 @@ impl ActiveRecording {
         };
         // Everything runs, so the chime says so, unless the capture has just ended: the daemon
         // then finishes the take and tells the user.
-        // It plays beside the take, which a stop can end at any time.
-        if sounds && capture.ended().now_or_never().is_none() {
-            let muted = capture.mute();
-            tokio::spawn(async move {
-                chime::announce(Chime::Start).await;
-                drop(muted);
-            });
+        if let Some(chimes) = &chimes
+            && capture.ended().now_or_never().is_none()
+        {
+            chimes.started(capture.mute());
         }
         tracing::info!(folder = %folder.display(), ?kind, "recording started");
         Ok(Some(Self {
@@ -250,7 +247,7 @@ impl ActiveRecording {
             drawings: Vec::new(),
             open: None,
             clicks: Vec::new(),
-            sounds,
+            chimes,
             recording_pill,
             hidden: false,
             cuts: watch::Sender::new(Vec::new()),
@@ -413,8 +410,8 @@ impl ActiveRecording {
     /// cut keeps out of the recording.
     pub fn cut(&self) {
         self.capture.pause();
-        if self.sounds {
-            tokio::spawn(chime::announce(Chime::Stop));
+        if let Some(chimes) = &self.chimes {
+            chimes.stopped();
         }
     }
 

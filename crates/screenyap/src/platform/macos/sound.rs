@@ -28,11 +28,14 @@ thread_local! {
 
 /// Plays `chime` and returns once `NSSound` reports that it has finished.
 ///
+/// It sounds at once, so there is no wait for `superseded` to end.
+/// Only one may play at a time, which the slot for it relies on.
+///
 /// # Errors
 ///
 /// Returns an error when macOS cannot play the sound or it does not finish in time; the sound is
 /// stopped either way.
-pub async fn play(chime: Chime) -> eyre::Result<()> {
+pub async fn play(chime: Chime, _superseded: impl Future<Output = ()>) -> eyre::Result<()> {
     let wav = chime.wav();
     let (done, finished) = oneshot::channel();
     let started = app::on_main(move |main| {
