@@ -53,11 +53,11 @@ tasks:
       - sudo apt-get install --yes --no-install-recommends gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-ugly gstreamer1.0-libav
 
   test:integration:xvfb:
-    desc: "run the end-to-end tests on a virtual X11 desktop (CI)"
+    desc: "run the end-to-end tests on a virtual X11 desktop, larger than a video may be (CI)"
     platforms: [linux]
     cmds:
       - >-
-        xvfb-run --server-args="-screen 0 1920x1080x24" sh -c
+        xvfb-run --server-args="-screen 0 2880x1620x24" sh -c
         "picom --backend xrender --no-use-damage & sleep 2; task test:integration -- --cargo-profile release"
 
   install:linux-desktop:
