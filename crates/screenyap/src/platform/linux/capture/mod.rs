@@ -235,7 +235,7 @@ impl Capture {
         pipeline::report_sources_ending(&pipeline)?;
         let frames = pipeline::forward_frames(&pipeline, &timing)?;
         let first_output = pipeline::first_encoded(&pipeline)?;
-        let progress = pipeline::watch_bus(&pipeline)?;
+        let progress = pipeline::watch_bus(&pipeline, first_output.clone())?;
         let reader = screen
             .map(|screen| {
                 let source = pipeline::app_source(&pipeline)?;
