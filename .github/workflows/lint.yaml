@@ -31,8 +31,6 @@ jobs:
                   mise install task zig github:romnn/cargo-feature-combinations
                   aqua:rustsec/rustsec/cargo-audit github:est31/cargo-udeps
                   github:rust-cross/cargo-zigbuild ast-grep
-            - name: Install GStreamer
-              run: task install:linux-deps
             - name: Install Rust nightly
               uses: dtolnay/rust-toolchain@nightly
             - name: Install Rust stable
@@ -42,6 +40,8 @@ jobs:
             - uses: Swatinem/rust-cache@v2
               with:
                   cache-on-failure: true
+            - name: Static GStreamer
+              uses: ./.github/actions/gstreamer
             - name: Audit
               continue-on-error: true
               run: task audit

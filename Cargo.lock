@@ -2540,6 +2540,7 @@ dependencies = [
  "objc2-quartz-core",
  "objc2-screen-capture-kit",
  "parking_lot 0.13.0",
+ "pkg-config",
  "png",
  "reqwest",
  "rustix",

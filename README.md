@@ -63,31 +63,27 @@ Pick one:
 # With Homebrew, on macOS and Linux
 brew install --cask romnn/tap/screenyap
 
-# From source, which compiles it and takes a few minutes
+# From source on macOS, which compiles it and takes a few minutes
 cargo install --locked --git https://github.com/romnn/screenyap screenyap
 ```
 
-On Linux it needs Ubuntu 24.04 or newer, or another system with glibc 2.39, and records through the system's GStreamer.
-On Debian and Ubuntu:
-
-```bash
-sudo apt install gstreamer1.0-pipewire gstreamer1.0-plugins-good \
-    gstreamer1.0-plugins-ugly gstreamer1.0-libav
-```
+On Linux it needs Ubuntu 24.04 or newer, or another system with glibc 2.39, and the client libraries of PulseAudio and PipeWire, which desktops come with (`libpulse0` and `libpipewire-0.3-0t64` on Ubuntu).
+Everything else it records with is in the binary.
 
 It records with any GPU, encoding the video on the CPU.
-With an NVIDIA GPU, its driver and `gstreamer1.0-plugins-bad`, it encodes on the GPU instead, so a busy machine does not slow the recording down.
+With an NVIDIA GPU and its driver it encodes on the GPU instead, so a busy machine does not slow the recording down.
 
 <details>
 <summary><strong>Building from source</strong>, with the packages the build needs<br /></summary>
 <br />
 
-It needs Rust 1.96 or newer, CMake and Clang, and on Linux GStreamer's development packages.
-On Debian and Ubuntu, besides the packages above:
+It needs Rust 1.96 or newer, CMake and Clang.
+On Linux it also needs pkg-config and [Docker](https://docs.docker.com/engine/install/), which builds the GStreamer that goes into the binary, once and in about ten minutes:
 
 ```bash
-sudo apt install build-essential cmake clang pkg-config \
-    libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+git clone https://github.com/romnn/screenyap && cd screenyap
+docker build --output type=local,dest=target/gstreamer gstreamer
+cargo build --release
 ```
 
 </details>
@@ -237,4 +233,5 @@ To keep it off, disable it in GNOME's Extensions app.
 
 ## License
 
-MIT
+MIT.
+The Linux binary contains x264 and is distributed under the GPL, version 3; its complete source is with [each release](https://github.com/romnn/screenyap/releases).

@@ -61,8 +61,8 @@ pub(super) enum Encoder {
 }
 
 impl Encoder {
-    /// The encoders to try for a capture, in order: NVIDIA's where its plugin can make one, then
-    /// `x264enc`, which every installation has.
+    /// The encoders to try for a capture, in order: NVIDIA's where the machine has one, then
+    /// `x264enc`.
     pub(super) fn candidates() -> Vec<Self> {
         let nvenc = gst::ElementFactory::make("nvautogpuh264enc")
             .build()
@@ -74,24 +74,15 @@ impl Encoder {
     }
 
     /// The pipeline from raw frames to the encoder, which is named `encoder`.
-    fn description(self) -> String {
+    fn description(self) -> &'static str {
         match self {
             // Constant quality without a rate cap, as with `x264enc`, from `NV12` that
             // `videoconvert` makes: given `BGRx` it converts the colors itself, worse.
             // A keyframe every 10 seconds, as `x264enc` sets by default.
             Self::Nvenc => {
-                // GStreamer 1.26 renamed the rate control's properties.
-                let (major, minor, _, _) = gst::version();
-                let rate_control = if (major, minor) < (1, 26) {
-                    "rate-control=cqp qp-i=20 qp-p=20"
-                } else {
-                    "rc-mode=constqp qp-const-i=20 qp-const-p=20"
-                };
-                format!(
-                    "videoconvert n-threads=4 ! video/x-raw,format=NV12 \
-                     ! nvautogpuh264enc name=encoder preset=p4 tune=low-latency gop-size=600 \
-                         {rate_control}"
-                )
+                "videoconvert n-threads=4 ! video/x-raw,format=NV12 \
+                 ! nvautogpuh264enc name=encoder preset=p4 tune=low-latency gop-size=600 \
+                     rc-mode=constqp qp-const-i=20 qp-const-p=20"
             }
             // Constant quality, quantizer 20, which keeps text sharp.
             // In that mode `x264enc` also caps the rate at its `bitrate`, 2 Mbit/s unless set,
@@ -102,10 +93,11 @@ impl Encoder {
             // every frame at 2560×1440, which on a 48-core machine took 2.7 times the CPU of
             // four threads and encoded slower, starving XWayland and the compositor that draw
             // the ink.
-            Self::X264 => "videoconvert n-threads=4 ! video/x-raw,format=I420 \
+            Self::X264 => {
+                "videoconvert n-threads=4 ! video/x-raw,format=I420 \
                  ! x264enc name=encoder tune=zerolatency speed-preset=veryfast pass=qual \
                      quantizer=20 threads=4 vbv-buf-capacity=0"
-                .to_owned(),
+            }
         }
     }
 }
@@ -671,38 +663,27 @@ pub(super) async fn wait_for_start(
     }
 }
 
-/// Fails when GStreamer cannot build a capture from `source`, such as for want of a plugin.
-///
-/// It builds the capture's own description, so it cannot miss an element the capture uses.
-/// The GPU's encoder is not checked, since a take without it encodes with `x264enc`.
-pub(super) fn check(source: &str) -> eyre::Result<()> {
-    let description = description(source, MICROPHONE, Path::new("/dev/null"), Encoder::X264);
-    gst::parse::launch(&description).wrap_err(
-        "screenyap cannot record; on Debian and Ubuntu, install what it needs with \
-         `sudo apt install gstreamer1.0-pipewire gstreamer1.0-plugins-good \
-         gstreamer1.0-plugins-ugly gstreamer1.0-libav`",
-    )?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::video::VideoSize;
 
-    /// The check names an element GStreamer lacks, and passes a source it has.
+    /// The GStreamer built into the binary has every element of a capture, in either session and
+    /// with either encoder.
     #[test]
-    fn the_check_names_a_missing_element() -> eyre::Result<()> {
+    fn every_element_of_a_capture_is_built_in() -> eyre::Result<()> {
         gst::init()?;
-        let missing = check("nosuchsource name=src")
-            .err()
-            .ok_or_eyre("the check passed a source that does not exist")?;
-        assert!(
-            format!("{missing:#}").contains("nosuchsource"),
-            "{missing:#}"
-        );
-        check("videotestsrc name=src")
+        let size = VideoSize {
+            width: 2,
+            height: 2,
+        };
+        for source in [screen_source(-1, 0), super::super::x11::source(size)] {
+            let video = Path::new("/dev/null");
+            gst::parse::launch(&description(&source, MICROPHONE, video, Encoder::X264))?;
+        }
+        Ok(())
     }
 
     /// Each encoder this machine has turns frames into High profile H.264 that the MP4 holds and

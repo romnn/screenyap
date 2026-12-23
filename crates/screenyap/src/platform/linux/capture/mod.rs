@@ -37,7 +37,7 @@ use crate::geometry::{Point, Rect};
 use crate::platform::placement::{Placement, place_on_monitors};
 use crate::platform::timing::Timing;
 use crate::platform::{CaptureRequest, CaptureSummary};
-use crate::video::{Frame, VideoMapping, VideoSize};
+use crate::video::{Frame, VideoMapping};
 use pipeline::Progress;
 use portal::PortalSession;
 
@@ -77,19 +77,6 @@ pub enum Screen<'a> {
         scale: f64,
         changes: watch::Receiver<u64>,
     },
-}
-
-/// Fails when GStreamer cannot record the portal's screen cast.
-pub fn check_portal() -> eyre::Result<()> {
-    pipeline::check(&pipeline::screen_source(-1, 0))
-}
-
-/// Fails when GStreamer cannot record an X server's screen.
-pub fn check_x11() -> eyre::Result<()> {
-    pipeline::check(&x11::source(VideoSize {
-        width: 2,
-        height: 2,
-    }))
 }
 
 /// The pipeline's running time now.

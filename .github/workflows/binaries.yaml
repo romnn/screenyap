@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://raw.githubusercontent.com/SchemaStore/schemastore/refs/heads/master/src/schemas/json/github-workflow.json
 # Builds and packages the release binary on each platform it ships for.
-# The Linux binary links the system's GStreamer and the macOS binary links Apple's frameworks, so
+# The Linux binary links a static GStreamer and the macOS binary links Apple's frameworks, so
 # each one is built natively rather than cross-compiled.
 name: binaries
 on:
@@ -29,13 +29,13 @@ jobs:
                   cache: true
                   env: false
             - run: mise install task
-            - name: Install GStreamer
-              if: runner.os == 'Linux'
-              run: task install:linux-deps
             - uses: dtolnay/rust-toolchain@stable
             - uses: Swatinem/rust-cache@v2
               with:
                   cache-on-failure: true
+            - name: Static GStreamer
+              if: runner.os == 'Linux'
+              uses: ./.github/actions/gstreamer
             - name: Build and package
               run: task package
             # A pull request's binaries stay downloadable for a week, to try a change on each platform;
@@ -43,6 +43,29 @@ jobs:
             - uses: actions/upload-artifact@v7
               with:
                   name: screenyap-${{ matrix.os }}
+                  path: dist/*.tar.gz
+                  if-no-files-found: error
+                  retention-days: ${{ github.ref_type == 'tag' && 90 || 7 }}
+
+    # The source the GPL asks to publish with the Linux binaries.
+    source:
+        runs-on: ubuntu-24.04
+        timeout-minutes: 30
+        steps:
+            - uses: actions/checkout@v7
+            - uses: jdx/mise-action@v5
+              with:
+                  auto_update: true
+                  install: false
+                  cache: true
+                  env: false
+            - run: mise install task
+            - uses: dtolnay/rust-toolchain@stable
+            - name: Pack the source
+              run: task package:source
+            - uses: actions/upload-artifact@v7
+              with:
+                  name: screenyap-source
                   path: dist/*.tar.gz
                   if-no-files-found: error
                   retention-days: ${{ github.ref_type == 'tag' && 90 || 7 }}

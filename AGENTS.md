@@ -29,6 +29,7 @@ Everything runs through [Task](https://taskfile.dev) (`taskfile.yaml`); run a `t
 | `task lint:fc` | the lint gate: clippy on Linux and macOS targets, then ast-grep |
 | `task format` | `cargo fmt --all` |
 | `task typos` | spellcheck |
+| `task build:gstreamer` | build the static GStreamer the Linux binary contains, with Docker |
 | `task package` | build the release binary for this machine and pack it into `dist/` |
 | `task release` | publish `dist/` as the tag's GitHub release and update the Homebrew cask (CI only) |
 
@@ -36,7 +37,7 @@ Everything runs through [Task](https://taskfile.dev) (`taskfile.yaml`); run a `t
 CI runs them in `.github/workflows/`: `test` on Linux and macOS, `lint` on Linux, and `build`, which builds the release binaries on every platform ([ADR 19](adr/0019-releases-are-built-on-each-platform-and-published-by-a-script.md)).
 From Linux, `task lint:fc` checks the macOS target through cargo-zigbuild without the default `local-whisper` feature, whose Metal build needs Apple's SDK; macOS checks its own target in full, and Linux only natively.
 
-On Linux the build links the system's GStreamer, which needs `libgstreamer1.0-dev` and `libgstreamer-plugins-base1.0-dev`.
+On Linux the binary contains a static GStreamer ([ADR 48](adr/0048-the-linux-binary-contains-its-gstreamer.md)), so run `task build:gstreamer` once, and again when `gstreamer/` changes; it needs Docker.
 
 To profile, build with `--features trace` and run with `--trace-output <FILE>`, which writes a Perfetto trace of screenyap's spans; release builds never carry the feature.
 Stop a traced daemon with Ctrl-C (SIGINT), which finishes the trace; SIGTERM ends the process before it can.

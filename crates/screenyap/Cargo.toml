@@ -95,3 +95,6 @@ exclude_features = { add = ["default"] }
 [dev-dependencies]
 # Paused time lets a test show that a search waits however long the capture takes.
 tokio = { version = "1.54.1", features = ["test-util"] }
+
+[build-dependencies]
+pkg-config = "0.3"
