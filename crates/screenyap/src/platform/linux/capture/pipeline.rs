@@ -95,7 +95,7 @@ pub(super) fn shut_down(pipeline: &gst::Pipeline) {
 /// with the source and leave a take that neither goes on nor ends.
 ///
 /// It asks for four buffers at least, the most KDE Plasma offers, where its default is eight.
-/// Asking for fewer would give Sway two instead of sixteen, and a busy machine then misses frames.
+/// If two were enough, Sway would give two instead of sixteen, and a busy machine misses frames.
 pub(super) fn screen_source(fd: i32, node: u32) -> String {
     format!(
         "pipewiresrc name=src fd={fd} path={node} do-timestamp=true always-copy=true min-buffers=4 \
