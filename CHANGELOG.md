@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **In X11 sessions, a recording logs clicks, as on macOS.** Each press of a mouse button that reaches an app is a moment in `recording.arec` with its time and place; Wayland sessions still log none.
 - **On Linux, a recording whose video encoder fails keeps everything recorded until then, even when that is less than a second.** It says what failed.
 
 ## v0.3.0

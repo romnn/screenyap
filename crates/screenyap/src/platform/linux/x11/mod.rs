@@ -13,6 +13,7 @@
 //! which also owns the clipboard selection.
 
 mod chords;
+mod clicks;
 mod clipboard;
 mod desktop;
 mod ink;
@@ -36,6 +37,7 @@ use crate::geometry::{Point, Rect};
 use crate::keys::Bindings;
 use crate::platform::WindowInfo;
 use chords::Chords;
+pub use clicks::{Clicks, record_clicks};
 use pill::Pill;
 use setup::Setup;
 use state::State;
@@ -322,6 +324,9 @@ impl Overlay {
 mod integration_tests {
     use std::time::{Duration, Instant};
 
+    use x11rb::protocol::Event;
+    use x11rb::protocol::xinput::{self, ConnectionExt as _, XIEventMask};
+    use x11rb::protocol::xproto::{Allow, ButtonIndex, CreateWindowAux, ModMask, WindowClass};
     use x11rb::protocol::xproto::{
         BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, GrabMode, GrabStatus, ImageFormat,
         KEY_PRESS_EVENT, KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT,
@@ -336,6 +341,7 @@ mod integration_tests {
     /// Keys on every keyboard map an X server starts with.
     const LEFT_CTRL: u8 = 37;
     const LEFT_SHIFT: u8 = 50;
+    const LEFT_SUPER: u8 = 133;
 
     /// The user's mouse and keyboard, which the X server sees at once.
     struct User {
@@ -442,6 +448,190 @@ mod integration_tests {
         overlay.begin(2.0, overlay.monitors().await?[0])?;
         assert!(overlay.set_armed(true).await?.is_none());
         Ok(overlay)
+    }
+
+    /// An app with one window, 200 pixels wide and high, that is told of its presses.
+    fn app(x: i16, y: i16, by_xinput: bool) -> eyre::Result<RustConnection> {
+        let (connection, number) = x11rb::connect(None)?;
+        let root = connection.setup().roots[number].root;
+        let window = connection.generate_id()?;
+        let attributes = CreateWindowAux::new()
+            .override_redirect(1)
+            .event_mask(if by_xinput {
+                EventMask::NO_EVENT
+            } else {
+                EventMask::BUTTON_PRESS
+            });
+        connection.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            window,
+            root,
+            x,
+            y,
+            200,
+            200,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            x11rb::COPY_FROM_PARENT,
+            &attributes,
+        )?;
+        if by_xinput {
+            connection.xinput_xi_query_version(2, 2)?.reply()?;
+            connection.xinput_xi_select_events(
+                window,
+                &[xinput::EventMask {
+                    deviceid: xinput::Device::ALL_MASTER.into(),
+                    mask: vec![XIEventMask::BUTTON_PRESS],
+                }],
+            )?;
+        }
+        connection.map_window(window)?;
+        connection.sync()?;
+        Ok(connection)
+    }
+
+    /// A window manager that takes every drag with Super, as to move the window under it, and
+    /// holds a press of the middle button until it lets the app have it.
+    fn window_manager() -> eyre::Result<RustConnection> {
+        let (connection, number) = x11rb::connect(None)?;
+        let root = connection.setup().roots[number].root;
+        for (button, modifiers, pointer) in [
+            (ButtonIndex::M1, ModMask::M4, GrabMode::ASYNC),
+            (ButtonIndex::M2, ModMask::default(), GrabMode::SYNC),
+        ] {
+            connection
+                .grab_button(
+                    false,
+                    root,
+                    EventMask::BUTTON_PRESS,
+                    pointer,
+                    GrabMode::ASYNC,
+                    x11rb::NONE,
+                    x11rb::NONE,
+                    button,
+                    modifiers,
+                )?
+                .check()?;
+        }
+        Ok(connection)
+    }
+
+    /// The presses `app` was told of, with the button and the place of each in its window.
+    fn presses(app: &RustConnection) -> eyre::Result<Vec<(u32, i16, i16)>> {
+        app.sync()?;
+        let mut presses = Vec::new();
+        while let Some(event) = app.poll_for_event()? {
+            match event {
+                Event::ButtonPress(press) => {
+                    presses.push((press.detail.into(), press.event_x, press.event_y));
+                }
+                Event::XinputButtonPress(press) => presses.push((
+                    press.detail,
+                    rounded(f64::from(press.event_x) / 65536.0),
+                    rounded(f64::from(press.event_y) / 65536.0),
+                )),
+                _ => {}
+            }
+        }
+        Ok(presses)
+    }
+
+    /// A press that reaches an app is a click where it was made, whichever way the app is told of
+    /// it and also after the window manager had it first; one that draws, one only the window
+    /// manager gets, one on the empty desktop and a wheel's step are none.
+    #[tokio::test]
+    async fn only_presses_that_reach_an_app_are_clicks() -> eyre::Result<()> {
+        let (sender, mut drawings) = mpsc::unbounded_channel();
+        let overlay = armed(sender).await?;
+        let window_manager = window_manager()?;
+        let core = app(100, 100, false)?;
+        let modern = app(500, 100, true)?;
+        let (sender, mut clicks) = mpsc::unbounded_channel();
+        // One process holds all of these connections, so this names those that are not apps.
+        let not_apps = [&*overlay.connection, &window_manager]
+            .map(|connection| connection.setup().resource_id_base)
+            .to_vec();
+        let recorded = clicks::record_except(move |_, _| Ok(not_apps), sender)?;
+
+        let user = User::new()?;
+        let press = |button, at| {
+            user.move_to(at)?;
+            user.input(BUTTON_PRESS_EVENT, button, 0, 0)?;
+            user.input(BUTTON_RELEASE_EVENT, button, 0, 0)
+        };
+        // The recording begins on a thread of its own, so the first clicks may come too early.
+        let begun = Instant::now();
+        while clicks.is_empty() {
+            assert!(begun.elapsed() < Duration::from_secs(5), "no click came");
+            press(1, (101, 101))?;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        presses(&core)?;
+
+        let asked = state::monotonic_now();
+        press(1, (110, 120))?;
+        press(3, (530, 140))?;
+        press(4, (111, 121))?;
+        press(1, (1200, 900))?;
+        for held in [LEFT_CTRL, LEFT_SUPER] {
+            user.input(KEY_PRESS_EVENT, held, 0, 0)?;
+            press(1, (150, 150))?;
+            user.input(KEY_RELEASE_EVENT, held, 0, 0)?;
+        }
+        // The window manager holds this one, as to raise the window, before the app gets it.
+        press(2, (150, 160))?;
+        window_manager.allow_events(Allow::REPLAY_POINTER, x11rb::CURRENT_TIME)?;
+        window_manager.sync()?;
+        assert_eq!(presses(&core)?, [(1, 10, 20), (4, 11, 21), (2, 50, 60)]);
+        assert_eq!(presses(&modern)?, [(3, 30, 40)]);
+        // The press with the pen's chord drew, which is known once the overlay is disarmed.
+        assert!(overlay.set_armed(false).await?.is_none());
+        assert!(drawings.try_recv().is_ok());
+
+        let mut places = Vec::new();
+        while places.len() < 3 {
+            let click = tokio::time::timeout(Duration::from_secs(5), clicks.recv())
+                .await?
+                .ok_or_else(|| eyre::eyre!("the clicks ended"))?;
+            let Point { x, y } = click.position.point;
+            if (rounded(x), rounded(y)) == (101, 101) {
+                continue;
+            }
+            // The X server reads a clock that ticks once a millisecond, in whole milliseconds.
+            assert!(click.at.as_nanos() + 2_000_000 >= asked.as_nanos());
+            assert!(click.at <= state::monotonic_now());
+            places.push((rounded(x), rounded(y)));
+        }
+        assert_eq!(places, [(110, 120), (530, 140), (150, 160)]);
+
+        // Nothing is left to come, and the recording ends with its thread.
+        drop(recorded);
+        let rest = tokio::time::timeout(Duration::from_secs(5), clicks.recv()).await?;
+        assert_eq!(rest, None);
+        Ok(())
+    }
+
+    /// One connection of a process leads to all of them, and to no other program's.
+    #[test]
+    fn a_connection_leads_to_all_of_its_process() -> eyre::Result<()> {
+        let (connection, screen) = x11rb::connect(None)?;
+        let (other, _) = x11rb::connect(None)?;
+        let [own, other] = [&connection, &other].map(|client| client.setup().resource_id_base);
+        // The compositing manager is another program that runs here.
+        let selection = connection
+            .intern_atom(false, format!("_NET_WM_CM_S{screen}").as_bytes())?
+            .reply()?
+            .atom;
+        let window = connection.get_selection_owner(selection)?.reply()?.owner;
+        let compositing_manager = window & !connection.setup().resource_id_mask;
+
+        let found = clicks::connections_of_processes(&connection, [own, compositing_manager])?;
+        for client in [own, other, compositing_manager] {
+            assert!(found.contains(&client), "{client:x} is not in {found:x?}");
+        }
+        // The X server is a client of itself, in a process of its own.
+        assert!(!found.contains(&0), "{found:x?}");
+        Ok(())
     }
 
     /// Every drag becomes the one drawing its chord asks for, from its press to its release,

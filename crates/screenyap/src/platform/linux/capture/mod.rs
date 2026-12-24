@@ -32,6 +32,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use tokio::sync::watch;
 
+use super::x11::Clicks;
 use crate::clock::MonotonicTime;
 use crate::geometry::{Point, Rect};
 use crate::platform::placement::{Placement, place_on_monitors};
@@ -52,6 +53,8 @@ pub struct Capture {
     progress: watch::Receiver<Progress>,
     frames: watch::Receiver<Option<Arc<Frame>>>,
     portal: Option<PortalSession>,
+    /// Reports the take's clicks in an X11 session.
+    pub(super) clicks: Option<Clicks>,
 }
 
 /// Where a capture's screen comes from.
@@ -266,6 +269,7 @@ impl Capture {
             progress: progress.subscribe(),
             frames,
             portal: None,
+            clicks: None,
         })
     }
 
@@ -344,7 +348,9 @@ impl Capture {
     /// # Errors
     ///
     /// Returns an error when the pipeline failed.
-    pub async fn stop(self) -> eyre::Result<CaptureSummary> {
+    pub async fn stop(mut self) -> eyre::Result<CaptureSummary> {
+        // The take has its clicks by now, however long the video still takes.
+        self.clicks = None;
         let Self {
             pipeline,
             timing,

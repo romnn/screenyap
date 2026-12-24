@@ -1,6 +1,6 @@
 # 39. A recording logs clicks
 
-**Status:** accepted · **Date:** 2026-12-09 · **Amends:** the requirements in [ADR 1](0001-record-talk-and-draw-feedback-into-one-folder-for-agents.md) and the key moments in [ADR 7](0007-write-each-recording-as-an-arec-folder-around-the-full-video.md)
+**Status:** accepted; the clicks of X11 sessions added by [ADR 49](0049-x11-sessions-log-the-presses-the-x-server-delivers-to-apps.md) · **Date:** 2026-12-09 · **Amends:** the requirements in [ADR 1](0001-record-talk-and-draw-feedback-into-one-folder-for-agents.md) and the key moments in [ADR 7](0007-write-each-recording-as-an-arec-folder-around-the-full-video.md)
 
 ## Context
 
