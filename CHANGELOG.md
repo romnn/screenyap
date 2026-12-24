@@ -9,6 +9,7 @@
 - **In X11 sessions, a recording logs clicks, as on macOS.** Each press of a mouse button that reaches an app is a moment in `recording.arec` with its time and place; Wayland sessions still log none.
 - **On GNOME versions before 46, screenyap says that its extension does not support them, instead of asking to log out and back in.**
 - **On Linux, a recording whose video encoder fails keeps everything recorded until then, even when that is less than a second.** It says what failed.
+- **A transcription endpoint that never answers holds a recording back for two minutes instead of twenty.** The built-in Whisper then transcribes it.
 
 ## v0.3.0
 

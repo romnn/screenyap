@@ -12,8 +12,9 @@ use super::{Hints, Segment};
 /// How long connecting may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long one transcription may take once the upload was accepted.
-const RESPONSE_TIMEOUT: Duration = Duration::from_mins(20);
+/// How long one request may take: at most half a minute of speech, on a busy machine whose server
+/// may first have to load its model.
+const RESPONSE_TIMEOUT: Duration = Duration::from_mins(2);
 
 /// A configured endpoint.
 #[derive(Clone, Debug)]
