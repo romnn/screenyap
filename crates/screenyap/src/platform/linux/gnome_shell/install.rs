@@ -8,7 +8,6 @@ use gstreamer::glib::{self, prelude::ToVariant as _};
 /// The extension's identity, which names its directory and its entry in GNOME's settings.
 const EXTENSION_UUID: &str = "screenyap@romnn.github.io";
 
-/// What GNOME Shell reads about the extension before it loads it.
 const METADATA: &str = include_str!("extension/metadata.json");
 
 /// The extension's files, embedded so the binary installs exactly the version it drives.
@@ -30,8 +29,7 @@ fn extension_dir() -> eyre::Result<PathBuf> {
         .join(EXTENSION_UUID))
 }
 
-/// Whether the extension supports this version of GNOME, such as `46.0`; GNOME Shell loads it only
-/// then.
+/// Whether the extension supports this version of GNOME, such as `46.0`.
 pub(super) fn supports(gnome: &str) -> eyre::Result<bool> {
     #[derive(serde::Deserialize)]
     struct Metadata {
@@ -41,10 +39,8 @@ pub(super) fn supports(gnome: &str) -> eyre::Result<bool> {
     }
 
     let Metadata { supported } = serde_json::from_str(METADATA)?;
-    let major = gnome.split('.').next();
-    Ok(supported
-        .iter()
-        .any(|version| Some(version.as_str()) == major))
+    let major = gnome.split('.').next().unwrap_or(gnome);
+    Ok(supported.iter().any(|version| version == major))
 }
 
 /// Gets the extension ready for GNOME Shell's next login: a missing one is installed and
@@ -54,7 +50,7 @@ pub(super) async fn prepare_for_next_login() -> eyre::Result<()> {
     if !installed {
         write_files()?;
         enable().await?;
-        tracing::info!("installed the GNOME Shell extension; it draws from the next login on");
+        tracing::info!("installed the GNOME Shell extension for the next login");
     } else if !is_current()? {
         write_files()?;
     }

@@ -27,7 +27,7 @@ const OLDEST_DRAWING_VERSION: u32 = 2;
 pub enum Unavailable {
     /// GNOME Shell does not run it now: it was installed after the login, or it is disabled.
     NotRunning,
-    /// The extension does not support this version of GNOME, so GNOME Shell never loads it.
+    /// The extension does not support this version of GNOME.
     Unsupported { gnome: String },
     /// GNOME Shell runs a copy too old to draw until the next login loads the update.
     Outdated,
@@ -65,7 +65,7 @@ trait Overlay {
     default_path = "/org/gnome/Shell"
 )]
 trait Shell {
-    #[zbus(property)]
+    #[zbus(property(emits_changed_signal = "false"))]
     fn shell_version(&self) -> zbus::Result<String>;
 }
 
@@ -105,6 +105,8 @@ struct WindowJson {
 #[derive(Debug)]
 pub struct Extension {
     overlay: OverlayProxy<'static>,
+    /// The version of GNOME, if the extension does not support it.
+    unsupported: Option<String>,
 }
 
 impl Extension {
@@ -125,6 +127,10 @@ impl Extension {
         if let Err(err) = install::prepare_for_next_login().await {
             tracing::warn!(?err, "failed to install the GNOME Shell extension");
         }
+        let unsupported = unsupported_version(connection)
+            .await
+            .inspect_err(|err| tracing::debug!(?err, "failed to find GNOME's version"))
+            .unwrap_or_default();
         // Without a cache every property read asks the extension, so a read tells whether it
         // runs now.
         let overlay = OverlayProxy::builder(connection)
@@ -163,7 +169,10 @@ impl Extension {
                 }
             }
         });
-        Ok(Self { overlay })
+        Ok(Self {
+            overlay,
+            unsupported,
+        })
     }
 
     /// Whether GNOME Shell runs the extension now in a protocol version that can draw a take.
@@ -183,23 +192,14 @@ impl Extension {
             }
             Err(err) => {
                 tracing::debug!(?err, "the GNOME Shell extension is not running");
-                Err(self.why_not_running().await.unwrap_or_else(|err| {
-                    tracing::debug!(?err, "failed to find GNOME's version");
-                    Unavailable::NotRunning
-                }))
+                Err(match &self.unsupported {
+                    Some(gnome) => Unavailable::Unsupported {
+                        gnome: gnome.clone(),
+                    },
+                    None => Unavailable::NotRunning,
+                })
             }
         }
-    }
-
-    /// Why GNOME Shell does not run the extension.
-    async fn why_not_running(&self) -> eyre::Result<Unavailable> {
-        let shell = ShellProxy::new(self.overlay.inner().connection()).await?;
-        let gnome = shell.shell_version().await?;
-        Ok(if install::supports(&gnome)? {
-            Unavailable::NotRunning
-        } else {
-            Unavailable::Unsupported { gnome }
-        })
     }
 
     /// Shows the overlay, and the recording pill at the bottom of `recorded`, in stage
@@ -284,6 +284,12 @@ impl Extension {
         let WindowJson { frame, title } = serde_json::from_str(&json)?;
         Ok(Some(WindowInfo { frame, title }))
     }
+}
+
+/// The version of GNOME, if the extension does not support it.
+async fn unsupported_version(connection: &zbus::Connection) -> eyre::Result<Option<String>> {
+    let gnome = ShellProxy::new(connection).await?.shell_version().await?;
+    Ok((!install::supports(&gnome)?).then_some(gnome))
 }
 
 fn parse_drawing(json: &str) -> eyre::Result<FinishedDrawing> {
