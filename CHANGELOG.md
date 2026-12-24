@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **On KDE Plasma, recordings start.** They failed with "Element failed to change its state".
 - **The Linux binary also runs on Ubuntu 22.04, Debian 12 and other systems with glibc 2.35 or newer.** It needed glibc 2.39.
 - **Under Wayland, a recording that starts on a busy machine no longer shows only a few pictures a second for its whole length.**
 - **Under Wayland, a rare deadlock no longer freezes a recording and keeps it from stopping.**

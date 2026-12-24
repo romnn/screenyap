@@ -93,9 +93,11 @@ pub(super) fn shut_down(pipeline: &gst::Pipeline) {
 /// It copies each frame, so that no other thread holds one of PipeWire's buffers.
 /// Without the copy, whichever thread drops a frame last gives its buffer back, which can deadlock
 /// with the source and leave a take that neither goes on nor ends.
+/// So one buffer is enough, and the source asks for no more: it wants eight unless told otherwise,
+/// and KWin, which offers at most four, would not start.
 pub(super) fn screen_source(fd: i32, node: u32) -> String {
     format!(
-        "pipewiresrc name=src fd={fd} path={node} do-timestamp=true always-copy=true \
+        "pipewiresrc name=src fd={fd} path={node} do-timestamp=true always-copy=true min-buffers=1 \
          keepalive-time={KEEPALIVE_MS}"
     )
 }
