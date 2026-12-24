@@ -24,6 +24,7 @@ mod portal;
 mod x11;
 
 use std::os::fd::AsRawFd as _;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -204,7 +205,10 @@ impl Capture {
                         "the capture failed to start; trying the next encoder"
                     );
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    remove_empty_video(&request.video);
+                    return Err(err);
+                }
             }
         }
         eyre::bail!("no video encoder is installed")
@@ -386,6 +390,16 @@ impl Capture {
     }
 }
 
+/// Removes the file of a capture that did not start, which GStreamer creates before it can fail;
+/// it holds no frame.
+fn remove_empty_video(video: &Path) {
+    match std::fs::remove_file(video) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => tracing::warn!(?err, "failed to remove the video of a failed capture"),
+    }
+}
+
 /// Places the requested `region` on the shared monitor; a recording covers one monitor.
 fn place(
     stream: &portal::PortalStream,
@@ -408,4 +422,32 @@ fn place(
         None => monitor,
     };
     Ok(Placement { monitor, region })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A capture whose screen ends before its first frame does not start, with any encoder, and
+    /// leaves no file behind.
+    #[tokio::test]
+    async fn a_failed_start_leaves_no_video() -> eyre::Result<()> {
+        gst::init()?;
+        let folder = tempfile::tempdir()?;
+        let request = CaptureRequest {
+            video: folder.path().join("recording.mp4"),
+            region: None,
+        };
+        let area = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 2.0,
+            height: 2.0,
+        };
+        let source = "videotestsrc name=src num-buffers=0";
+        let started = Capture::launch(source, &request, area, area, None).await;
+        assert!(started.is_err());
+        assert!(!request.video.exists());
+        Ok(())
+    }
 }
