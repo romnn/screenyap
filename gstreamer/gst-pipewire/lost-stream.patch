@@ -1,0 +1,16 @@
+A stream that is gone ends, so what was recorded is saved.
+
+The plugin told GStreamer that it was being stopped, which put the source to sleep without an end, and the end that a stop sends reaches only a source that is awake.
+A recording whose screen went away therefore never finished.
+
+--- a/gst/gstpipewiresrc.c
++++ b/gst/gstpipewiresrc.c
+@@ -1189,7 +1189,7 @@
+       goto streaming_error;
+ 
+     if (state == PW_STREAM_STATE_UNCONNECTED)
+-      goto streaming_stopped;
++      goto streaming_eos;
+ 
+     if ((caps = pwsrc->caps) != NULL) {
+       pwsrc->caps = NULL;
