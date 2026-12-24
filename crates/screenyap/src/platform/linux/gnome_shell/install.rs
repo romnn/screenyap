@@ -8,9 +8,11 @@ use gstreamer::glib::{self, prelude::ToVariant as _};
 /// The extension's identity, which names its directory and its entry in GNOME's settings.
 const EXTENSION_UUID: &str = "screenyap@romnn.github.io";
 
+const METADATA: &str = include_str!("extension/metadata.json");
+
 /// The extension's files, embedded so the binary installs exactly the version it drives.
 const EXTENSION_FILES: &[(&str, &str)] = &[
-    ("metadata.json", include_str!("extension/metadata.json")),
+    ("metadata.json", METADATA),
     ("extension.js", include_str!("extension/extension.js")),
     ("service.js", include_str!("extension/service.js")),
     ("overlay.js", include_str!("extension/overlay.js")),
@@ -27,6 +29,20 @@ fn extension_dir() -> eyre::Result<PathBuf> {
         .join(EXTENSION_UUID))
 }
 
+/// Whether the extension supports this version of GNOME, such as `46.0`.
+pub(super) fn supports(gnome: &str) -> eyre::Result<bool> {
+    #[derive(serde::Deserialize)]
+    struct Metadata {
+        /// Major versions of GNOME.
+        #[serde(rename = "shell-version")]
+        supported: Vec<String>,
+    }
+
+    let Metadata { supported } = serde_json::from_str(METADATA)?;
+    let major = gnome.split('.').next().unwrap_or(gnome);
+    Ok(supported.iter().any(|version| version == major))
+}
+
 /// Gets the extension ready for GNOME Shell's next login: a missing one is installed and
 /// enabled, and an outdated one is updated, while one the user disabled stays disabled.
 pub(super) async fn prepare_for_next_login() -> eyre::Result<()> {
@@ -34,7 +50,7 @@ pub(super) async fn prepare_for_next_login() -> eyre::Result<()> {
     if !installed {
         write_files()?;
         enable().await?;
-        tracing::info!("installed the GNOME Shell extension; it draws from the next login on");
+        tracing::info!("installed the GNOME Shell extension for the next login");
     } else if !is_current()? {
         write_files()?;
     }
@@ -105,6 +121,13 @@ fn with_extension_enabled(current: &str) -> eyre::Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_metadata_names_the_supported_versions_of_gnome() -> eyre::Result<()> {
+        assert!(supports("46.0")?);
+        assert!(!supports("42.9")?);
+        Ok(())
+    }
 
     #[test]
     fn adds_the_extension_to_gsettings_lists() -> eyre::Result<()> {
