@@ -42,7 +42,7 @@ COPY gst-pipewire gstreamer/subprojects/gst-pipewire
 # system's headers of libpipewire: with newer ones it would read fields that library does not write.
 RUN cd gstreamer/subprojects/gst-pipewire && mkdir src \
     && cp -r /src/pipewire/src/gst /src/pipewire/spa/include/spa src \
-    && cat frame-times.patch lock-order.patch | patch -d src -p1
+    && patch -d src -p1 < frame-times.patch && patch -d src -p1 < lock-order.patch
 
 # GStreamer links to this library wherever it finds it, for Solaris, and then nothing links to
 # GStreamer on newer systems, whose compilers come without it.

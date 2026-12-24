@@ -18,7 +18,7 @@ So it did not start on Ubuntu 22.04 or Debian 12, and a newer runner would have 
   Reading a field they lack fails to compile, since PipeWire's plugin is compiled with their headers; with newer ones it took a frame's time from beyond the end of the older library's struct.
 - PipeWire's GStreamer plugin is that of 1.0.3, the newest that Ubuntu 22.04's `libpipewire` 0.3.48 can run.
   It carries two patches.
-  One is PipeWire's own later fix of a deadlock, which left a recording standing still without an end.
+  One removes a deadlock, which PipeWire fixed later in another way and which left a recording standing still without an end.
   The other gives every frame its time as it arrives.
   The plugin used the compositor's times and had GStreamer hold each frame back by the delay of the first one, so a busy start slowed the whole recording, and one under GNOME 42, whose frames have no time, stood still after its first frame.
 

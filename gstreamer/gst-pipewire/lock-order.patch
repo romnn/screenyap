@@ -1,45 +1,57 @@
-Giving a frame back takes the loop's lock before the pool's, as everything else does.
+The source lets go of its last frame only after it has released the loop's lock.
 
-In the other order it met the source replacing its last frame, each held the lock the other needed, and
-the recording stood still without an end.
-This is PipeWire's own fix, 765e628cb2ad2153cf6adc581262da7abd0d9213.
+Giving a frame back takes the pool's lock and then the loop's.
+Under the loop's lock, that met another thread giving a frame back: each held the lock the other needed,
+and the recording stood still without an end.
 
 --- a/gst/gstpipewiresrc.c
 +++ b/gst/gstpipewiresrc.c
-@@ -457,22 +457,17 @@
+@@ -1165,7 +1165,7 @@
+ {
+   GstPipeWireSrc *pwsrc;
+   const char *error = NULL;
+-  GstBuffer *buf;
++  GstBuffer *buf, *replaced = NULL;
+   gboolean update_time = FALSE, timeout = FALSE;
+   GstCaps *caps = NULL;
  
-   data = gst_pipewire_pool_get_data (GST_BUFFER_CAST(obj));
- 
--  GST_OBJECT_LOCK (data->pool);
--  if (!obj->dispose) {
--    GST_OBJECT_UNLOCK (data->pool);
--    return TRUE;
--  }
--
--  GST_BUFFER_FLAGS (obj) = data->flags;
-   src = data->owner;
- 
-   pw_thread_loop_lock (src->core->loop);
-   if (!obj->dispose) {
-     pw_thread_loop_unlock (src->core->loop);
--    GST_OBJECT_UNLOCK (data->pool);
-     return TRUE;
+@@ -1222,8 +1222,10 @@
+       buf = dequeue_buffer (pwsrc);
+       GST_LOG_OBJECT (pwsrc, "popped buffer %p", buf);
+       if (buf != NULL) {
+-        if (pwsrc->resend_last || pwsrc->keepalive_time > 0)
+-          gst_buffer_replace (&pwsrc->last_buffer, buf);
++        if (pwsrc->resend_last || pwsrc->keepalive_time > 0) {
++          replaced = pwsrc->last_buffer;
++          pwsrc->last_buffer = gst_buffer_ref (buf);
++        }
+         break;
+       }
+     }
+@@ -1239,6 +1241,7 @@
+     }
    }
+   pw_thread_loop_unlock (pwsrc->core->loop);
++  gst_clear_buffer (&replaced);
  
-+  GST_OBJECT_LOCK (data->pool);
-+  GST_BUFFER_FLAGS (obj) = data->flags;
-+
-   gst_mini_object_ref (obj);
+   *buffer = buf;
  
-   data->queued = TRUE;
-@@ -482,9 +477,8 @@
-   else
-     GST_LOG_OBJECT (src, "recycle buffer %p", obj);
+@@ -1282,14 +1285,17 @@
+ gst_pipewire_src_stop (GstBaseSrc * basesrc)
+ {
+   GstPipeWireSrc *pwsrc;
++  GstBuffer *last;
  
--  pw_thread_loop_unlock (src->core->loop);
--
-   GST_OBJECT_UNLOCK (data->pool);
-+  pw_thread_loop_unlock (src->core->loop);
+   pwsrc = GST_PIPEWIRE_SRC (basesrc);
  
-   return FALSE;
+   pw_thread_loop_lock (pwsrc->core->loop);
+   pwsrc->eos = false;
+-  gst_buffer_replace (&pwsrc->last_buffer, NULL);
++  last = pwsrc->last_buffer;
++  pwsrc->last_buffer = NULL;
+   gst_caps_replace(&pwsrc->caps, NULL);
+   pw_thread_loop_unlock (pwsrc->core->loop);
++  gst_clear_buffer (&last);
+ 
+   return TRUE;
  }
