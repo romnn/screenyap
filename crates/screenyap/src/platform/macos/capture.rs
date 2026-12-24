@@ -198,6 +198,9 @@ impl Capture {
                         _ => Err(eyre::eyre!("the capture stopped")),
                     }
                 }
+                () = request.cancellation.requested() => {
+                    Err(eyre::eyre!("the start was taken back"))
+                }
             }
         })
         .await;

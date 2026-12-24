@@ -13,6 +13,7 @@ mod drawing;
 mod geometry;
 mod keys;
 mod platform;
+mod quit;
 mod recording;
 mod transcribe;
 mod video;

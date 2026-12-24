@@ -16,8 +16,8 @@ use tokio::sync::{oneshot, watch};
 
 use super::crop::{CropPlan, PixelSize};
 use crate::geometry::Rect;
-use crate::platform::FRAMES_PER_SECOND;
 use crate::platform::timing::Timing;
+use crate::platform::{Cancellation, FRAMES_PER_SECOND};
 use crate::video::{Frame, VideoMapping};
 
 /// How long the screen source may go without a new frame before it repeats the last one.
@@ -728,24 +728,28 @@ fn frame_from_sample(sample: &gst::Sample, timing: &Timing) -> Option<Frame> {
 ///
 /// # Errors
 ///
-/// Returns an error when the capture ended before that frame or it did not come in time; another
-/// encoder may then write the same file.
+/// Returns an error when the capture ended or was taken back before that frame, or the frame did
+/// not come in time; another encoder may then write the same file.
 pub(super) async fn wait_for_start(
     mapping: oneshot::Receiver<VideoMapping>,
     timing: &Timing,
     progress: &watch::Sender<Progress>,
+    cancellation: &Cancellation,
 ) -> eyre::Result<VideoMapping> {
     let mut changes = progress.subscribe();
-    let decided = changes.wait_for(|now| !matches!(now, Progress::Starting));
-    if tokio::time::timeout(START_TIMEOUT, decided).await.is_err() {
-        let missing = if timing.video_started() {
+    let failure = tokio::select! {
+        _ = changes.wait_for(|now| !matches!(now, Progress::Starting)) => None,
+        () = tokio::time::sleep(START_TIMEOUT) => Some(if timing.video_started() {
             "the microphone delivered no audio"
         } else {
             "the screen capture delivered no frame"
-        };
+        }),
+        () = cancellation.requested() => Some("it was taken back"),
+    };
+    if let Some(failure) = failure {
         // The frame may still come first.
         progress.send_if_modified(|now| {
-            matches!(now, Progress::Starting) && now.end(Some(missing.to_owned()))
+            matches!(now, Progress::Starting) && now.end(Some(failure.to_owned()))
         });
     }
     if let Progress::Rejected(reason) = &*progress.borrow() {
@@ -1131,7 +1135,8 @@ mod tests {
                 changes
                     .wait_for(|now| !matches!(now, Progress::Starting | Progress::Running))
                     .await?;
-                let started = wait_for_start(mapping, &timing, &progress).await;
+                let (_kept, cancellation) = Cancellation::new();
+                let started = wait_for_start(mapping, &timing, &progress, &cancellation).await;
                 assert_eq!(started.is_ok(), buffers > 0, "{started:?}");
                 if started.is_err() {
                     pipeline.set_state(gst::State::Null)?;
@@ -1170,6 +1175,28 @@ mod tests {
                 assert_eq!(played, [Duration::ZERO], "{part} after {buffers}");
             }
         }
+        Ok(())
+    }
+
+    /// A start that is taken back ends at once, while its capture still waits for a first frame.
+    #[tokio::test]
+    async fn a_start_taken_back_does_not_wait_for_a_frame() -> eyre::Result<()> {
+        gst::init()?;
+        let folder = tempfile::tempdir()?;
+        let timing = Arc::new(Timing::new());
+        // It never plays, so no frame ever comes.
+        let pipeline = test_capture(&folder.path().join("none.mp4"), &timing)?;
+        let progress = watch_progress(&pipeline)?;
+        let (cancel, cancellation) = Cancellation::new();
+        let (_size, mapping) = oneshot::channel();
+        cancel.send_replace(true);
+        let started = tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_start(mapping, &timing, &progress, &cancellation),
+        )
+        .await?;
+        assert!(started.is_err());
+        assert!(matches!(*progress.borrow(), Progress::Rejected(_)));
         Ok(())
     }
 

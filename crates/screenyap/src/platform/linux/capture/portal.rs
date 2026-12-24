@@ -11,6 +11,7 @@ use ashpd::desktop::{CreateSessionOptions, PersistMode};
 use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
 
 use crate::geometry::Rect;
+use crate::platform::Cancellation;
 
 /// The portal session and the PipeWire connection it opened, kept until the video is final.
 #[derive(Debug)]
@@ -48,8 +49,11 @@ fn restore_token_path() -> Option<PathBuf> {
 /// again without a dialog, if the portal still allows it.
 ///
 /// Every failure after the session exists closes it, so no failed start leaves a screen cast
-/// running.
-pub(super) async fn open_portal_stream(restore: bool) -> eyre::Result<PortalStream> {
+/// running, and no start that is taken back leaves the portal's dialog open.
+pub(super) async fn open_portal_stream(
+    restore: bool,
+    cancellation: &Cancellation,
+) -> eyre::Result<PortalStream> {
     let token_path = restore_token_path();
     let token = token_path
         .as_ref()
@@ -65,7 +69,11 @@ pub(super) async fn open_portal_stream(restore: bool) -> eyre::Result<PortalStre
         .create_session(CreateSessionOptions::default())
         .await
         .wrap_err("failed to open a screen cast session")?;
-    match share(&portal, &session, token.as_deref(), token_path.as_deref()).await {
+    let shared = tokio::select! {
+        shared = share(&portal, &session, token.as_deref(), token_path.as_deref()) => shared,
+        () = cancellation.requested() => Err(eyre::eyre!("the start was taken back")),
+    };
+    match shared {
         Ok(Shared {
             node,
             monitor,

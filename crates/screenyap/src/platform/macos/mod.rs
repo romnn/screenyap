@@ -30,7 +30,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::drawing::FinishedDrawing;
 use crate::geometry::Point;
 use crate::keys::KeyTracker;
-use crate::platform::{CaptureRequest, DesktopEvents, TakeId, WindowInfo};
+use crate::platform::{Cancellation, CaptureRequest, DesktopEvents, TakeId, WindowInfo};
 use input::Routing;
 
 /// The desktop session screenyap runs in.
@@ -181,7 +181,10 @@ impl Desktop {
     /// # Errors
     ///
     /// Returns an error when AppKit's loop has stopped.
-    pub async fn window_to_record(&self) -> eyre::Result<Option<WindowInfo>> {
+    pub async fn window_to_record(
+        &self,
+        cancellation: &Cancellation,
+    ) -> eyre::Result<Option<WindowInfo>> {
         let focused = tokio::task::spawn_blocking(|| {
             window::frontmost_app().and_then(window::focused_window)
         })
@@ -203,7 +206,13 @@ impl Desktop {
         })
         .await?;
         eyre::ensure!(shown, "the area selection could not be shown");
-        let area = area.await.ok().flatten();
+        let area = tokio::select! {
+            area = area => area.ok().flatten(),
+            () = cancellation.requested() => {
+                self.routing.lock().cancel_selection();
+                None
+            }
+        };
         Ok(area.map(|frame| WindowInfo { frame, title: None }))
     }
 

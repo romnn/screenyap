@@ -84,6 +84,15 @@ impl Routing {
     pub fn select(&mut self, display: Rect) {
         self.selecting = Some(display);
     }
+
+    /// Ends an area selection, whose drag in progress the apps never see the end of.
+    pub fn cancel_selection(&mut self) {
+        self.selecting = None;
+        if self.left == Some(Owner::Selection) {
+            self.left = Some(Owner::Taken);
+        }
+        paint(Pointer::CancelSelection);
+    }
 }
 
 /// What the tap's callback needs, owned by the tap's thread.
@@ -443,11 +452,7 @@ impl Tap {
             .selecting
             .is_some_and(|display| display.contains(at))
         {
-            routing.selecting = None;
-            if routing.left == Some(Owner::Selection) {
-                routing.left = Some(Owner::Taken);
-            }
-            paint(Pointer::CancelSelection);
+            routing.cancel_selection();
         } else if routing.tool.is_some()
             && routing.armed.is_some_and(|display| display.contains(at))
         {

@@ -312,6 +312,11 @@ impl State {
                     to: Point { x: 0.0, y: 0.0 },
                 };
             }
+            Command::CancelSelection => {
+                if matches!(self.mode, Mode::Selecting { .. }) {
+                    self.finish_selection(None)?;
+                }
+            }
             Command::Copy { text, owned } => {
                 self.clipboard = Some(text.into_bytes());
                 let clipboard = self.setup.atoms.clipboard;
