@@ -65,7 +65,7 @@ trait Overlay {
     default_path = "/org/gnome/Shell"
 )]
 trait Shell {
-    #[zbus(property(emits_changed_signal = "false"))]
+    #[zbus(property)]
     fn shell_version(&self) -> zbus::Result<String>;
 }
 
@@ -288,7 +288,11 @@ impl Extension {
 
 /// The version of GNOME, if the extension does not support it.
 async fn unsupported_version(connection: &zbus::Connection) -> eyre::Result<Option<String>> {
-    let gnome = ShellProxy::new(connection).await?.shell_version().await?;
+    let shell = ShellProxy::builder(connection)
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await?;
+    let gnome = shell.shell_version().await?;
     Ok((!install::supports(&gnome)?).then_some(gnome))
 }
 
