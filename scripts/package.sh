@@ -23,16 +23,12 @@ export GGML_NATIVE=OFF
 build=(build --release --locked --package screenyap --target-dir target/dist)
 if [ "$os" = linux ]; then
 	image=$(docker build --quiet --target screenyap gstreamer)
-	# The crates already downloaded, without the machine's Cargo settings.
-	crates="${CARGO_HOME:-$HOME/.cargo}"
-	mkdir -p "$crates/registry" "$crates/git"
 	# Compiled on the oldest system it supports, then started there with that system's libraries.
 	# Cargo runs as the checkout's owner, which is root in a container of rootless Docker.
+	# It has a home of its own, since the machine's settings can name programs the image lacks.
 	docker run --rm --volume "$PWD:$PWD" --workdir "$PWD" \
 		--volume "$(rustc --print sysroot):/rust:ro" --env PATH=/rust/bin:/usr/bin:/bin \
-		--tmpfs /cargo:mode=1777 --env CARGO_HOME=/cargo \
-		--volume "$crates/registry:/cargo/registry" --volume "$crates/git:/cargo/git" \
-		--env GGML_NATIVE "$image" sh -ec '
+		--env HOME="$PWD/target/dist" --env GGML_NATIVE "$image" sh -ec '
 			setpriv --reuid "$(stat -c %u .)" --regid "$(stat -c %g .)" --clear-groups cargo "$@"
 			target/dist/release/screenyap --version
 		' sh "${build[@]}"

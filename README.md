@@ -67,7 +67,7 @@ brew install --cask romnn/tap/screenyap
 cargo install --locked --git https://github.com/romnn/screenyap screenyap
 ```
 
-On Linux it needs Ubuntu 22.04 or newer, Debian 12 or newer, or another system with glibc 2.35, and the client libraries of PulseAudio and PipeWire, which desktops come with (`libpulse0` and `libpipewire-0.3-0` on Ubuntu 22.04).
+On Linux it needs Ubuntu 22.04 or newer, Debian 12 or newer, or another system with glibc 2.35 and libstdc++ 12, and the client libraries of PulseAudio and PipeWire, which desktops come with (`libpulse0` and `libpipewire-0.3-0` on Ubuntu 22.04).
 On x86-64 it needs a CPU with AVX2.
 Everything else it records with is in the binary.
 

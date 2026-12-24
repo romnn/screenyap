@@ -17,12 +17,14 @@ So it did not start on Ubuntu 22.04 or Debian 12, and a newer runner would have 
   Calling a function its versions lack fails the link, since the stand-ins have only theirs.
   Reading a field they lack fails to compile, since PipeWire's plugin is compiled with their headers; with newer ones it took a frame's time from beyond the end of the older library's struct.
 - PipeWire's GStreamer plugin is that of 1.0.3, the newest that Ubuntu 22.04's `libpipewire` 0.3.48 can run.
-  It carries one patch, which gives every frame its time as it arrives.
+  It carries two patches.
+  One is PipeWire's own later fix of a deadlock, which left a recording standing still without an end.
+  The other gives every frame its time as it arrives.
   The plugin used the compositor's times and had GStreamer hold each frame back by the delay of the first one, so a busy start slowed the whole recording, and one under GNOME 42, whose frames have no time, stood still after its first frame.
 
 ## Consequences
 
-The binary runs with glibc 2.35, so on Ubuntu 22.04, Debian 12 and anything newer.
+The binary runs with glibc 2.35 and libstdc++ 12, so on Ubuntu 22.04, Debian 12 and anything newer.
 Raising that floor is a change of one line, and of the README and the cask that name it.
 Packaging on Linux needs Docker, and takes a minute longer in CI, which installs the compilers into the image anew.
 A build with Cargo alone still works, and runs on systems as new as the one it was built on.
