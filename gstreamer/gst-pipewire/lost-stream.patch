@@ -1,0 +1,15 @@
+A stream that is gone ends, so the recording ends too and is saved.
+
+`GST_FLOW_FLUSHING` paused the source without an end of stream, and an end sent to a paused source never leaves it.
+
+--- a/gst/gstpipewiresrc.c
++++ b/gst/gstpipewiresrc.c
+@@ -1189,7 +1189,7 @@
+       goto streaming_error;
+ 
+     if (state == PW_STREAM_STATE_UNCONNECTED)
+-      goto streaming_stopped;
++      goto streaming_eos;
+ 
+     if ((caps = pwsrc->caps) != NULL) {
+       pwsrc->caps = NULL;
