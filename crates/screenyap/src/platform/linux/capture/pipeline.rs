@@ -89,9 +89,14 @@ pub(super) fn shut_down(pipeline: &gst::Pipeline) {
 }
 
 /// The screen source reading PipeWire node `node` through the portal's connection `fd`.
+///
+/// It copies each frame, so that no other thread holds one of PipeWire's buffers.
+/// Without the copy, whichever thread drops a frame last gives its buffer back, which can deadlock
+/// with the source and leave a take that neither goes on nor ends.
 pub(super) fn screen_source(fd: i32, node: u32) -> String {
     format!(
-        "pipewiresrc name=src fd={fd} path={node} do-timestamp=true keepalive-time={KEEPALIVE_MS}"
+        "pipewiresrc name=src fd={fd} path={node} do-timestamp=true always-copy=true \
+         keepalive-time={KEEPALIVE_MS}"
     )
 }
 
