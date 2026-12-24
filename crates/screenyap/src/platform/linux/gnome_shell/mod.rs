@@ -23,10 +23,12 @@ use crate::platform::{TakeId, WindowInfo};
 const OLDEST_DRAWING_VERSION: u32 = 2;
 
 /// Why the extension cannot draw a take.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub enum Unavailable {
     /// GNOME Shell does not run it now: it was installed after the login, or it is disabled.
     NotRunning,
+    /// The extension does not support this version of GNOME, so GNOME Shell never loads it.
+    Unsupported { gnome: String },
     /// GNOME Shell runs a copy too old to draw until the next login loads the update.
     Outdated,
 }
@@ -55,6 +57,16 @@ trait Overlay {
 
     #[zbus(signal)]
     fn stop_requested(&self, take: u64) -> zbus::Result<()>;
+}
+
+#[zbus::proxy(
+    interface = "org.gnome.Shell",
+    default_service = "org.gnome.Shell",
+    default_path = "/org/gnome/Shell"
+)]
+trait Shell {
+    #[zbus(property)]
+    fn shell_version(&self) -> zbus::Result<String>;
 }
 
 /// What the extension calls `tool`.
@@ -171,9 +183,23 @@ impl Extension {
             }
             Err(err) => {
                 tracing::debug!(?err, "the GNOME Shell extension is not running");
-                Err(Unavailable::NotRunning)
+                Err(self.why_not_running().await.unwrap_or_else(|err| {
+                    tracing::debug!(?err, "failed to find GNOME's version");
+                    Unavailable::NotRunning
+                }))
             }
         }
+    }
+
+    /// Why GNOME Shell does not run the extension.
+    async fn why_not_running(&self) -> eyre::Result<Unavailable> {
+        let shell = ShellProxy::new(self.overlay.inner().connection()).await?;
+        let gnome = shell.shell_version().await?;
+        Ok(if install::supports(&gnome)? {
+            Unavailable::NotRunning
+        } else {
+            Unavailable::Unsupported { gnome }
+        })
     }
 
     /// Shows the overlay, and the recording pill at the bottom of `recorded`, in stage

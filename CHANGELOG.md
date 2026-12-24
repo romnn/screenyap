@@ -6,6 +6,7 @@
 - **Under Wayland, a recording that starts on a busy machine no longer shows only a few pictures a second for its whole length.**
 - **Under Wayland, a rare deadlock no longer freezes a recording and keeps it from stopping.**
 - **In X11 sessions, a recording logs clicks, as on macOS.** Each press of a mouse button that reaches an app is a moment in `recording.arec` with its time and place; Wayland sessions still log none.
+- **On GNOME versions before 46, screenyap says that its extension does not support them, instead of asking to log out and back in.**
 - **On Linux, a recording whose video encoder fails keeps everything recorded until then, even when that is less than a second.** It says what failed.
 
 ## v0.3.0

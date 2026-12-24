@@ -434,17 +434,21 @@ impl Desktop {
     async fn tell_no_extension(&self, why: gnome_shell::Unavailable) {
         let (summary, fix) = match why {
             gnome_shell::Unavailable::NotRunning => (
-                "screenyap's GNOME Shell extension is not running",
+                "screenyap's GNOME Shell extension is not running".to_owned(),
                 "Log out and back in, or turn it on in Extensions.",
             ),
+            gnome_shell::Unavailable::Unsupported { gnome } => (
+                format!("screenyap's GNOME Shell extension does not support GNOME {gnome}"),
+                "Log in to an X11 session, if there is one, to draw over every window.",
+            ),
             gnome_shell::Unavailable::Outdated => (
-                "screenyap's GNOME Shell extension is outdated",
+                "screenyap's GNOME Shell extension is outdated".to_owned(),
                 "Log out and back in to load its update.",
             ),
         };
         tracing::warn!(
-            ?why,
-            "this take draws through XWayland, which cannot draw over Wayland windows; {fix}"
+            "{summary}, so this take draws through XWayland, which cannot draw over Wayland \
+             windows; {fix}"
         );
         if self.told_no_extension.load(Ordering::Acquire) {
             return;
@@ -453,7 +457,7 @@ impl Desktop {
             "Drawing works only over X11 windows, not over Wayland ones such as most browsers. \
              {fix}"
         );
-        match self.notify(summary, &body, None).await {
+        match self.notify(&summary, &body, None).await {
             Ok(()) => self.told_no_extension.store(true, Ordering::Release),
             Err(err) => tracing::debug!(?err, "failed to say that the extension does not draw"),
         }
