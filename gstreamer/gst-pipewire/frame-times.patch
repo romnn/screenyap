@@ -1,0 +1,47 @@
+Every frame, new or repeated, gets its time as it arrives, which `do-timestamp` asks GStreamer for.
+
+The plugin gave frames the compositor's time, or the clock's for a repeated one, and GStreamer held each
+back until that time plus the delay of the first.
+A first frame that was late on a busy machine slowed the whole recording down, and under GNOME 42, whose
+frames have no time, the first repeated one was held back for as long as the machine had been running.
+
+--- a/gst/gstpipewiresrc.c
++++ b/gst/gstpipewiresrc.c
+@@ -580,11 +580,6 @@
+   if (h) {
+     GST_LOG_OBJECT (pwsrc, "pts %" G_GUINT64_FORMAT ", dts_offset %" G_GUINT64_FORMAT, h->pts, h->dts_offset);
+ 
+-    if (GST_CLOCK_TIME_IS_VALID (h->pts)) {
+-      GST_BUFFER_PTS (buf) = h->pts;
+-      if (GST_BUFFER_PTS (buf) + h->dts_offset > 0)
+-        GST_BUFFER_DTS (buf) = GST_BUFFER_PTS (buf) + h->dts_offset;
+-    }
+     GST_BUFFER_OFFSET (buf) = h->seq;
+   }
+   crop = data->crop;
+@@ -1248,22 +1243,9 @@
+   *buffer = buf;
+ 
+   if (update_time) {
+-    GstClock *clock;
+-    GstClockTime pts, dts;
+-
+-    clock = gst_element_get_clock (GST_ELEMENT_CAST (pwsrc));
+-    if (clock != NULL) {
+-      pts = dts = gst_clock_get_time (clock);
+-      gst_object_unref (clock);
+-    } else {
+-      pts = dts = GST_CLOCK_TIME_NONE;
+-    }
+-
+-    GST_BUFFER_PTS (*buffer) = pts;
+-    GST_BUFFER_DTS (*buffer) = dts;
+-
+-    GST_LOG_OBJECT (pwsrc, "Sending keepalive buffer pts/dts: %" GST_TIME_FORMAT
+-      " (%" G_GUINT64_FORMAT ")", GST_TIME_ARGS (pts), pts);
++    *buffer = gst_buffer_make_writable (*buffer);
++    GST_BUFFER_PTS (*buffer) = GST_CLOCK_TIME_NONE;
++    GST_BUFFER_DTS (*buffer) = GST_CLOCK_TIME_NONE;
+   }
+ 
+   return GST_FLOW_OK;

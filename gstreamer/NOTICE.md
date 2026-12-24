@@ -15,5 +15,5 @@ You may change any of it and build the binary again, in the unpacked source:
 
 ```bash
 docker build --build-context sources=gstreamer/sources --output type=local,dest=target/gstreamer gstreamer
-cargo build --release
+./scripts/package.sh
 ```
