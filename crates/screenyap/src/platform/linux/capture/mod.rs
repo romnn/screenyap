@@ -390,8 +390,9 @@ impl Capture {
     }
 }
 
-/// Removes the file of a capture that did not start, which GStreamer creates before it can fail;
-/// it holds no frame.
+/// Removes the file of a capture that did not start, which GStreamer creates before it can fail.
+///
+/// A take has started once its first frame is encoded, so nothing in it was recorded.
 fn remove_empty_video(video: &Path) {
     match std::fs::remove_file(video) {
         Ok(()) => {}
@@ -428,8 +429,8 @@ fn place(
 mod tests {
     use super::*;
 
-    /// A capture whose screen ends before its first frame does not start, with any encoder, and
-    /// leaves no file behind.
+    /// A capture that does not start leaves no file behind, whatever stopped it: here the screen
+    /// ends before its first frame, or there is no sound server.
     #[tokio::test]
     async fn a_failed_start_leaves_no_video() -> eyre::Result<()> {
         gst::init()?;
