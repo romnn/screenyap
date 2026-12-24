@@ -1,6 +1,6 @@
 # 30. A failing endpoint is asked again, then the built-in engine transcribes
 
-**Status:** accepted · **Date:** 2026-12-07 · **Supersedes:** the fallback in [ADR 8](0008-transcribe-through-an-endpoint-and-fall-back-to-local-whisper-only-when-unreachable.md)
+**Status:** accepted; an attempt now goes unanswered after two minutes, since [ADR 42](0042-both-engines-hear-only-the-speech-in-slices-under-one-window.md) sends at most 28 seconds of speech in one · **Date:** 2026-12-07 · **Supersedes:** the fallback in [ADR 8](0008-transcribe-through-an-endpoint-and-fall-back-to-local-whisper-only-when-unreachable.md)
 
 ## Context
 
