@@ -1,6 +1,6 @@
 # 19. Releases are built on each platform and published by a script
 
-**Status:** accepted; its reason for staying off crates.io amended by [ADR 33](0033-the-built-in-engine-runs-whisper-cpp-itself-with-the-configured-language-and-vocabulary.md), which drops `clipy-local-stt`; amended by [ADR 48](0048-the-linux-binary-contains-its-gstreamer.md), which links GStreamer statically on Linux · **Date:** 2026-12-04
+**Status:** accepted; its reason for staying off crates.io amended by [ADR 33](0033-the-built-in-engine-runs-whisper-cpp-itself-with-the-configured-language-and-vocabulary.md), which drops `clipy-local-stt`; amended by [ADR 48](0048-the-linux-binary-contains-its-gstreamer.md), which links GStreamer statically on Linux, and by [ADR 50](0050-the-linux-binary-is-compiled-on-the-oldest-system-it-runs-on.md), which compiles the Linux binary in an older system than its runner · **Date:** 2026-12-04
 
 ## Context
 

@@ -98,8 +98,10 @@ cask "screenyap" do
   binary "screenyap"
 
   caveats <<~EOS
-    On Linux, screenyap needs Ubuntu 24.04 or newer, or another system with glibc 2.39,
-    and the client libraries of PulseAudio and PipeWire, which desktops come with.
+    On Linux, screenyap needs Ubuntu 22.04 or newer, or another system with glibc 2.35
+    and libstdc++ 12, and the client libraries of PulseAudio and PipeWire, which desktops
+    come with.
+    On Intel and AMD it needs a CPU with AVX2.
     Then run \`screenyap setup\` once.
   EOS
 end

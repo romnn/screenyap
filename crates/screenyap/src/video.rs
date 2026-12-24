@@ -219,7 +219,7 @@ impl VideoMapping {
     /// Maps a desktop point to fractions of the frame; `None` outside what the video shows.
     #[must_use]
     pub fn normalize_point(&self, point: Point) -> Option<Point> {
-        self.source.contains(point).then(|| Point {
+        self.source.contains(point).then_some(Point {
             x: (point.x - self.source.x) / self.source.width,
             y: (point.y - self.source.y) / self.source.height,
         })

@@ -1,6 +1,6 @@
 # 48. The Linux binary contains its GStreamer
 
-**Status:** accepted · **Date:** 2026-12-23 · **Supersedes:** the Linux binary's link to the system's GStreamer in [ADR 9](0009-ship-a-single-cli-binary-per-platform.md), and the runtime packages in [ADR 19](0019-releases-are-built-on-each-platform-and-published-by-a-script.md)
+**Status:** accepted; amended by [ADR 50](0050-the-linux-binary-is-compiled-on-the-oldest-system-it-runs-on.md), which builds it on the oldest system the binary runs on · **Date:** 2026-12-23 · **Supersedes:** the Linux binary's link to the system's GStreamer in [ADR 9](0009-ship-a-single-cli-binary-per-platform.md), and the runtime packages in [ADR 19](0019-releases-are-built-on-each-platform-and-published-by-a-script.md)
 
 ## Context
 

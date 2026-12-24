@@ -17,16 +17,31 @@ esac
 
 # whisper.cpp otherwise compiles for the build machine's CPU, and the binary would crash on a
 # user's CPU that lacks one of its instructions; off, it targets a fixed baseline (AVX2 on x86-64).
-# The `dist` profile keeps these builds apart, since Cargo does not track this variable.
 export GGML_NATIVE=OFF
-cargo build --profile dist --locked --package screenyap
+# These builds have a directory of their own, since Cargo tracks neither that variable nor the
+# system it runs on.
+build=(build --release --locked --package screenyap --target-dir target/dist)
+if [ "$os" = linux ]; then
+	image=$(docker build --quiet --target screenyap gstreamer)
+	# Compiled on the oldest system it supports, then started there with that system's libraries.
+	# Cargo runs as the checkout's owner, which is root in a container of rootless Docker.
+	# It has a home of its own, since the machine's settings can name programs the image lacks.
+	docker run --rm --volume "$PWD:$PWD" --workdir "$PWD" \
+		--volume "$(rustc --print sysroot):/rust:ro" --env PATH=/rust/bin:/usr/bin:/bin \
+		--env HOME="$PWD/target/dist" --env GGML_NATIVE "$image" sh -ec '
+			setpriv --reuid "$(stat -c %u .)" --regid "$(stat -c %g .)" --clear-groups cargo "$@"
+			target/dist/release/screenyap --version
+		' sh "${build[@]}"
+else
+	cargo "${build[@]}"
+fi
 
-files=(-C "$PWD/target/dist" screenyap -C "$PWD" LICENSE README.md
+files=(-C "$PWD/target/dist/release" screenyap -C "$PWD" LICENSE README.md
 	-C "$PWD/crates/screenyap/assets" LICENSE-Inter.txt)
 if [ "$os" = linux ]; then
 	files+=(-C "$PWD/gstreamer" NOTICE.md -C "$PWD/target/gstreamer" licenses)
 	# Anything else the binary loads from the system may be missing on a user's machine.
-	dynamic=$(readelf --dynamic target/dist/screenyap)
+	dynamic=$(readelf --dynamic target/dist/release/screenyap)
 	unexpected=$(sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' <<<"$dynamic" |
 		grep -vE '^(ld-linux-.*|libc|libm|libgcc_s|libstdc\+\+|libpulse|libpipewire-0\.3)\.so\.[0-9]+$' || true)
 	if [ -n "$unexpected" ]; then

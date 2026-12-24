@@ -67,7 +67,8 @@ brew install --cask romnn/tap/screenyap
 cargo install --locked --git https://github.com/romnn/screenyap screenyap
 ```
 
-On Linux it needs Ubuntu 24.04 or newer, or another system with glibc 2.39, and the client libraries of PulseAudio and PipeWire, which desktops come with (`libpulse0` and `libpipewire-0.3-0t64` on Ubuntu).
+On Linux it needs Ubuntu 22.04 or newer, Debian 12 or newer, or another system with glibc 2.35 and libstdc++ 12, and the client libraries of PulseAudio and PipeWire, which desktops come with (`libpulse0` and `libpipewire-0.3-0` on Ubuntu 22.04).
+On x86-64 it needs a CPU with AVX2.
 Everything else it records with is in the binary.
 
 It records with any GPU, encoding the video on the CPU.
@@ -91,6 +92,7 @@ cargo build --release
 It runs on:
 
 - **Linux with GNOME on Wayland**, where it is developed.
+  Before GNOME 46, as on Ubuntu 22.04 and Debian 12, drawings show only over X11 windows there.
 - **Linux X11 sessions** that run a compositing manager, which the drawings need.
 - **macOS 15 or newer**, which is written but has not run on a Mac yet.
 

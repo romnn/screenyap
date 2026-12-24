@@ -1,16 +1,27 @@
 # Builds the static GStreamer that screenyap links on Linux, with only the plugins it uses and the
 # codecs behind them, into the folder `docker build --output` names.
-FROM ubuntu:24.04 AS tools
+
+# The oldest system the Linux binary runs on: both GStreamer and screenyap are compiled here, since
+# a program needs at least the glibc it was built with.
+FROM ubuntu:22.04 AS oldest
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        bison build-essential ca-certificates flex git nasm ninja-build pkg-config python3-venv \
-        libpipewire-0.3-dev libpulse-dev \
+        build-essential ca-certificates pkg-config libpipewire-0.3-0 libpulse0
+
+# What `scripts/package.sh` compiles screenyap in, with the Rust toolchain of the machine.
+FROM oldest AS screenyap
+RUN apt-get update && apt-get install -y --no-install-recommends clang cmake
+
+FROM oldest AS tools
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        bison flex git nasm ninja-build python3-venv libpipewire-0.3-dev libpulse-dev \
     && python3 -m venv /opt/meson && /opt/meson/bin/pip install meson==1.13.1
 WORKDIR /src
 
-# GStreamer 1.28.10 and PipeWire 1.0.5.
+# GStreamer 1.28.10, and PipeWire 1.0.3, since later plugins need a newer libpipewire than the oldest
+# system has.
 FROM tools AS fetched
 ADD https://gitlab.freedesktop.org/gstreamer/gstreamer.git#fea5694389465beb0db27ded66e40c9be4e705bf gstreamer
-ADD https://gitlab.freedesktop.org/pipewire/pipewire.git#a2287be601710eea0d073261223ec34b92384c8a pipewire
+ADD https://gitlab.freedesktop.org/pipewire/pipewire.git#6ab86209f23a841de7eac6bc0c1009aceb9ffd87 pipewire
 # GStreamer names the first three by branches and tags, which can move.
 RUN cd gstreamer/subprojects \
     && sed -i 's/^revision *=.*/revision = cde7209117ec2be9da087b9e5f96d48450fdecd2/' FFmpeg.wrap \
@@ -27,8 +38,15 @@ COPY --from=fetched /src /
 FROM tools AS build
 COPY --from=sources / .
 COPY gst-pipewire gstreamer/subprojects/gst-pipewire
-RUN mkdir gstreamer/subprojects/gst-pipewire/src \
-    && cp -r pipewire/src/gst gstreamer/subprojects/gst-pipewire/src/gst
+# The plugin brings the headers of SPA, PipeWire's data formats, but is compiled with the oldest
+# system's headers of libpipewire: with newer ones it would read fields that library does not write.
+RUN cd gstreamer/subprojects/gst-pipewire && mkdir src \
+    && cp -r /src/pipewire/src/gst /src/pipewire/spa/include/spa src \
+    && patch -d src -p1 < frame-times.patch
+
+# GStreamer links to this library wherever it finds it, for Solaris, and then nothing links to
+# GStreamer on newer systems, whose compilers come without it.
+RUN rm /usr/lib/*/libnsl.so /usr/lib/*/libnsl.a
 
 # x264 makes the binary GPL.
 # Without a registry GStreamer never looks for plugins on the system, whose versions differ.
@@ -63,7 +81,8 @@ RUN ninja -C build ${JOBS:+-j $JOBS} && /opt/meson/bin/meson install -C build --
 
 # The two libraries that come from the user's system, since they have to fit the sound server and
 # PipeWire running there.
-# The binary is linked to empty stand-ins for them, so building it needs neither.
+# The binary is linked to empty stand-ins for them, so building it needs neither, and a function
+# the oldest system lacks fails the build.
 RUN for library in pulse pipewire-0.3; do \
         nm -D --defined-only "/usr/lib/$(uname -m)-linux-gnu/lib$library.so" \
             | awk '{ sub(/@.*/, "", $3) } $2 == "T" { print "void " $3 "(void) {}" } \
