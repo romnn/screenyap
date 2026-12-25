@@ -78,6 +78,8 @@ struct Overlay {
 enum Mode {
     Drawing {
         strokes: Vec<Drawn>,
+        /// Whether ink was cleared or erased since the last finished drawing.
+        ink_removed: bool,
         drag: Option<Drag>,
         drawings: mpsc::UnboundedSender<FinishedDrawing>,
     },
@@ -118,6 +120,7 @@ pub fn begin(
         display,
         Mode::Drawing {
             strokes: Vec::new(),
+            ink_removed: false,
             drag: None,
             drawings,
         },
@@ -324,7 +327,16 @@ impl Overlay {
             }
             (Mode::Drawing { .. }, Pointer::Grow { tool }) => self.grow_drag(tool, origin),
             (Mode::Drawing { .. }, Pointer::Finish { time }) => self.finish_drag(time),
-            (Mode::Drawing { strokes, drag, .. }, Pointer::Clear) => {
+            (
+                Mode::Drawing {
+                    strokes,
+                    ink_removed,
+                    drag,
+                    ..
+                },
+                Pointer::Clear,
+            ) => {
+                *ink_removed = true;
                 for drawn in strokes.drain(..).chain(match drag.take() {
                     Some(Drag::Ink(drawn)) => Some(drawn),
                     _ => None,
@@ -400,6 +412,7 @@ impl Overlay {
     fn finish_drag(&mut self, time: MonotonicTime) {
         let Mode::Drawing {
             strokes,
+            ink_removed,
             drag,
             drawings,
         } = &mut self.mode
@@ -413,19 +426,27 @@ impl Overlay {
             drawn.remove();
             return;
         }
-        if drawings.send(drawn.stroke.finish(time, SCALE)).is_err() {
+        let after_removal = std::mem::take(ink_removed);
+        let drawing = drawn.stroke.finish(time, SCALE, after_removal);
+        if drawings.send(drawing).is_err() {
             tracing::debug!("a drawing finished after the daemon stopped");
         }
         strokes.push(drawn);
     }
 
     fn erase(&mut self, from: Point, to: Point) {
-        let Mode::Drawing { strokes, .. } = &mut self.mode else {
+        let Mode::Drawing {
+            strokes,
+            ink_removed,
+            ..
+        } = &mut self.mode
+        else {
             return;
         };
         strokes.retain(|drawn| {
             let touched = drawn.stroke.touched_by(from, to, SCALE);
             if touched {
+                *ink_removed = true;
                 drawn.remove();
             }
             !touched

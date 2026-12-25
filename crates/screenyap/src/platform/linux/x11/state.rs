@@ -93,6 +93,8 @@ pub(super) struct State {
     chords: Chords,
     pub(super) mode: Mode,
     pub(super) strokes: Vec<Stroke>,
+    /// Whether ink was cleared or erased since the last finished drawing.
+    ink_removed: bool,
     pub(super) scale: f64,
     /// Where the pointer went since the last repaint.
     ///
@@ -126,6 +128,7 @@ impl State {
             chords,
             mode: Mode::Hidden,
             strokes: Vec::new(),
+            ink_removed: false,
             scale: 1.0,
             moved: Vec::new(),
             damage: Vec::new(),
@@ -537,6 +540,7 @@ impl State {
             (Mode::Drawing { drag, .. }, Some(_)) if button == SECONDARY_BUTTON => {
                 *drag = None;
                 self.strokes.clear();
+                self.ink_removed = true;
                 self.damage.clear();
                 // The window's transparent background replaces everything, without a repaint.
                 self.connection
@@ -663,7 +667,8 @@ impl State {
                 .push(stroke.bounds().grown(ink::reach(self.scale)));
             return None;
         }
-        let drawing = stroke.finish(monotonic_now(), self.scale);
+        let after_removal = std::mem::take(&mut self.ink_removed);
+        let drawing = stroke.finish(monotonic_now(), self.scale, after_removal);
         self.strokes.push(stroke);
         Some(drawing)
     }
@@ -671,10 +676,11 @@ impl State {
     /// Removes every drawing the eraser touches on its way from `from` to `to`.
     fn erase(&mut self, from: Point, to: Point) {
         let (scale, reach) = (self.scale, ink::reach(self.scale));
-        let damage = &mut self.damage;
+        let (damage, ink_removed) = (&mut self.damage, &mut self.ink_removed);
         self.strokes.retain(|stroke| {
             let touched = stroke.touched_by(from, to, scale);
             if touched {
+                *ink_removed = true;
                 damage.push(stroke.bounds().grown(reach));
             }
             !touched

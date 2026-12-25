@@ -21,6 +21,8 @@ export class Overlay {
         this._style = style;
         this._onFinished = onFinished;
         this._strokes = [];
+        // Whether ink was cleared or erased since the last finished drawing.
+        this._inkRemoved = false;
         this._tool = null;
         // What the primary button does from its press to its release, whatever the keys do: it
         // draws `stroke`, erases on from `erasingFrom`, or with neither only keeps the pointer.
@@ -212,7 +214,9 @@ export class Overlay {
                     finished_us: GLib.get_monotonic_time(),
                     bounds: stroke.bounds(),
                     samples: stroke.samples(),
+                    after_removal: this._inkRemoved,
                 });
+                this._inkRemoved = false;
             }
         }
     }
@@ -222,6 +226,7 @@ export class Overlay {
             if (!stroke.touchedBy(from, to))
                 return true;
             stroke.actor.destroy();
+            this._inkRemoved = true;
             return false;
         });
     }
@@ -230,6 +235,7 @@ export class Overlay {
         for (const stroke of this._strokes)
             stroke.actor.destroy();
         this._strokes = [];
+        this._inkRemoved = true;
     }
 }
 
