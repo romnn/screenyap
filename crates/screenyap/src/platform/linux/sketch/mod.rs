@@ -1,7 +1,8 @@
 //! What a take's overlay shows, whoever puts it on the screen: the drawings, the one in progress,
 //! the recording pill, and which areas of them have to be painted again.
 //!
-//! Coordinates are the overlay's, and `scale` is how many of its pixels make one logical pixel.
+//! Coordinates are the overlay's, and `scale` is how many of its units make one logical pixel.
+//! The X11 overlay's unit is a pixel of the screen, and the layer shell's a logical pixel.
 
 mod ink;
 mod pill;
@@ -14,7 +15,7 @@ use crate::drawing::{FinishedDrawing, Shape, Tool};
 use crate::geometry::{Point, Rect};
 pub use pill::Pill;
 
-/// An area to record dragged smaller than this many of the overlay's pixels on a side counts as a
+/// An area to record dragged smaller than this many of the overlay's units on a side counts as a
 /// click, which the selection ignores.
 pub const MIN_AREA_SIDE: f64 = 8.0;
 
@@ -48,8 +49,9 @@ impl Sketch {
         }
     }
 
-    /// Starts what `tool` does at `at`.
+    /// Starts what `tool` does at `at`, in place of a gesture whose release never came.
     pub fn press(&mut self, tool: Tool, at: Point, now: MonotonicTime) {
+        self.discard();
         let shape = match tool {
             Tool::Pen => Shape::Pen,
             Tool::Rectangle => Shape::Rectangle,
@@ -229,5 +231,40 @@ impl Sketch {
         self.drawings()
             .map(move |stroke| stroke.bounds().grown(reach))
             .chain(self.pill.as_ref().map(Pill::bounds))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn point(x: f64, y: f64) -> Point {
+        Point { x, y }
+    }
+
+    /// The release of a drag can stay away, when the screen is locked during it for one.
+    /// The next press then removes its ink, which nothing else would.
+    #[test]
+    fn a_press_removes_a_stroke_whose_release_never_came() {
+        let now = MonotonicTime::from_nanos(0);
+        let mut sketch = Sketch::new(1.0, None);
+        sketch.press(Tool::Rectangle, point(100.0, 100.0), now);
+        sketch.follow(&[point(300.0, 200.0)]);
+        sketch.take_damage();
+
+        sketch.press(Tool::Rectangle, point(500.0, 500.0), now);
+        let abandoned = Rect::spanning(point(100.0, 100.0), point(300.0, 200.0));
+        let repainted = sketch.take_damage();
+        assert!(
+            repainted
+                .iter()
+                .any(|area| area.intersect(&abandoned) == Some(abandoned)),
+            "{repainted:?}"
+        );
+        assert!(
+            sketch
+                .shown()
+                .all(|shown| shown.intersect(&abandoned).is_none())
+        );
     }
 }

@@ -40,9 +40,9 @@ const TEXT_COLOR: [u8; 4] = [242, 242, 247, 255];
 /// The pill of one recording.
 pub struct Pill {
     face: &'static Face<'static>,
-    /// The recorded area, in the overlay's pixels.
+    /// The recorded area, in the overlay's coordinates.
     recorded: Rect,
-    /// Overlay pixels per logical pixel.
+    /// The overlay's units per logical pixel.
     scale: f64,
     started: Instant,
     /// Since when the clock stands still, while the recording is cut.

@@ -103,7 +103,6 @@ impl Rect {
         })
     }
 
-    /// The center of the rectangle.
     /// Whether `point` lies in the rectangle, whose right and bottom edges lie outside it.
     #[must_use]
     pub fn contains(&self, point: Point) -> bool {
@@ -111,6 +110,7 @@ impl Rect {
             && (self.y..self.y + self.height).contains(&point.y)
     }
 
+    /// The center of the rectangle.
     #[must_use]
     pub fn center(&self) -> Point {
         Point {

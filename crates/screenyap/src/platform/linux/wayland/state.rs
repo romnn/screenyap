@@ -14,7 +14,7 @@ use smithay_client_toolkit::reexports::client::{Connection, Proxy, QueueHandle};
 use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{self, WpFractionalScaleV1};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::seat::pointer::{
-    CursorIcon, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer,
+    CursorIcon, PointerData, PointerEvent, PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer,
 };
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::WaylandSurface as _;
@@ -25,7 +25,8 @@ use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
 use tokio::sync::{mpsc, oneshot};
 
-use super::monitor::{Cover, Monitor, Picture, Shell};
+use super::Command;
+use super::monitor::{Monitor, Picture, Shell};
 use crate::drawing::{FinishedDrawing, Tool};
 use crate::geometry::{Point, Rect};
 use crate::platform::linux::clock::monotonic_now;
@@ -90,18 +91,12 @@ pub(super) struct State {
     pointer: Option<ThemedPointer>,
     /// The monitors with the overlay's surfaces, none while it is hidden.
     monitors: Vec<Monitor>,
-    /// A surface without a content or a purpose of its own, there while a tool is in use.
-    ///
-    /// Compositors look for what is under the pointer again when a surface comes or goes, and
-    /// not when one starts to take the pointer, so without it a press right after the chord, with
-    /// the pointer at rest, would go to the app.
-    /// Sway looks before a new surface has its content, so the surface that comes cannot be the
-    /// one that takes the pointer.
-    nudge: Option<Cover>,
     mode: Mode,
     /// Where the pointer has gone since the drag in progress was last taken along.
     moved: Vec<Point>,
     drawings: mpsc::UnboundedSender<FinishedDrawing>,
+    /// What the daemon asked for since the compositor's events were last handled.
+    pub(super) commands: Vec<Command>,
 }
 
 impl State {
@@ -121,10 +116,10 @@ impl State {
             shell,
             pointer: None,
             monitors: Vec::new(),
-            nudge: None,
             mode: Mode::Hidden,
             moved: Vec::new(),
             drawings,
+            commands: Vec::new(),
         }
     }
 
@@ -145,6 +140,13 @@ impl State {
             width: f64::from(width),
             height: f64::from(height),
         })
+    }
+
+    /// Buffer pixels per logical pixel on `output`, as a whole number.
+    fn scale(&self, output: &WlOutput) -> f64 {
+        self.outputs
+            .info(output)
+            .map_or(1.0, |info| f64::from(info.scale_factor))
     }
 
     /// Changes something invisible on every monitor, so the compositor has a new picture of them.
@@ -176,7 +178,6 @@ impl State {
     /// Removes the overlay and forgets every drawing.
     pub(super) fn end(&mut self) {
         self.mode = Mode::Hidden;
-        self.nudge = None;
         self.monitors.clear();
     }
 
@@ -198,13 +199,17 @@ impl State {
             tracing::warn!("an output does not say where it is, so nothing can be drawn on it");
             return;
         };
-        let scale = self
-            .outputs
-            .info(&output)
-            .map_or(1.0, |info| f64::from(info.scale_factor));
-        let monitor = Monitor::new(&self.shell, output, bounds, scale);
+        let scale = self.scale(&output);
+        let mut monitor = Monitor::new(&self.shell, output, bounds, scale);
         monitor.take_pointer(&self.shell, self.takes_pointer());
         self.monitors.push(monitor);
+    }
+
+    /// Forgets the monitors that are gone.
+    fn keep_monitors(&mut self, is_there: impl FnMut(&Monitor) -> bool) {
+        self.monitors.retain(is_there);
+        // The release of a drag that began on one of them never comes.
+        self.end_drag();
     }
 
     /// Whether the pointer belongs to the overlay now.
@@ -236,12 +241,8 @@ impl State {
     /// Has the overlay take the pointer while a tool is in use, and the apps otherwise.
     fn pass_pointer(&mut self) -> eyre::Result<()> {
         let takes = self.takes_pointer();
-        for monitor in &self.monitors {
+        for monitor in &mut self.monitors {
             monitor.take_pointer(&self.shell, takes);
-        }
-        if takes != self.nudge.is_some() {
-            let monitor = self.monitors.first().filter(|_| takes);
-            self.nudge = monitor.map(|monitor| Cover::new(&self.shell, &monitor.output));
         }
         // Sent at once rather than after the painting, because a press right after the chord goes
         // to whatever the compositor has under the pointer then.
@@ -393,7 +394,7 @@ impl State {
                 SECONDARY_BUTTON => {
                     sketch.clear();
                     for monitor in &mut self.monitors {
-                        monitor.clear();
+                        monitor.clear(&self.shell);
                     }
                 }
                 _ => {}
@@ -409,6 +410,7 @@ impl State {
 
     /// Ends the drag in progress: a drawing goes to the daemon, and an area to whoever asked.
     fn end_drag(&mut self) {
+        self.follow_pointer();
         match &mut self.mode {
             Mode::Drawing { sketch, .. } => {
                 if let Some(drawing) = sketch.finish(monotonic_now())
@@ -471,10 +473,7 @@ impl PointerHandler for State {
                 PointerEventKind::Release {
                     button: PRIMARY_BUTTON,
                     ..
-                } => {
-                    self.follow_pointer();
-                    self.end_drag();
-                }
+                } => self.end_drag(),
                 PointerEventKind::Release { .. }
                 | PointerEventKind::Leave { .. }
                 | PointerEventKind::Axis { .. } => {}
@@ -517,10 +516,14 @@ impl SeatHandler for State {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: WlSeat,
+        seat: WlSeat,
         capability: Capability,
     ) {
-        if capability == Capability::Pointer {
+        let is_its_seat = |pointer: &ThemedPointer| {
+            let data = pointer.pointer().data::<PointerData<()>>();
+            data.is_some_and(|data| *data.seat() == seat)
+        };
+        if capability == Capability::Pointer && self.pointer.as_ref().is_some_and(is_its_seat) {
             self.pointer = None;
             // Its release never comes.
             self.end_drag();
@@ -540,29 +543,26 @@ impl OutputHandler for State {
     }
 
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: WlOutput) {
-        // The compositor configures the surfaces anew when their size changed.
+        let scale = self.scale(&output);
         if let Some(bounds) = self.place(&output)
             && let Some(shown) = self
                 .monitors
                 .iter_mut()
                 .find(|shown| shown.output == output)
+            && shown.place(&self.shell, bounds, scale)
         {
-            shown.bounds = bounds;
+            self.mode.damage_shown(shown);
         }
     }
 
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, output: WlOutput) {
-        self.monitors.retain(|shown| shown.output != output);
-        // The release of a drag on it never comes.
-        self.end_drag();
+        self.keep_monitors(|shown| shown.output != output);
     }
 }
 
 impl LayerShellHandler for State {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
-        // Its output is going away, and `output_destroyed` follows.
-        self.monitors
-            .retain(|monitor| !monitor.is_ink(layer.wl_surface()));
+        self.keep_monitors(|monitor| !monitor.is_ink(layer.wl_surface()));
     }
 
     fn configure(
@@ -579,13 +579,8 @@ impl LayerShellHandler for State {
         else {
             return;
         };
-        if let Some(nudge) = &self.nudge
-            && nudge.is(surface)
-        {
-            nudge.configure(&self.shell, (width, height));
-        }
         for monitor in &mut self.monitors {
-            if monitor.is_ink(surface) && monitor.configure(&self.shell, (width, height)) {
+            if monitor.configure(&self.shell, surface, (width, height)) {
                 self.mode.damage_shown(monitor);
             }
         }
@@ -675,7 +670,7 @@ impl smithay_client_toolkit::dispatch2::Dispatch2<WpFractionalScaleV1, State> fo
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
             for monitor in &mut state.monitors {
                 if monitor.is_ink(surface) {
-                    monitor.set_scale(f64::from(scale) / 120.0);
+                    monitor.set_scale(&state.shell, f64::from(scale) / 120.0);
                     state.mode.damage_shown(monitor);
                 }
             }

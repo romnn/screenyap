@@ -33,6 +33,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use tokio::sync::watch;
 
+use super::wayland;
 use super::x11::Clicks;
 use crate::clock::MonotonicTime;
 use crate::geometry::{Point, Rect};
@@ -73,6 +74,9 @@ pub enum Screen<'a> {
         wanted: Option<Rect>,
         /// Whether whoever draws the take uses the compositor's logical coordinates.
         draws_logical: bool,
+        /// The overlay that has a still screen change while its stream starts, where there is one
+        /// that can.
+        stirred_by: Option<&'a wayland::Overlay>,
     },
     /// The X server's screen, in which the overlay's coordinates are the screen's pixels.
     ///
@@ -122,7 +126,8 @@ impl Capture {
                 monitors,
                 wanted,
                 draws_logical,
-            } => Self::start_portal(request, monitors, wanted, draws_logical).await,
+                stirred_by,
+            } => Self::start_portal(request, monitors, wanted, draws_logical, stirred_by).await,
             Screen::X11 {
                 monitors,
                 pointer,
@@ -142,6 +147,7 @@ impl Capture {
         monitors: Option<&[Rect]>,
         wanted: Option<Rect>,
         draws_logical: bool,
+        stirred_by: Option<&wayland::Overlay>,
     ) -> eyre::Result<Self> {
         let region = request.region.map(Region::rect);
         // Which of the `monitors` a monitor in the portal's coordinates is.
@@ -178,7 +184,12 @@ impl Capture {
             }
         };
         let source = pipeline::screen_source(stream.session.remote.as_raw_fd(), stream.node);
-        let mut capture = match Self::launch(&source, &request, monitor, region, None).await {
+        let launching = Self::launch(&source, &request, monitor, region, None);
+        let launched = match stirred_by {
+            Some(overlay) => overlay.stir_while(launching).await,
+            None => launching.await,
+        };
+        let mut capture = match launched {
             Ok(capture) => capture,
             Err(err) => {
                 portal::close_portal(stream.session).await;

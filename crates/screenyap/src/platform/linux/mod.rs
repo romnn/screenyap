@@ -52,8 +52,8 @@ pub fn block_on(
 pub enum Region {
     /// In the compositor's logical coordinates, which overlays draw in unless they are the X server's.
     Logical(Rect),
-    /// In the X screen's pixels, which the X11 overlay draws in, and on which the user drags an
-    /// area out whoever draws the take.
+    /// In the X screen's pixels, which the X11 overlay draws in, and which it lets the user drag an
+    /// area out in even when the GNOME Shell extension draws the take.
     OnX(Rect),
 }
 
@@ -79,10 +79,6 @@ pub struct Desktop {
     told_no_extension: AtomicBool,
     clicks: mpsc::UnboundedSender<Click>,
 }
-
-/// How often the overlay changes the screen while a capture starts, which is about how long a
-/// recording of a still screen starts later than of a moving one.
-const STIR_INTERVAL: Duration = Duration::from_millis(50);
 
 /// How often the recording pill checks whether its time turned over.
 const PILL_TICK: Duration = Duration::from_millis(250);
@@ -605,12 +601,12 @@ impl Desktop {
             monitors: x_monitors.as_deref(),
             wanted: wanted.map(|placement| placement.monitor),
             draws_logical: !matches!(self.overlays.drawer(), Drawer::X11(_)),
+            stirred_by: match &*self.overlays {
+                Overlays::Layers(overlay) => Some(overlay),
+                _ => None,
+            },
         };
-        let starting = Capture::start(request, screen);
-        match &*self.overlays {
-            Overlays::Layers(overlay) => keep_stirring(overlay, starting).await,
-            _ => starting.await,
-        }
+        Capture::start(request, screen).await
     }
 
     /// Resolves when the overlay can no longer draw, with the reason.
@@ -641,27 +637,4 @@ fn place_region(monitors: &[Rect], region: Option<Rect>) -> eyre::Result<Option<
     region
         .map(|region| place_on_monitors(monitors, nowhere, Some(region)))
         .transpose()
-}
-
-/// Has the screen change until a capture is `starting` no more.
-///
-/// A compositor such as Sway sends its first picture before the recorder's side of the stream runs,
-/// which loses it, and the next one only when something changes, which on a still screen would be
-/// the overlay, once the capture has started.
-async fn keep_stirring(
-    overlay: &wayland::Overlay,
-    starting: impl Future<Output = eyre::Result<Capture>>,
-) -> eyre::Result<Capture> {
-    tokio::pin!(starting);
-    let mut clock = tokio::time::interval(STIR_INTERVAL);
-    let started = loop {
-        tokio::select! {
-            started = &mut starting => break started,
-            _ = clock.tick() => overlay.stir()?,
-        }
-    };
-    if started.is_err() {
-        overlay.end()?;
-    }
-    started
 }

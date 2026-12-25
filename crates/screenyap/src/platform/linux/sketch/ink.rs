@@ -1,6 +1,6 @@
 //! The ink as the overlay paints it into a bitmap: each stroke's dark halo under its ink.
 //!
-//! Coordinates are the overlay's pixels, and `scale` is how many make one logical pixel.
+//! Coordinates are the overlay's, and `scale` is how many of its units make one logical pixel.
 
 use tiny_skia::{LineCap, LineJoin, Paint, PathBuilder, Pixmap, Transform};
 

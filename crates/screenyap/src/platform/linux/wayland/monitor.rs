@@ -44,7 +44,7 @@ pub(super) struct Shell {
 }
 
 /// A surface that covers one monitor, above every window and panel.
-pub(super) struct Cover {
+struct Cover {
     surface: LayerSurface,
     /// Stretches a buffer over the monitor, whatever size the buffer has.
     viewport: WpViewport,
@@ -53,7 +53,7 @@ pub(super) struct Cover {
 impl Cover {
     /// Asks for the surface, which leaves the pointer to the apps; it shows once the compositor has
     /// configured it.
-    pub(super) fn new(shell: &Shell, output: &WlOutput) -> Self {
+    fn new(shell: &Shell, output: &WlOutput) -> Self {
         let surface = shell.compositor.create_surface(&shell.queue);
         surface.set_input_region(Some(shell.no_input.wl_region()));
         let viewport = shell
@@ -74,13 +74,18 @@ impl Cover {
         Self { surface, viewport }
     }
 
-    pub(super) fn is(&self, surface: &WlSurface) -> bool {
+    fn is(&self, surface: &WlSurface) -> bool {
         self.surface.wl_surface() == surface
     }
 
-    /// Fits the surface to the size the compositor gave it and shows it, transparent.
-    pub(super) fn configure(&self, shell: &Shell, (width, height): (i32, i32)) {
+    /// Fits the surface to the size the compositor gave it.
+    fn fit(&self, (width, height): (i32, i32)) {
         self.viewport.set_destination(width, height);
+    }
+
+    /// Fits the surface to its first size and shows it, transparent.
+    fn configure(&self, shell: &Shell, size: (i32, i32)) {
+        self.fit(size);
         self.blank(shell);
     }
 
@@ -154,6 +159,14 @@ pub(super) struct Monitor {
     /// Whether the compositor has yet to show the last picture; the next one waits for that, since
     /// motion arrives faster than it is worth painting.
     showing: bool,
+    /// A surface without a content or a purpose of its own, there while the ink takes the pointer.
+    ///
+    /// Compositors look for what is under the pointer again when a surface comes or goes, and
+    /// not when one starts to take the pointer, so without it a press right after the chord, with
+    /// the pointer at rest, would go to the app.
+    /// Sway looks before a new surface has its content, so the surface that comes cannot be the
+    /// one that takes the pointer.
+    nudge: Option<Cover>,
 }
 
 impl Monitor {
@@ -173,6 +186,7 @@ impl Monitor {
             canvases: Vec::new(),
             damage: Vec::new(),
             showing: false,
+            nudge: None,
         }
     }
 
@@ -181,33 +195,69 @@ impl Monitor {
     }
 
     /// Takes the pointer from now on, or leaves it to the apps.
-    ///
-    /// The compositor heeds it once it looks for what is under the pointer again.
-    pub(super) fn take_pointer(&self, shell: &Shell, takes: bool) {
+    pub(super) fn take_pointer(&mut self, shell: &Shell, takes: bool) {
+        if takes == self.nudge.is_some() {
+            return;
+        }
         let surface = self.ink.surface.wl_surface();
         let nowhere = (!takes).then(|| shell.no_input.wl_region());
         surface.set_input_region(nowhere);
         surface.commit();
+        self.nudge = takes.then(|| Cover::new(shell, &self.output));
     }
 
-    /// Fits to the size the compositor gave the surface, after which what showed has to be painted
-    /// again; says whether it is another one than before.
-    pub(super) fn configure(&mut self, shell: &Shell, size: (i32, i32)) -> bool {
+    /// Fits one of the monitor's surfaces, if `surface` is one, to the size the compositor gave it;
+    /// says whether what the ink showed has to be painted again.
+    pub(super) fn configure(
+        &mut self,
+        shell: &Shell,
+        surface: &WlSurface,
+        size: (i32, i32),
+    ) -> bool {
+        if let Some(nudge) = &self.nudge
+            && nudge.is(surface)
+        {
+            nudge.configure(shell, size);
+        }
         // Sway configures every layer surface whenever one appears.
-        if self.size == Some(size) {
+        if !self.is_ink(surface) || self.size == Some(size) {
             return false;
         }
-        self.ink.configure(shell, size);
         self.size = Some(size);
-        self.canvases.clear();
+        self.ink.fit(size);
+        self.clear(shell);
+        true
+    }
+
+    /// Moves to `bounds` on the desktop, with `scale` buffer pixels per logical pixel unless the
+    /// compositor tells fractions; says whether what showed has to be painted again.
+    pub(super) fn place(&mut self, shell: &Shell, bounds: Rect, scale: f64) -> bool {
+        let scale = if self.fractional_scale.is_some() {
+            self.scale
+        } else {
+            scale
+        };
+        if self.bounds == bounds && self.scale.total_cmp(&scale).is_eq() {
+            return false;
+        }
+        self.bounds = bounds;
+        self.set_scale(shell, scale);
         true
     }
 
     /// Paints with `scale` buffer pixels per logical pixel from now on; what the ink showed has to
     /// be painted again.
-    pub(super) fn set_scale(&mut self, scale: f64) {
+    pub(super) fn set_scale(&mut self, shell: &Shell, scale: f64) {
         self.scale = scale;
+        self.clear(shell);
+    }
+
+    /// Shows nothing at once, and forgets what was painted.
+    pub(super) fn clear(&mut self, shell: &Shell) {
         self.canvases.clear();
+        self.damage.clear();
+        self.showing = false;
+        self.blank(shell);
     }
 
     pub(super) fn damage(&mut self, area: Rect) {
@@ -219,13 +269,6 @@ impl Monitor {
         self.damage.extend(picture.shown(self.bounds));
     }
 
-    /// Has everything that was painted removed.
-    pub(super) fn clear(&mut self) {
-        if !self.canvases.is_empty() {
-            self.damage = vec![self.bounds];
-        }
-    }
-
     /// Shows nothing at once, until something is damaged again.
     pub(super) fn blank(&self, shell: &Shell) {
         if self.size.is_some() {
@@ -235,12 +278,7 @@ impl Monitor {
 
     /// Whether the compositor has yet to show the last picture of where the pointer has `moved`.
     pub(super) fn has_yet_to_show(&self, moved: &[Point]) -> bool {
-        self.showing
-            && moved.last().is_some_and(|&at| {
-                self.bounds
-                    .intersect(&Rect::spanning(at, at).grown(1.0))
-                    .is_some()
-            })
+        self.showing && moved.last().is_some_and(|&at| self.bounds.contains(at))
     }
 
     /// Lets the next picture show, once the compositor has shown the last one or when it may not wait
@@ -268,19 +306,12 @@ impl Monitor {
             canvas.stale.extend_from_slice(&damage);
         }
         // The compositor may still read the buffers it was given last.
-        let free = self
-            .canvases
-            .iter_mut()
-            .position(|canvas| canvas.buffer.canvas(&mut canvas.pool).is_some());
-        let free = if let Some(free) = free {
-            free
-        } else {
-            let shown = picture.shown(self.bounds);
-            self.canvases.push(Canvas::new(shell, &size, shown)?);
-            self.canvases.len() - 1
-        };
-        let Some(canvas) = self.canvases.get_mut(free) else {
-            return Ok(());
+        let (mut free, busy): (Vec<_>, Vec<_>) = std::mem::take(&mut self.canvases)
+            .into_iter()
+            .partition(|canvas| !canvas.buffer.slot().has_active_buffers());
+        let mut canvas = match free.pop() {
+            Some(canvas) => canvas,
+            None => Canvas::new(shell, &size, picture.shown(self.bounds))?,
         };
         let origin = Point {
             x: self.bounds.x,
@@ -296,6 +327,9 @@ impl Monitor {
             }
         }
         canvas.buffer.attach_to(surface)?;
+        // Another free buffer goes, since it would only fall further behind.
+        self.canvases = busy;
+        self.canvases.push(canvas);
         surface.frame(&shell.queue, FrameCallbackData(surface.clone()));
         surface.commit();
         self.showing = true;

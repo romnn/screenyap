@@ -128,9 +128,10 @@ impl State {
             }
             let now = Instant::now();
             if !self.has_yet_to_paint() {
-                self.wait_for_events(None)?;
+                let event = self.connection.wait_for_event()?;
+                self.handle(event)?;
             } else if now < next_painting {
-                self.wait_for_events(Some(next_painting - now))?;
+                self.wait_for_events(next_painting - now)?;
             } else {
                 self.follow_pointer()?;
                 self.repaint()?;
@@ -145,11 +146,14 @@ impl State {
             || matches!(&self.mode, Mode::Drawing { sketch, .. } if sketch.is_damaged())
     }
 
-    /// Waits until the X server has sent something, for `at_most` that long if there is a limit.
-    fn wait_for_events(&self, at_most: Option<Duration>) -> eyre::Result<()> {
-        let at_most = at_most.map(Timespec::try_from).transpose()?;
+    /// Waits until the X server has sent something, for `at_most` that long.
+    ///
+    /// Another thread's sending can read that something first, which this does not notice, so it is
+    /// only for short waits.
+    fn wait_for_events(&self, at_most: Duration) -> eyre::Result<()> {
+        let at_most = Timespec::try_from(at_most)?;
         let mut stream = [PollFd::new(self.connection.stream(), PollFlags::IN)];
-        match poll(&mut stream, at_most.as_ref()) {
+        match poll(&mut stream, Some(&at_most)) {
             Ok(_) | Err(Errno::INTR) => Ok(()),
             Err(err) => Err(err.into()),
         }

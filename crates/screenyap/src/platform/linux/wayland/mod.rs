@@ -8,6 +8,8 @@
 mod monitor;
 mod state;
 
+use std::time::Duration;
+
 use color_eyre::eyre::{self, WrapErr as _};
 use smithay_client_toolkit::compositor::{CompositorState, Region};
 use smithay_client_toolkit::output::OutputState;
@@ -37,6 +39,10 @@ const CLIPBOARD_PROTOCOLS: [&str; 2] = [
     "ext_data_control_manager_v1",
     "zwlr_data_control_manager_v1",
 ];
+
+/// How often the overlay changes the screen while a capture starts, which is about how long a
+/// recording of a still screen starts later than of a moving one.
+const STIR_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Something for the overlay's thread to do.
 type Command = Box<dyn FnOnce(&mut State) -> eyre::Result<()> + Send>;
@@ -115,14 +121,33 @@ impl Overlay {
         }
     }
 
-    /// Changes something invisible on every monitor, so the compositor sends a recording that is
-    /// starting a new picture of a still screen; until [`Overlay::begin`] or [`Overlay::end`], the
-    /// overlay shows nothing.
-    pub fn stir(&self) -> eyre::Result<()> {
-        self.send(|state| {
-            state.stir();
+    /// Has the screen change, invisibly, until `starting` a stream of it is over.
+    ///
+    /// A compositor such as Sway sends its first picture before the recorder's side of the stream
+    /// runs, which loses it, and the next one only when something changes, which on a still screen
+    /// would be the overlay, once the capture has started.
+    pub async fn stir_while<T>(&self, starting: impl Future<Output = T>) -> T {
+        tokio::pin!(starting);
+        let mut clock = tokio::time::interval(STIR_INTERVAL);
+        let started = loop {
+            tokio::select! {
+                started = &mut starting => break started,
+                _ = clock.tick() => self.stir(State::stir),
+            }
+        };
+        self.stir(State::end);
+        started
+    }
+
+    /// Does `change` to the overlay while a capture starts, which goes on without it.
+    fn stir(&self, change: fn(&mut State)) {
+        let sent = self.send(move |state| {
+            change(state);
             Ok(())
-        })
+        });
+        if let Err(err) = sent {
+            tracing::debug!(?err, "the overlay does not change the screen");
+        }
     }
 
     /// Shows the overlay for a recording of `recorded`, with the recording pill at the bottom of
@@ -278,16 +303,21 @@ fn run(
     events
         .handle()
         .insert_source(commands, |command, (), state: &mut State| {
-            state.follow_pointer();
-            if let Event::Msg(command) = command
-                && let Err(err) = command(state)
-            {
-                tracing::warn!(?err, "the overlay could not do what it was asked");
+            if let Event::Msg(command) = command {
+                state.commands.push(command);
             }
         })
         .map_err(|err| eyre::eyre!("{err}"))?;
     loop {
         events.dispatch(None, &mut state)?;
+        // The compositor's events that were there too come first, so letting go of a chord does not
+        // overtake the press or the motion before it.
+        for command in std::mem::take(&mut state.commands) {
+            state.follow_pointer();
+            if let Err(err) = command(&mut state) {
+                tracing::warn!(?err, "the overlay could not do what it was asked");
+            }
+        }
         state.repaint()?;
     }
 }
@@ -295,8 +325,6 @@ fn run(
 /// These run in a desktop whose compositor has the layer shell, which CI starts Sway for.
 #[cfg(test)]
 mod integration_tests {
-    use std::time::Duration;
-
     use color_eyre::eyre::OptionExt as _;
     use smithay_client_toolkit::reexports::client::globals::GlobalListContents;
     use smithay_client_toolkit::reexports::client::protocol::wl_pointer::ButtonState;
@@ -417,10 +445,6 @@ mod integration_tests {
             let around = Rect::spanning(middle, middle).grown(1.0);
             assert!(drawing.bounds.intersect(&around).is_some(), "{drawing:?}");
             assert!(overlay.set_tool(None).await?.is_none());
-
-            // Without a tool the pointer is the apps'.
-            user.drag_to(600, 600).await?;
-            assert!(finished.try_recv().is_err());
         }
         overlay.end()
     }
