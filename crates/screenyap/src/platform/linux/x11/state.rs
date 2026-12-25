@@ -6,6 +6,8 @@ use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::Errno;
 use tokio::sync::{mpsc, oneshot, watch};
 use x11rb::CURRENT_TIME;
 use x11rb::connection::Connection as _;
@@ -34,6 +36,12 @@ const SETTLE_TIME: Duration = Duration::from_secs(1);
 
 /// The screen dims to this premultiplied ARGB color while an area is dragged out.
 const DIM: u32 = 0x5000_0000;
+
+/// How long after a painting the next one begins at the earliest.
+///
+/// The X server does not say when the screen shows a picture, and this is about as often as fast
+/// screens do; a mouse reports up to 1000 motions a second, which gather meanwhile.
+const PAINT_INTERVAL: Duration = Duration::from_millis(8);
 
 const PRIMARY_BUTTON: u8 = 1;
 
@@ -107,22 +115,43 @@ impl State {
         }
     }
 
-    /// Handles events and commands until the X connection fails.
+    /// Handles events and commands until the X connection fails, and paints at most once every
+    /// [`PAINT_INTERVAL`].
     pub(super) fn run(mut self) -> eyre::Result<std::convert::Infallible> {
+        let mut next_painting = Instant::now();
         loop {
-            let event = self.connection.wait_for_event()?;
-            let batch = tracing::debug_span!("x11_batch", events = tracing::field::Empty).entered();
-            self.handle(event)?;
-            // Motion arrives faster than it is worth painting, so the queue is drained first.
-            let mut events = 1_u32;
-            while let Some(event) = self.connection.poll_for_event()? {
-                self.handle(event)?;
-                events += 1;
-            }
-            batch.record("events", events);
-            self.follow_pointer()?;
-            self.repaint()?;
+            // Sending can read events as well, so it comes before looking for them.
             self.connection.flush()?;
+            if let Some(event) = self.connection.poll_for_event()? {
+                self.handle(event)?;
+                continue;
+            }
+            let now = Instant::now();
+            if !self.has_yet_to_paint() {
+                self.wait_for_events(None)?;
+            } else if now < next_painting {
+                self.wait_for_events(Some(next_painting - now))?;
+            } else {
+                self.follow_pointer()?;
+                self.repaint()?;
+                next_painting = now + PAINT_INTERVAL;
+            }
+        }
+    }
+
+    /// Whether a drag went on or something else changed since the last painting.
+    fn has_yet_to_paint(&self) -> bool {
+        !self.moved.is_empty()
+            || matches!(&self.mode, Mode::Drawing { sketch, .. } if sketch.is_damaged())
+    }
+
+    /// Waits until the X server has sent something, for `at_most` that long if there is a limit.
+    fn wait_for_events(&self, at_most: Option<Duration>) -> eyre::Result<()> {
+        let at_most = at_most.map(Timespec::try_from).transpose()?;
+        let mut stream = [PollFd::new(self.connection.stream(), PollFlags::IN)];
+        match poll(&mut stream, at_most.as_ref()) {
+            Ok(_) | Err(Errno::INTR) => Ok(()),
+            Err(err) => Err(err.into()),
         }
     }
 

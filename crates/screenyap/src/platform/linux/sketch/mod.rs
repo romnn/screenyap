@@ -188,6 +188,11 @@ impl Sketch {
         self.damage.extend(shown);
     }
 
+    /// Whether there is anything to paint again.
+    pub fn is_damaged(&self) -> bool {
+        !self.damage.is_empty()
+    }
+
     /// The areas to paint again, which are then considered painted.
     pub fn take_damage(&mut self) -> Vec<Rect> {
         std::mem::take(&mut self.damage)
