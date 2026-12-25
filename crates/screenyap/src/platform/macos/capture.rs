@@ -11,6 +11,7 @@
 //! Every time is on the host clock, which drawings use, and time zero follows the rule in
 //! [`Timing`]; a stream on another clock ends the capture.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -30,7 +31,7 @@ use objc2_av_foundation::{
 use objc2_avf_audio::{AVFormatIDKey, AVNumberOfChannelsKey, AVSampleRateKey};
 use objc2_core_audio_types::kAudioFormatMPEG4AAC;
 use objc2_core_foundation::{
-    CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
+    CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize, Type,
 };
 use objc2_core_media::{
     CMBlockBuffer, CMClock, CMSampleBuffer, CMSampleTimingInfo, CMTime, kCMTimeInvalid,
@@ -262,26 +263,33 @@ impl Capture {
     ///
     /// # Errors
     ///
-    /// Returns an error when the writer fails to finish the file.
+    /// Returns an error when the capture had ended on its own, or the writer fails to finish the
+    /// file; what was recorded is in the file either way.
     pub async fn stop(self) -> eyre::Result<CaptureSummary> {
         let Self {
             stream,
             queue,
             recorder,
+            progress,
             ..
         } = self;
+        // Read before the stop, which may end the stream with an error of its own.
+        let progress = progress.borrow().clone();
         let stopped = clock::now().as_nanos();
         if let Err(err) = stop_stream(&stream).await {
             tracing::warn!(?err, "failed to stop the screen capture");
         }
         let (done, finished) = oneshot::channel();
         queue.exec_async({
-            let recorder = Arc::clone(&recorder);
-            move || recorder.finish(stopped, done)
+            let (recorder, queue) = (Arc::clone(&recorder), DispatchRetained::clone(&queue));
+            move || recorder.finish(&queue, stopped, done)
         });
         let end = finished
             .await
             .map_err(|_| eyre::eyre!("the capture queue dropped the file"))??;
+        if let Progress::Ended(reason) = progress {
+            eyre::bail!("the capture ended: {reason}");
+        }
         Ok(CaptureSummary {
             duration: end
                 .and_then(|end| recorder.timing.file_position(end))
@@ -398,6 +406,9 @@ struct Writing {
     video: Retained<AVAssetWriterInput>,
     adaptor: Retained<AVAssetWriterInputPixelBufferAdaptor>,
     audio: Retained<AVAssetWriterInput>,
+    /// The microphone samples the writer has not taken yet, in order: a writer whose encoder is
+    /// busy takes none until the video has caught up.
+    sound: VecDeque<CFRetained<CMSampleBuffer>>,
     /// Time zero, once the first audio after an image set it.
     start: Option<u64>,
     /// The newest image not written yet, with its capture time: before time zero, or while the
@@ -467,7 +478,9 @@ impl Recorder {
             if self.timing.unpaused(captured).is_some() {
                 writing.waiting = Some((image, captured));
             }
-            self.write_waiting(writing)
+            let frame = self.write_waiting(writing);
+            self.write_sound(writing);
+            frame
         };
         self.publish(frame);
     }
@@ -476,7 +489,7 @@ impl Recorder {
     /// started.
     #[expect(
         unsafe_code,
-        reason = "starting a session and appending a sample are FFI calls objc2 marks unsafe"
+        reason = "starting a session is an FFI call objc2 marks unsafe"
     )]
     fn audio(&self, stream: &SCStream, sample: &CMSampleBuffer) {
         let Some(at) = self.host_time(stream, sample) else {
@@ -516,25 +529,30 @@ impl Recorder {
                 };
                 Some(moved)
             };
-            let sample = moved.as_deref().unwrap_or(sample);
+            let sample = moved.unwrap_or_else(|| sample.retain());
             // A sample that reaches into the muted stretch is silent as a whole, which loses a few
             // milliseconds of sound at each end of it.
-            if self.timing.muted(at, end).is_some() && !silenced(sample) {
+            if self.timing.muted(at, end).is_some() && !silenced(&sample) {
                 return;
             }
-            // SAFETY: the input belongs to a writer that is writing, and the sample is valid.
-            let appended = unsafe {
-                writing.audio.isReadyForMoreMediaData() && writing.audio.appendSampleBuffer(sample)
-            };
-            if appended {
-                self.heard.send_replace(true);
-            } else {
-                self.check_writer(writing);
-            }
+            writing.sound.push_back(sample);
             // The image seen before time zero is the video's first frame.
-            self.write_waiting(writing)
+            let frame = self.write_waiting(writing);
+            self.write_sound(writing);
+            frame
         };
         self.publish(frame);
+    }
+
+    /// Writes the sound that waits, as far as the writer takes it, which is until the sound is ahead
+    /// of the video; it is therefore called after a frame was written.
+    fn write_sound(&self, writing: &mut Writing) {
+        if writing.write_sound() {
+            self.heard.send_replace(true);
+        }
+        if !writing.sound.is_empty() {
+            self.check_writer(writing);
+        }
     }
 
     /// Writes the waiting image, if the writer can take it, at its capture time on the
@@ -562,8 +580,9 @@ impl Recorder {
         Some(frame)
     }
 
-    /// Writes what is due at the timer: a waiting image, or the last image again when the
-    /// screen has been idle for a frame; `false` once the file is done, which ends the timer.
+    /// Writes what is due at the timer: a waiting image, or the last image again when the screen has
+    /// been idle for a frame, and the sound that waits; `false` once the file is done, which ends
+    /// the timer.
     fn tick(&self) -> bool {
         let frame = {
             let mut guard = self.writing.lock();
@@ -571,14 +590,16 @@ impl Recorder {
                 return false;
             };
             let frame = self.write_waiting(writing);
-            if frame.is_none()
+            let frame = if frame.is_none()
                 && writing.waiting.is_none()
                 && let Some(now) = self.timing.unpaused(clock::now().as_nanos())
             {
                 self.repeat(writing, now)
             } else {
                 frame
-            }
+            };
+            self.write_sound(writing);
+            frame
         };
         self.publish(frame);
         true
@@ -671,11 +692,16 @@ impl Recorder {
         }
     }
 
-    /// Ends the capture with `reason`.
+    /// Ends the capture with `reason`, unless it has ended already.
     fn fail(&self, reason: &str) {
-        tracing::warn!(reason, "the screen capture ended");
-        self.progress
-            .send_replace(Progress::Ended(reason.to_owned()));
+        self.progress.send_if_modified(|progress| {
+            let running = !matches!(progress, Progress::Ended(_));
+            if running {
+                tracing::warn!(reason, "the screen capture ended");
+                *progress = Progress::Ended(reason.to_owned());
+            }
+            running
+        });
     }
 
     /// Finishes the file at `stopped`, a host-clock instant, and answers `done` once the writer
@@ -683,14 +709,20 @@ impl Recorder {
     ///
     /// The last image holds until a frame interval past its time, or until the stop when that
     /// is later, which is where the file ends.
+    /// The sound still waiting is written first, on `queue`, however long the writer takes.
     ///
     /// `done` gets the time the writer's session ends at, which the summary reports; `None` for a
     /// file without a frame.
     #[expect(
         unsafe_code,
-        reason = "ending a session and finishing a writer are FFI calls objc2 marks unsafe"
+        reason = "marking an input finished is an FFI call objc2 marks unsafe"
     )]
-    fn finish(&self, stopped: u64, done: oneshot::Sender<eyre::Result<Option<u64>>>) {
+    fn finish(
+        &self,
+        queue: &DispatchRetained<DispatchQueue>,
+        stopped: u64,
+        done: oneshot::Sender<eyre::Result<Option<u64>>>,
+    ) {
         // The file ends at the stop, or at the start of the cut the stop is in.
         let kept = self.timing.kept_until(stopped);
         let writing = {
@@ -713,35 +745,13 @@ impl Recorder {
             }
             return;
         };
-        // The file ends where the timeline does, with the audio taken before it, even when the
-        // last frame came earlier; a frame stamped up to a millisecond later, on the frames'
-        // grid, moves it on to that frame.
-        let end_at = writing.last.as_ref().map(|(_, at)| kept.max(*at));
-        if let Some(end) = end_at.and_then(cm_time) {
-            // SAFETY: the session started, and `end` is past every sample's time.
-            unsafe { writing.writer.endSessionAtSourceTime(end) };
+        if writing.is_running() {
+            // The writer holds sound back until the video catches up, and no more video comes.
+            // SAFETY: the writer is writing, and nothing is appended to the input any more, since
+            // the recorder let go of it.
+            unsafe { writing.video.markAsFinished() };
         }
-        let writer = writing.writer;
-        let finished = Retained::clone(&writer);
-        let done = Mutex::new(Some(done));
-        let handler = RcBlock::new(move || {
-            // SAFETY: reading the writer's status and error has no preconditions.
-            let result = if unsafe { finished.status() } == AVAssetWriterStatus::Completed {
-                Ok(end_at)
-            } else {
-                Err(eyre::eyre!(
-                    "failed to finish the video: {}",
-                    describe(unsafe { finished.error() }.as_deref())
-                ))
-            };
-            if let Some(done) = done.lock().take()
-                && done.send(result).is_err()
-            {
-                tracing::debug!("nobody waited for the file");
-            }
-        });
-        // SAFETY: the writer copies the handler; it marks the inputs finished itself.
-        unsafe { writer.finishWritingWithCompletionHandler(&handler) };
+        writing.complete(queue, kept, done);
     }
 
     /// Discards the file, which the writer removes, unless the capture has started, which it has
@@ -918,6 +928,107 @@ struct SharedDisplay(Retained<SCDisplay>);
 unsafe impl Send for SharedDisplay {}
 
 impl Writing {
+    /// Hands the writer the sound that waits, as far as it takes it; says whether it took any.
+    #[expect(
+        unsafe_code,
+        reason = "appending a sample is an FFI call objc2 marks unsafe"
+    )]
+    fn write_sound(&mut self) -> bool {
+        let waited = self.sound.len();
+        while let Some(sample) = self.sound.front() {
+            // SAFETY: the input belongs to a writer whose session has started, and the sample is
+            // valid.
+            let taken = unsafe {
+                self.audio.isReadyForMoreMediaData() && self.audio.appendSampleBuffer(sample)
+            };
+            if !taken {
+                break;
+            }
+            self.sound.pop_front();
+        }
+        self.sound.len() < waited
+    }
+
+    /// Whether the writer still takes samples, which it stops doing for good once it has failed.
+    #[expect(
+        unsafe_code,
+        reason = "reading the writer's state is an FFI call objc2 marks unsafe"
+    )]
+    fn is_running(&self) -> bool {
+        // SAFETY: reading the writer's status has no preconditions.
+        unsafe { self.writer.status() == AVAssetWriterStatus::Writing }
+    }
+
+    /// Writes the sound that waits, looking again on `queue` every frame interval until the
+    /// writer has taken all of it or failed, and then ends the file at `kept`, or at its last frame
+    /// when that is later, and answers `done`.
+    #[expect(
+        unsafe_code,
+        reason = "ending a session and finishing a writer are FFI calls objc2 marks unsafe"
+    )]
+    fn complete(
+        mut self,
+        queue: &DispatchRetained<DispatchQueue>,
+        kept: u64,
+        done: oneshot::Sender<eyre::Result<Option<u64>>>,
+    ) {
+        self.write_sound();
+        if !self.is_running() {
+            // A writer that has failed throws when it is asked to finish; the file holds what it
+            // wrote until then.
+            // SAFETY: reading the writer's error has no preconditions.
+            let reason = describe(unsafe { self.writer.error() }.as_deref());
+            if done
+                .send(Err(eyre::eyre!("failed to finish the video: {reason}")))
+                .is_err()
+            {
+                tracing::debug!("nobody waited for the file");
+            }
+            return;
+        }
+        if !self.sound.is_empty()
+            && let Ok(soon) = DispatchTime::try_from(Duration::from_secs(1) / FRAMES_PER_SECOND)
+        {
+            let again = DispatchRetained::clone(queue);
+            if queue
+                .after(soon, move || self.complete(&again, kept, done))
+                .is_err()
+            {
+                tracing::warn!("failed to schedule the end of the video");
+            }
+            return;
+        }
+        // The file ends where the timeline does, with the audio taken before it, even when the
+        // last frame came earlier; a frame stamped up to a millisecond later, on the frames'
+        // grid, moves it on to that frame.
+        let end_at = self.last.as_ref().map(|(_, at)| kept.max(*at));
+        if let Some(end) = end_at.and_then(cm_time) {
+            // SAFETY: the session started, and `end` is past every sample's time.
+            unsafe { self.writer.endSessionAtSourceTime(end) };
+        }
+        let writer = self.writer;
+        let finished = Retained::clone(&writer);
+        let done = Mutex::new(Some(done));
+        let handler = RcBlock::new(move || {
+            // SAFETY: reading the writer's status and error has no preconditions.
+            let result = if unsafe { finished.status() } == AVAssetWriterStatus::Completed {
+                Ok(end_at)
+            } else {
+                Err(eyre::eyre!(
+                    "failed to finish the video: {}",
+                    describe(unsafe { finished.error() }.as_deref())
+                ))
+            };
+            if let Some(done) = done.lock().take()
+                && done.send(result).is_err()
+            {
+                tracing::debug!("nobody waited for the file");
+            }
+        });
+        // SAFETY: the writer copies the handler; it marks the inputs finished itself.
+        unsafe { writer.finishWritingWithCompletionHandler(&handler) };
+    }
+
     /// Creates the file and the writer: H.264 video of `video`'s size and AAC microphone audio.
     #[expect(
         unsafe_code,
@@ -1026,6 +1137,7 @@ impl Writing {
             video: video_input,
             adaptor,
             audio: audio_input,
+            sound: VecDeque::new(),
             start: None,
             waiting: None,
             last: None,

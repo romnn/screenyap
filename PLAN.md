@@ -28,7 +28,6 @@ Everything that does not touch the platform is plain, unit-tested Rust: key bind
     - **The end:** a stop less than two frames after the last frame ends the file early, and the last frame's duration is inferred rather than set to reach the stop.
     - **Clocks:** a stream whose synchronization clock is not the host clock fails the take instead of being converted, audio included.
     - **Surfaces:** the last image keeps its ScreenCaptureKit surface for repeats; the encoder should get a buffer screenyap owns.
-    - **First audio:** time zero is set before the writer has taken that sample, so a busy audio input drops it while the origin stays.
     - **Frame rate:** frames are variable-rate and can land closer than 1/60 s, so the AREC's "60 frames per second" holds only roughly.
 6. **CI end to end** on X11, GNOME Wayland and macOS ([ADR 10](adr/0010-ci-records-real-drawings-end-to-end-on-every-platform.md)), built up alongside each platform rather than at the end.
 
