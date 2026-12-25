@@ -1,7 +1,6 @@
-//! One output's surfaces: the ink, which shows what the overlay draws there and never takes input,
-//! and the catch, a transparent surface above it that takes the pointer while it exists.
+//! One output's surface, which shows the ink there and takes the pointer while a tool is in use.
 //!
-//! Positions are the compositor's logical coordinates, as in the `ScreenCast` portal, and the ink's
+//! Positions are the compositor's logical coordinates, as in the `ScreenCast` portal, and the
 //! buffers have the output's own pixels.
 
 use color_eyre::eyre;
@@ -20,10 +19,14 @@ use smithay_client_toolkit::shell::wlr_layer::{
 };
 use smithay_client_toolkit::shm::Shm;
 use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
-use tiny_skia::{Pixmap, Transform};
+use tiny_skia::{Color, Pixmap, Transform};
 
 use super::state::{ScaleOf, Silent, State};
 use crate::geometry::{Point, Rect};
+use crate::platform::linux::sketch::Sketch;
+
+/// How dark the screen gets while an area is dragged out, as the opacity of black.
+const DIM: u8 = 0x50;
 
 /// What surfaces are made of.
 pub(super) struct Shell {
@@ -34,26 +37,25 @@ pub(super) struct Shell {
     /// Without it an output's scale is a whole number.
     pub(super) fractional_scale: Option<WpFractionalScaleManagerV1>,
     pub(super) shm: Shm,
-    /// The input region of a surface that never takes input.
+    /// The input region of a surface that leaves the pointer to the apps.
     pub(super) no_input: Region,
     /// One transparent pixel, which is stretched over a surface that shows nothing.
     pub(super) blank: Buffer,
 }
 
 /// A surface that covers one output, above every window and panel.
-struct Cover {
+pub(super) struct Cover {
     surface: LayerSurface,
     /// Stretches a buffer over the output, whatever size the buffer has.
     viewport: WpViewport,
 }
 
 impl Cover {
-    /// Asks for the surface; it shows once the compositor has configured it.
-    fn new(shell: &Shell, output: &WlOutput, takes_input: bool) -> Self {
+    /// Asks for the surface, which leaves the pointer to the apps; it shows once the compositor has
+    /// configured it.
+    pub(super) fn new(shell: &Shell, output: &WlOutput) -> Self {
         let surface = shell.compositor.create_surface(&shell.queue);
-        if !takes_input {
-            surface.set_input_region(Some(shell.no_input.wl_region()));
-        }
+        surface.set_input_region(Some(shell.no_input.wl_region()));
         let viewport = shell
             .viewporter
             .get_viewport(&surface, &shell.queue, Silent);
@@ -72,8 +74,12 @@ impl Cover {
         Self { surface, viewport }
     }
 
+    pub(super) fn is(&self, surface: &WlSurface) -> bool {
+        self.surface.wl_surface() == surface
+    }
+
     /// Fits the surface to the size the compositor gave it and shows it, transparent.
-    fn configure(&self, shell: &Shell, (width, height): (i32, i32)) {
+    pub(super) fn configure(&self, shell: &Shell, (width, height): (i32, i32)) {
         self.viewport.set_destination(width, height);
         self.blank(shell);
     }
@@ -101,7 +107,37 @@ struct Canvas {
     stale: Vec<Rect>,
 }
 
-/// One output with the overlay's surfaces on it.
+/// What the overlay shows on the desktop.
+pub(super) struct Picture<'a> {
+    pub(super) sketch: &'a Sketch,
+    /// Whether the screen is dimmed below the sketch.
+    pub(super) dimmed: bool,
+}
+
+impl Picture<'_> {
+    /// The parts of `area` that show something.
+    fn shown(&self, area: Rect) -> Vec<Rect> {
+        if self.dimmed {
+            vec![area]
+        } else {
+            self.sketch
+                .shown()
+                .filter_map(|shown| shown.intersect(&area))
+                .collect()
+        }
+    }
+
+    /// Paints what shows in `area` onto the transparent `pixmap`, whose pixels `to_pixels` leads
+    /// to.
+    fn paint(&self, area: Rect, pixmap: &mut Pixmap, to_pixels: Transform) {
+        if self.dimmed {
+            pixmap.fill(Color::from_rgba8(0, 0, 0, DIM));
+        }
+        self.sketch.paint(area, pixmap, to_pixels);
+    }
+}
+
+/// One output with the overlay's surface on it.
 pub(super) struct Output {
     pub(super) output: WlOutput,
     /// The output's place on the desktop.
@@ -118,12 +154,11 @@ pub(super) struct Output {
     /// Whether the compositor has yet to show the last picture; the next one waits for that, since
     /// motion arrives faster than it is worth painting.
     showing: bool,
-    catch: Option<Cover>,
 }
 
 impl Output {
     pub(super) fn new(shell: &Shell, output: WlOutput, bounds: Rect, scale: f64) -> Self {
-        let ink = Cover::new(shell, &output, false);
+        let ink = Cover::new(shell, &output);
         let surface = ink.surface.wl_surface();
         let fractional_scale = shell.fractional_scale.as_ref().map(|manager| {
             manager.get_fractional_scale(surface, &shell.queue, ScaleOf(surface.clone()))
@@ -138,44 +173,34 @@ impl Output {
             canvases: Vec::new(),
             damage: Vec::new(),
             showing: false,
-            catch: None,
         }
     }
 
     pub(super) fn is_ink(&self, surface: &WlSurface) -> bool {
-        self.ink.surface.wl_surface() == surface
+        self.ink.is(surface)
     }
 
-    pub(super) fn is_catch(&self, surface: &WlSurface) -> bool {
-        self.catch
-            .as_ref()
-            .is_some_and(|catch| catch.surface.wl_surface() == surface)
-    }
-
-    /// Takes the pointer or gives it back to the apps.
+    /// Takes the pointer from now on, or leaves it to the apps.
     ///
-    /// The compositor looks for what is under the pointer when a surface comes or goes, so the
-    /// first press after the chord draws even with the pointer at rest.
-    pub(super) fn set_catch(&mut self, shell: &Shell, takes_pointer: bool) {
-        match (&self.catch, takes_pointer) {
-            (None, true) => self.catch = Some(Cover::new(shell, &self.output, true)),
-            (Some(_), false) => self.catch = None,
-            _ => {}
-        }
+    /// The compositor heeds it once it looks for what is under the pointer again.
+    pub(super) fn take_pointer(&self, shell: &Shell, takes: bool) {
+        let surface = self.ink.surface.wl_surface();
+        let nowhere = (!takes).then(|| shell.no_input.wl_region());
+        surface.set_input_region(nowhere);
+        surface.commit();
     }
 
-    /// Shows the surface the compositor has given `size` to; what the ink showed has to be painted
-    /// again.
-    pub(super) fn configure(&mut self, shell: &Shell, surface: &WlSurface, size: (i32, i32)) {
-        if self.is_ink(surface) {
-            self.ink.configure(shell, size);
-            self.size = Some(size);
-            self.canvases.clear();
-        } else if let Some(catch) = &self.catch
-            && self.is_catch(surface)
-        {
-            catch.configure(shell, size);
+    /// Fits to the size the compositor gave the surface, after which what showed has to be painted
+    /// again; says whether it is another one than before.
+    pub(super) fn configure(&mut self, shell: &Shell, size: (i32, i32)) -> bool {
+        // Sway configures every layer surface whenever one appears.
+        if self.size == Some(size) {
+            return false;
         }
+        self.ink.configure(shell, size);
+        self.size = Some(size);
+        self.canvases.clear();
+        true
     }
 
     /// Paints with `scale` buffer pixels per logical pixel from now on; what the ink showed has to
@@ -187,6 +212,11 @@ impl Output {
 
     pub(super) fn damage(&mut self, area: Rect) {
         self.damage.extend(area.intersect(&self.bounds));
+    }
+
+    /// Has everything that shows painted again.
+    pub(super) fn damage_shown(&mut self, picture: &Picture<'_>) {
+        self.damage = picture.shown(self.bounds);
     }
 
     /// Has everything that was painted removed.
@@ -203,19 +233,24 @@ impl Output {
         }
     }
 
+    /// Whether the compositor has yet to show the last picture of where the pointer has `moved`.
+    pub(super) fn has_yet_to_show(&self, moved: &[Point]) -> bool {
+        self.showing
+            && moved.last().is_some_and(|&at| {
+                self.bounds
+                    .intersect(&Rect::spanning(at, at).grown(1.0))
+                    .is_some()
+            })
+    }
+
     /// Lets the next picture show, once the compositor has shown the last one or when it may not wait
     /// for that.
     pub(super) fn shown(&mut self) {
         self.showing = false;
     }
 
-    /// Paints what is damaged with `paint`, which paints an area onto a transparent bitmap, unless
-    /// the compositor has yet to show the last picture.
-    pub(super) fn repaint(
-        &mut self,
-        shell: &Shell,
-        paint: impl Fn(Rect, &mut Pixmap, Transform),
-    ) -> eyre::Result<()> {
+    /// Paints what is damaged, unless the compositor has yet to show the last picture.
+    pub(super) fn repaint(&mut self, shell: &Shell, picture: &Picture<'_>) -> eyre::Result<()> {
         let Some((width, height)) = self.size else {
             return Ok(());
         };
@@ -240,7 +275,8 @@ impl Output {
         let free = match free {
             Some(free) => free,
             None => {
-                self.canvases.push(Canvas::new(shell, &size, self.bounds)?);
+                let shown = picture.shown(self.bounds);
+                self.canvases.push(Canvas::new(shell, &size, shown)?);
                 self.canvases.len() - 1
             }
         };
@@ -252,7 +288,7 @@ impl Output {
             y: self.bounds.y,
         };
         for stale in std::mem::take(&mut canvas.stale) {
-            canvas.paint(&size, stale, origin, self.scale, &paint);
+            canvas.paint(&size, stale, origin, self.scale, picture);
         }
         let surface = self.ink.surface.wl_surface();
         for damaged in damage {
@@ -277,7 +313,8 @@ impl Drop for Output {
 }
 
 impl Canvas {
-    fn new(shell: &Shell, size: &PixelBounds, bounds: Rect) -> eyre::Result<Self> {
+    /// A transparent buffer, in which `shown` is still to be painted.
+    fn new(shell: &Shell, size: &PixelBounds, shown: Vec<Rect>) -> eyre::Result<Self> {
         let stride = size.width * 4;
         let length = usize::try_from(i64::from(stride) * i64::from(size.height))?;
         let mut pool = SlotPool::new(length, &shell.shm)?;
@@ -285,7 +322,7 @@ impl Canvas {
         Ok(Self {
             pool,
             buffer,
-            stale: vec![bounds],
+            stale: shown,
         })
     }
 
@@ -296,7 +333,7 @@ impl Canvas {
         area: Rect,
         origin: Point,
         scale: f64,
-        paint: impl Fn(Rect, &mut Pixmap, Transform),
+        picture: &Picture<'_>,
     ) {
         let Some(area) = PixelBounds::covering(area, origin, scale, size) else {
             return;
@@ -323,7 +360,7 @@ impl Canvas {
             (-painted.x * scale) as f32,
             (-painted.y * scale) as f32,
         );
-        paint(painted, &mut pixmap, to_pixels);
+        picture.paint(painted, &mut pixmap, to_pixels);
         let Some(pixels) = self.buffer.canvas(&mut self.pool) else {
             return;
         };

@@ -127,6 +127,17 @@ impl Sketch {
         Some(drawing)
     }
 
+    /// Ends the stroke in progress without a drawing, and returns its bounds without the width of
+    /// the ink.
+    pub fn discard(&mut self) -> Option<Rect> {
+        let Gesture::Ink(stroke) = self.gesture.take()? else {
+            return None;
+        };
+        let bounds = stroke.bounds();
+        self.damage.push(bounds.grown(ink::reach(self.scale)));
+        Some(bounds)
+    }
+
     /// Forgets every drawing, one in progress too; the caller blanks the overlay, so only the pill
     /// is left to paint.
     pub fn clear(&mut self) {
@@ -208,7 +219,7 @@ impl Sketch {
     }
 
     /// The areas the drawings and the pill cover.
-    fn shown(&self) -> impl Iterator<Item = Rect> {
+    pub fn shown(&self) -> impl Iterator<Item = Rect> {
         let reach = ink::reach(self.scale);
         self.drawings()
             .map(move |stroke| stroke.bounds().grown(reach))

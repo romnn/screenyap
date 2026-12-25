@@ -191,11 +191,7 @@ impl Overlay {
     /// Lets the user drag out an area of the desktop on the dimmed screen; `None` when they cancel
     /// with a right-click.
     pub async fn select_area(&self) -> eyre::Result<Option<Rect>> {
-        self.ask(|state, area| {
-            state.select_area(area);
-            Ok(())
-        })
-        .await
+        self.ask(State::select_area).await
     }
 
     /// Ends the selection of an area, if one is going on.
@@ -282,6 +278,7 @@ fn run(
     events
         .handle()
         .insert_source(commands, |command, (), state: &mut State| {
+            state.follow_pointer();
             if let Event::Msg(command) = command
                 && let Err(err) = command(state)
             {

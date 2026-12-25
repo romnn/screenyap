@@ -23,17 +23,13 @@ use smithay_client_toolkit::shell::wlr_layer::{
 };
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
-use tiny_skia::Color;
 use tokio::sync::{mpsc, oneshot};
 
-use super::output::{Output, Shell};
+use super::output::{Cover, Output, Picture, Shell};
 use crate::drawing::{FinishedDrawing, Tool};
 use crate::geometry::{Point, Rect};
 use crate::platform::linux::clock::monotonic_now;
 use crate::platform::linux::sketch::{MIN_AREA_SIDE, Sketch};
-
-/// How dark the screen gets while an area is dragged out, as the opacity of black.
-const DIM: u8 = 0x50;
 
 /// The codes of the pointer's buttons, from Linux's `input-event-codes.h`.
 const PRIMARY_BUTTON: u32 = 0x110;
@@ -60,6 +56,30 @@ enum Mode {
     },
 }
 
+impl Mode {
+    /// What shows now, if anything does.
+    fn picture(&self) -> Option<Picture<'_>> {
+        match self {
+            Mode::Hidden | Mode::Starting | Mode::Drawing { hidden: true, .. } => None,
+            Mode::Drawing { sketch, .. } => Some(Picture {
+                sketch,
+                dimmed: false,
+            }),
+            Mode::Selecting { sketch, .. } => Some(Picture {
+                sketch,
+                dimmed: true,
+            }),
+        }
+    }
+
+    /// Has everything that shows on `output` painted again.
+    fn damage_shown(&self, output: &mut Output) {
+        if let Some(picture) = self.picture() {
+            output.damage_shown(&picture);
+        }
+    }
+}
+
 /// All overlay state, owned by its thread.
 pub(super) struct State {
     pub(super) connection: Connection,
@@ -70,7 +90,17 @@ pub(super) struct State {
     pointer: Option<ThemedPointer>,
     /// The outputs with the overlay's surfaces, none while it is hidden.
     outputs: Vec<Output>,
+    /// A surface without a content or a purpose of its own, there while a tool is in use.
+    ///
+    /// Compositors look for what is under the pointer again when a surface comes or goes, and
+    /// not when one starts to take the pointer, so without it a press right after the chord, with
+    /// the pointer at rest, would go to the app.
+    /// Sway looks before a new surface has its content, so the surface that comes cannot be the
+    /// one that takes the pointer.
+    nudge: Option<Cover>,
     mode: Mode,
+    /// Where the pointer has gone since the drag in progress was last taken along.
+    moved: Vec<Point>,
     drawings: mpsc::UnboundedSender<FinishedDrawing>,
 }
 
@@ -91,7 +121,9 @@ impl State {
             shell,
             pointer: None,
             outputs: Vec::new(),
+            nudge: None,
             mode: Mode::Hidden,
+            moved: Vec::new(),
             drawings,
         }
     }
@@ -139,6 +171,7 @@ impl State {
     /// Removes the overlay and forgets every drawing.
     pub(super) fn end(&mut self) {
         self.mode = Mode::Hidden;
+        self.nudge = None;
         self.outputs.clear();
     }
 
@@ -164,8 +197,8 @@ impl State {
             .output_state
             .info(&output)
             .map_or(1.0, |info| f64::from(info.scale_factor));
-        let mut output = Output::new(&self.shell, output, bounds, scale);
-        output.set_catch(&self.shell, self.takes_pointer());
+        let output = Output::new(&self.shell, output, bounds, scale);
+        output.take_pointer(&self.shell, self.takes_pointer());
         self.outputs.push(output);
     }
 
@@ -191,14 +224,19 @@ impl State {
         };
         let finished = sketch.finish(monotonic_now());
         *active = tool;
-        self.set_catches()?;
+        self.pass_pointer()?;
         Ok(finished)
     }
 
-    fn set_catches(&mut self) -> eyre::Result<()> {
-        let takes_pointer = self.takes_pointer();
-        for output in &mut self.outputs {
-            output.set_catch(&self.shell, takes_pointer);
+    /// Has the overlay take the pointer while a tool is in use, and the apps otherwise.
+    fn pass_pointer(&mut self) -> eyre::Result<()> {
+        let takes = self.takes_pointer();
+        for output in &self.outputs {
+            output.take_pointer(&self.shell, takes);
+        }
+        if takes != self.nudge.is_some() {
+            let output = self.outputs.first().filter(|_| takes);
+            self.nudge = output.map(|output| Cover::new(&self.shell, &output.output));
         }
         // Sent at once rather than after the painting, because a press right after the chord goes
         // to whatever the compositor has under the pointer then.
@@ -240,11 +278,15 @@ impl State {
             *hidden = hide;
             // The pill's clock stands still while hidden, as the cut video does.
             sketch.set_paused(hide);
+            let picture = Picture {
+                sketch,
+                dimmed: false,
+            };
             for output in &mut self.outputs {
                 if hide {
                     output.blank(&self.shell);
                 } else {
-                    sketch.repaint(output.bounds);
+                    output.damage_shown(&picture);
                     output.shown();
                 }
             }
@@ -259,18 +301,19 @@ impl State {
     }
 
     /// Lets the user drag out an area of the desktop, which `area` is answered with.
-    pub(super) fn select_area(&mut self, area: oneshot::Sender<Option<Rect>>) {
+    pub(super) fn select_area(&mut self, area: oneshot::Sender<Option<Rect>>) -> eyre::Result<()> {
         if !matches!(self.mode, Mode::Hidden) {
             if area.send(None).is_err() {
                 tracing::debug!("nobody waited for the area");
             }
-            return;
+            return Ok(());
         }
         self.mode = Mode::Selecting {
             sketch: Sketch::new(1.0, None),
             area,
         };
         self.show();
+        self.pass_pointer()
     }
 
     /// Ends the selection of an area, if one is going on.
@@ -281,8 +324,8 @@ impl State {
     }
 
     fn finish_selection(&mut self, chosen: Option<Rect>) {
-        self.outputs.clear();
         if let Mode::Selecting { area, .. } = std::mem::replace(&mut self.mode, Mode::Hidden) {
+            self.end();
             // Whoever waits for the area finds the screen as it was before.
             self.once_applied(move || {
                 if area.send(chosen).is_err() {
@@ -298,45 +341,40 @@ impl State {
         self.connection.display().sync(&self.shell.queue, then);
     }
 
+    /// Takes the drag in progress along where the pointer went, which anything else that happens
+    /// comes after.
+    pub(super) fn follow_pointer(&mut self) {
+        let moved = std::mem::take(&mut self.moved);
+        if let Mode::Drawing { sketch, .. } | Mode::Selecting { sketch, .. } = &mut self.mode {
+            sketch.follow(&moved);
+        }
+    }
+
     /// Paints what changed on every output.
     #[tracing::instrument(level = "debug", skip_all, name = "wayland_repaint")]
     pub(super) fn repaint(&mut self) -> eyre::Result<()> {
-        let (sketch, dimmed) = match &mut self.mode {
-            Mode::Drawing {
-                sketch,
-                hidden: false,
-                ..
-            } => (sketch, false),
-            Mode::Selecting { sketch, .. } => (sketch, true),
-            _ => return Ok(()),
-        };
-        for damaged in sketch.take_damage() {
-            for output in &mut self.outputs {
-                output.damage(damaged);
+        // Motion arrives faster than pictures are shown, and each step painted alone costs as much
+        // as all of them together.
+        if !self
+            .outputs
+            .iter()
+            .any(|output| output.has_yet_to_show(&self.moved))
+        {
+            self.follow_pointer();
+        }
+        if let Mode::Drawing { sketch, .. } | Mode::Selecting { sketch, .. } = &mut self.mode {
+            for damaged in sketch.take_damage() {
+                for output in &mut self.outputs {
+                    output.damage(damaged);
+                }
             }
         }
-        let sketch = &*sketch;
-        for output in &mut self.outputs {
-            output.repaint(&self.shell, |area, pixmap, to_pixels| {
-                if dimmed {
-                    pixmap.fill(Color::from_rgba8(0, 0, 0, DIM));
-                }
-                sketch.paint(area, pixmap, to_pixels);
-            })?;
+        if let Some(picture) = self.mode.picture() {
+            for output in &mut self.outputs {
+                output.repaint(&self.shell, &picture)?;
+            }
         }
         Ok(())
-    }
-
-    /// Has what shows on the output with the surface `ink` painted again.
-    fn repaint_output(&mut self, ink: &WlSurface) {
-        let Some(output) = self.outputs.iter_mut().find(|output| output.is_ink(ink)) else {
-            return;
-        };
-        match &mut self.mode {
-            Mode::Drawing { sketch, .. } => sketch.repaint(output.bounds),
-            Mode::Selecting { .. } => output.damage(output.bounds),
-            Mode::Hidden | Mode::Starting => {}
-        }
     }
 
     fn press(&mut self, button: u32, at: Point) {
@@ -375,18 +413,13 @@ impl State {
                 }
             }
             Mode::Selecting { sketch, .. } => {
-                let Some(FinishedDrawing { bounds, .. }) = sketch.finish(monotonic_now()) else {
-                    return;
-                };
-                if bounds.width >= MIN_AREA_SIDE && bounds.height >= MIN_AREA_SIDE {
-                    self.finish_selection(Some(bounds));
-                } else {
-                    // A click is not an area: the selection waits for a drag, and only a
-                    // right-click cancels it.
-                    sketch.clear();
-                    for output in &mut self.outputs {
-                        output.clear();
-                    }
+                // A click is not an area: the selection waits for a drag, and only a right-click
+                // cancels it.
+                if let Some(area) = sketch.discard()
+                    && area.width >= MIN_AREA_SIDE
+                    && area.height >= MIN_AREA_SIDE
+                {
+                    self.finish_selection(Some(area));
                 }
             }
             Mode::Hidden | Mode::Starting => {}
@@ -407,7 +440,7 @@ impl PointerHandler for State {
             let Some(output) = self
                 .outputs
                 .iter()
-                .find(|output| output.is_catch(&event.surface))
+                .find(|output| output.is_ink(&event.surface))
             else {
                 continue;
             };
@@ -425,18 +458,18 @@ impl PointerHandler for State {
                         tracing::debug!(?err, "failed to show the crosshair");
                     }
                 }
-                PointerEventKind::Motion { .. } => {
-                    if let Mode::Drawing { sketch, .. } | Mode::Selecting { sketch, .. } =
-                        &mut self.mode
-                    {
-                        sketch.follow(&[at]);
-                    }
+                PointerEventKind::Motion { .. } => self.moved.push(at),
+                PointerEventKind::Press { button, .. } => {
+                    self.follow_pointer();
+                    self.press(button, at);
                 }
-                PointerEventKind::Press { button, .. } => self.press(button, at),
                 PointerEventKind::Release {
                     button: PRIMARY_BUTTON,
                     ..
-                } => self.end_drag(),
+                } => {
+                    self.follow_pointer();
+                    self.end_drag();
+                }
                 PointerEventKind::Release { .. }
                 | PointerEventKind::Leave { .. }
                 | PointerEventKind::Axis { .. } => {}
@@ -538,10 +571,16 @@ impl LayerShellHandler for State {
         else {
             return;
         };
-        for output in &mut self.outputs {
-            output.configure(&self.shell, surface, (width, height));
+        if let Some(nudge) = &self.nudge
+            && nudge.is(surface)
+        {
+            nudge.configure(&self.shell, (width, height));
         }
-        self.repaint_output(surface);
+        for output in &mut self.outputs {
+            if output.is_ink(surface) && output.configure(&self.shell, (width, height)) {
+                self.mode.damage_shown(output);
+            }
+        }
     }
 }
 
@@ -626,14 +665,12 @@ impl smithay_client_toolkit::dispatch2::Dispatch2<WpFractionalScaleV1, State> fo
     ) {
         let Self(surface) = self;
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
-            if let Some(output) = state
-                .outputs
-                .iter_mut()
-                .find(|output| output.is_ink(surface))
-            {
-                output.set_scale(f64::from(scale) / 120.0);
+            for output in &mut state.outputs {
+                if output.is_ink(surface) {
+                    output.set_scale(f64::from(scale) / 120.0);
+                    state.mode.damage_shown(output);
+                }
             }
-            state.repaint_output(surface);
         }
     }
 }
