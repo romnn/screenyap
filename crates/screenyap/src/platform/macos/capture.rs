@@ -166,22 +166,24 @@ impl Capture {
         let stream = match open_stream(&shared.0, source, video, &queue, &recorder) {
             Ok(stream) => stream,
             Err(err) => {
-                cancel(&queue, &recorder).await;
+                discard(&queue, &recorder).await;
                 return Err(err);
             }
         };
         if let Err(err) = start_stream(&stream).await {
-            cancel(&queue, &recorder).await;
+            discard(&queue, &recorder).await;
             return Err(err);
         }
         schedule_tick(&queue, Arc::clone(&recorder));
 
         let started = wait_for_start(&recorder, &frames, &progress, &request.cancellation).await;
-        if let Err(failure) = started {
+        // A capture that started after all is kept, and the daemon stops it as any other take.
+        if let Err(failure) = started
+            && discard(&queue, &recorder).await
+        {
             if let Err(err) = stop_stream(&stream).await {
                 tracing::debug!(?err, "failed to stop the capture that did not start");
             }
-            cancel(&queue, &recorder).await;
             return Err(failure);
         }
         Ok(Self {
@@ -324,8 +326,6 @@ async fn wait_for_start(
     };
     let mut ended = progress.clone();
     tokio::select! {
-        // A capture that has started is kept, whatever else came at the same moment.
-        biased;
         started = ready => started,
         stopped = ended.wait_for(|progress| matches!(progress, Progress::Ended(_))) => {
             match stopped.as_deref() {
@@ -342,21 +342,24 @@ async fn wait_for_start(
     }
 }
 
-/// Discards the file of a capture that did not start, once the queue has handled every sample.
-async fn cancel(queue: &DispatchQueue, recorder: &Arc<Recorder>) {
-    let (done, cancelled) = oneshot::channel();
+/// Discards the file of a capture that has not started, and says whether it did.
+///
+/// The queue that writes the samples decides, so no sample comes between the decision and the
+/// end of the file.
+async fn discard(queue: &DispatchQueue, recorder: &Arc<Recorder>) -> bool {
+    let (done, discarded) = oneshot::channel();
     queue.exec_async({
         let recorder = Arc::clone(recorder);
         move || {
-            recorder.cancel();
-            if done.send(()).is_err() {
+            if done.send(recorder.discard()).is_err() {
                 tracing::debug!("nobody waited for the capture to be discarded");
             }
         }
     });
-    if cancelled.await.is_err() {
-        tracing::debug!("the capture queue dropped the cancellation");
-    }
+    discarded.await.unwrap_or_else(|_| {
+        tracing::debug!("the capture queue dropped the request to discard the capture");
+        true
+    })
 }
 
 /// Runs the recorder's tick on `queue` every frame interval until the file is done.
@@ -741,14 +744,18 @@ impl Recorder {
         unsafe { writer.finishWritingWithCompletionHandler(&handler) };
     }
 
-    /// Discards the file, which the writer removes.
+    /// Discards the file, which the writer removes, unless the capture has started, which it has
+    /// once the writer took audio and video; says whether nothing is recorded.
     #[expect(
         unsafe_code,
         reason = "cancelling a writer is an FFI call objc2 marks unsafe"
     )]
-    fn cancel(&self) {
+    fn discard(&self) -> bool {
+        if *self.heard.borrow() && self.timing.video_started() {
+            return false;
+        }
         let Some(writing) = self.writing.lock().take() else {
-            return;
+            return true;
         };
         // SAFETY: cancelling is allowed in any state, and nothing appends afterwards.
         unsafe { writing.writer.cancelWriting() };
@@ -758,6 +765,7 @@ impl Recorder {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => tracing::warn!(?err, "failed to remove the video of a failed capture"),
         }
+        true
     }
 }
 
