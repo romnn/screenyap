@@ -273,6 +273,9 @@ fn static_pad(element: &gst::Element, name: &str) -> eyre::Result<gst::Pad> {
 ///
 /// The picture's pixels can differ from desktop coordinates, under fractional scaling for one,
 /// so the crop can only be computed from the negotiated caps.
+///
+/// The video keeps the size of the first picture, and an MP4 cannot change it, so the capture ends
+/// when a later one has another size, because the monitor was turned or its resolution changed.
 pub(super) fn size_from_negotiated_caps(
     pipeline: &gst::Pipeline,
     monitor: Rect,
@@ -282,7 +285,7 @@ pub(super) fn size_from_negotiated_caps(
     let size = element(pipeline, "size")?;
     let pictures = static_pad(&crop, "sink")?;
     let (sender, receiver) = oneshot::channel();
-    let negotiated = Arc::new(parking_lot::Mutex::new(None));
+    let picture = Arc::new(parking_lot::Mutex::new(PictureSize::Unknown));
     // Setting the crop and the size asks every element before them to negotiate again. PipeWire's
     // source does so by leaving the stream and joining it anew, which loses the first picture, the
     // only one of a still screen, and which the portal of wlroots does not survive. Its format does
@@ -294,8 +297,8 @@ pub(super) fn size_from_negotiated_caps(
         }
     });
     pictures.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, {
-        let negotiated = Arc::clone(&negotiated);
-        move |_, info| {
+        let picture = Arc::clone(&picture);
+        move |pictures, info| {
             let Some(gst::EventView::Caps(caps)) = info.event().map(|event| event.view()) else {
                 return gst::PadProbeReturn::Ok;
             };
@@ -312,6 +315,18 @@ pub(super) fn size_from_negotiated_caps(
                 width: u32::try_from(width).unwrap_or(0),
                 height: u32::try_from(height).unwrap_or(0),
             };
+            let known = *picture.lock();
+            if let PictureSize::Settled(settled) = known {
+                if settled == pixels {
+                    return gst::PadProbeReturn::Ok;
+                }
+                tracing::warn!(
+                    ?pixels,
+                    "the monitor changed its size; ending the recording"
+                );
+                pictures.send_event(gst::event::Eos::new());
+                return gst::PadProbeReturn::Drop;
+            }
             let plan = CropPlan::new(monitor, region, pixels);
             tracing::info!(?pixels, ?plan, "capture negotiated");
             crop.set_property("left", plan.left);
@@ -326,7 +341,7 @@ pub(super) fn size_from_negotiated_caps(
                     .field("height", i32::try_from(video.height).unwrap_or(i32::MAX))
                     .build(),
             );
-            *negotiated.lock() = Some(plan.mapping);
+            *picture.lock() = PictureSize::Announced(pixels, plan.mapping);
             gst::PadProbeReturn::Ok
         }
     });
@@ -334,15 +349,28 @@ pub(super) fn size_from_negotiated_caps(
     // size negotiated by the first picture is the one it has.
     let sender = parking_lot::Mutex::new(Some(sender));
     pictures.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-        if let Some(mapping) = *negotiated.lock()
-            && let Some(sender) = sender.lock().take()
-            && sender.send(mapping).is_err()
-        {
-            tracing::debug!("capture start was abandoned");
+        let mut picture = picture.lock();
+        if let PictureSize::Announced(pixels, mapping) = *picture {
+            *picture = PictureSize::Settled(pixels);
+            if let Some(sender) = sender.lock().take()
+                && sender.send(mapping).is_err()
+            {
+                tracing::debug!("capture start was abandoned");
+            }
         }
         gst::PadProbeReturn::Remove
     });
     Ok(receiver)
+}
+
+/// What is known of the size of a capture's pictures.
+#[derive(Clone, Copy)]
+enum PictureSize {
+    Unknown,
+    /// The size negotiated last, before any picture, and the mapping it leads to.
+    Announced(PixelSize, VideoMapping),
+    /// The first picture's size.
+    Settled(PixelSize),
 }
 
 /// Drops each track's buffers from before time zero and inside a cut, as [`Timing`] decides,
@@ -1181,6 +1209,54 @@ mod tests {
             (160_i32, 400_i32)
         );
         assert_eq!(asked_again.load(Ordering::Relaxed), 0);
+        pipeline.set_state(gst::State::Null)?;
+        Ok(())
+    }
+
+    /// A monitor that is turned or gets another resolution during a take ends the capture, since
+    /// a video that changes its size does not play.
+    #[test]
+    fn a_picture_of_another_size_ends_the_capture() -> eyre::Result<()> {
+        gst::init()?;
+        let pipeline = gst::parse::launch(
+            "appsrc name=src format=time ! videocrop name=crop ! videoscale \
+             ! capsfilter name=size ! appsink name=out sync=false",
+        )?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| eyre::eyre!("not a pipeline"))?;
+        let source = app_source(&pipeline)?;
+        let sink = element(&pipeline, "out")?
+            .downcast::<gst_app::AppSink>()
+            .map_err(|_| eyre::eyre!("not an appsink"))?;
+        let monitor = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 64.0,
+            height: 36.0,
+        };
+        let _mapping = size_from_negotiated_caps(&pipeline, monitor, monitor)?;
+        pipeline.set_state(gst::State::Playing)?;
+
+        for (width, height) in [(64_u8, 36_u8), (64, 36), (36, 64)] {
+            let caps = gst::Caps::builder("video/x-raw")
+                .field("format", "BGRx")
+                .field("width", i32::from(width))
+                .field("height", i32::from(height))
+                .field("framerate", gst::Fraction::new(60, 1))
+                .build();
+            source.set_caps(Some(&caps));
+            let bytes = usize::from(width) * usize::from(height) * 4;
+            source.push_buffer(gst::Buffer::from_mut_slice(vec![0_u8; bytes]))?;
+        }
+
+        let mut sizes = Vec::new();
+        while let Some(picture) = sink.try_pull_sample(gst::ClockTime::from_seconds(5)) {
+            let caps = picture.caps().ok_or_else(|| eyre::eyre!("no caps"))?;
+            let picture = caps.structure(0).ok_or_else(|| eyre::eyre!("no size"))?;
+            sizes.push((picture.get::<i32>("width")?, picture.get::<i32>("height")?));
+        }
+        assert_eq!(sizes, [(64, 36), (64, 36)]);
+        assert!(sink.is_eos());
         pipeline.set_state(gst::State::Null)?;
         Ok(())
     }

@@ -23,6 +23,7 @@
 - **On KDE Plasma, Sway and Hyprland, drawings and the recording pill are sharp on every monitor, whatever its scale.**
 - **On Sway, a rotated monitor is recorded the way you see it, with its drawings,** instead of on its side.
 - **On Hyprland, drawings are in place on scaled monitors and on every monitor.** It needs xdg-desktop-portal-hyprland 1.4 or newer.
+- **On Hyprland, changing the resolution during a recording ends and saves it,** instead of leaving a video that does not play.
 - **In X11 sessions, a fast pen stroke takes about half the processor time.** Drawings are painted at most once for each picture the screen shows.
 - **On Linux, a recording whose video encoder fails keeps everything recorded until then, even when that is less than a second.** It says what failed.
 - **A recording that fills the disk ends while there is still room for its drawings and transcript, instead of losing them.** screenyap needs 512 MB free to record, and says so.
