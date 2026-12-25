@@ -14,7 +14,7 @@ use crate::keys::KeyTracker;
 use crate::keys::{RecordingKind, Toggle};
 use crate::platform::{Cancellation, Click, Desktop, DesktopEvents, TakeId};
 use crate::quit::QuitRequest;
-use crate::recording::{ActiveRecording, StoppedRecording};
+use crate::recording::{ActiveRecording, Added, StoppedRecording};
 use crate::transcribe::Transcriber;
 
 /// What the daemon needs to run.
@@ -172,7 +172,7 @@ pub async fn run(options: Options) -> eyre::Result<()> {
             Some(take) = stops.recv(), if !starting => daemon.stop_take(take).await,
             Some(drawing) = daemon.events.drawings.recv(), if !starting => {
                 if let Current::Recording(active) = &mut daemon.current
-                    && active.add_drawing(&drawing)
+                    && active.add_drawing(&drawing) == Added::FirstOutside
                 {
                     report_outside(&daemon.desktop);
                 }
@@ -301,7 +301,7 @@ impl Daemon {
             tracing::warn!(?err, "failed to put the drawing tool away");
         }
         while let Ok(drawing) = self.events.drawings.try_recv() {
-            if active.add_drawing(&drawing) {
+            if active.add_drawing(&drawing) == Added::FirstOutside {
                 report_outside(&self.desktop);
             }
         }

@@ -25,7 +25,9 @@ pub use input::setup;
 pub use sound::play;
 
 use crate::drawing::{FinishedDrawing, Tool};
+use crate::geometry::{Point, Rect};
 use crate::keys::{Action, KeyTracker};
+use crate::platform::placement::place_on_monitors;
 use crate::platform::{Cancellation, CaptureRequest, Click, DesktopEvents, TakeId, WindowInfo};
 use x11::Overlay;
 
@@ -39,6 +41,24 @@ pub fn block_on(
     future: impl Future<Output = eyre::Result<()>> + Send + 'static,
 ) -> eyre::Result<()> {
     runtime.block_on(future)
+}
+
+/// An area to record, in the coordinates it was found in.
+#[derive(Clone, Copy, Debug)]
+pub enum Region {
+    /// In the compositor's logical coordinates, which the GNOME Shell extension draws in.
+    Logical(Rect),
+    /// In the X screen's pixels, which the X11 overlay draws in, and on which the user drags an
+    /// area out whoever draws the take.
+    OnX(Rect),
+}
+
+impl Region {
+    fn rect(self) -> Rect {
+        match self {
+            Region::Logical(rect) | Region::OnX(rect) => rect,
+        }
+    }
 }
 
 /// The kind of session, which decides where the screen comes from.
@@ -568,15 +588,10 @@ impl Desktop {
         &self,
         cancellation: &Cancellation,
     ) -> eyre::Result<Option<WindowInfo>> {
-        if let Some(extension) = self.overlays.drawing_extension() {
-            if let Some(window) = extension.focused_window().await? {
-                return Ok(Some(window));
-            }
-            // Whoever the user drags the area out on also draws the take, so both agree on where
-            // it is.
-            self.overlays
-                .extension_draws
-                .store(false, Ordering::Release);
+        if let Some(extension) = self.overlays.drawing_extension()
+            && let Some(window) = extension.focused_window().await?
+        {
+            return Ok(Some(window));
         }
         if self.session == Session::X11
             && let Some(window) = self.overlays.x11.focused_window().await?
@@ -607,33 +622,17 @@ impl Desktop {
                 None
             }
         };
-        Ok(area.map(|frame| WindowInfo { frame, title: None }))
+        Ok(area.map(|area| WindowInfo {
+            frame: Region::OnX(area),
+            title: None,
+        }))
     }
 
     /// Starts recording the screen and the microphone.
     pub async fn start_capture(&self, request: CaptureRequest) -> eyre::Result<Capture> {
-        match (self.session, self.overlays.drawing_extension()) {
-            // The extension works in the compositor's logical coordinates, which the portal uses
-            // too.
-            (Session::Wayland, Some(extension)) => {
-                let screen = Screen::Portal {
-                    monitors: None,
-                    in_use: extension.current_monitor().await?,
-                };
-                Capture::start(request, screen).await
-            }
-            (Session::Wayland, None) => {
-                let monitors = self.overlays.x11.monitors().await?;
-                Capture::start(
-                    request,
-                    Screen::Portal {
-                        monitors: Some(&monitors),
-                        in_use: None,
-                    },
-                )
-                .await
-            }
-            (Session::X11, _) => {
+        match self.session {
+            Session::Wayland => self.start_portal_capture(request).await,
+            Session::X11 => {
                 let changes = self.overlays.x11.screen_changes();
                 let monitors = self.overlays.x11.monitors().await?;
                 let pointer = self.overlays.x11.pointer().await?;
@@ -656,6 +655,40 @@ impl Desktop {
                 Ok(capture)
             }
         }
+    }
+
+    /// Starts recording through the ScreenCast portal, of the monitor that holds the most of the
+    /// requested region, or for the whole screen of the one the pointer is on, as far as the
+    /// desktop says where that is.
+    async fn start_portal_capture(&self, request: CaptureRequest) -> eyre::Result<Capture> {
+        let extension = self.overlays.drawing_extension();
+        let (x_monitors, desktop) = match (extension, request.region) {
+            (Some(extension), None | Some(Region::Logical(_))) => {
+                (None, extension.desktop().await?)
+            }
+            _ => (Some(self.overlays.x11.monitors().await?), None),
+        };
+        let region = request.region.map(Region::rect);
+        let wanted = match (&x_monitors, desktop) {
+            (None, Some(desktop)) => Some(place_on_monitors(
+                &desktop.monitors,
+                desktop.pointer,
+                region,
+            )?),
+            // An X client under Wayland does not know where the pointer is, which places only a
+            // recording of the whole screen.
+            (Some(monitors), _) if region.is_some() => {
+                let nowhere = Point { x: 0.0, y: 0.0 };
+                Some(place_on_monitors(monitors, nowhere, region)?)
+            }
+            _ => None,
+        };
+        let screen = Screen::Portal {
+            monitors: x_monitors.as_deref(),
+            wanted: wanted.map(|placement| placement.monitor),
+            draws_logical: extension.is_some(),
+        };
+        Capture::start(request, screen).await
     }
 
     /// Resolves when the overlay can no longer draw, with the reason.

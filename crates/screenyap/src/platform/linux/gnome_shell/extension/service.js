@@ -41,8 +41,8 @@ const INTERFACE = `
     <method name="FocusedWindow">
       <arg name="window" type="s" direction="out"/>
     </method>
-    <method name="CurrentMonitor">
-      <arg name="monitor" type="s" direction="out"/>
+    <method name="Desktop">
+      <arg name="desktop" type="s" direction="out"/>
     </method>
     <method name="CopyToClipboard">
       <arg name="text" type="s" direction="in"/>
@@ -137,10 +137,13 @@ export class Service {
         return JSON.stringify({frame: {x, y, width, height}, title: window.get_title() ?? null});
     }
 
-    // The monitor the pointer is on.
-    CurrentMonitor() {
-        const {x, y, width, height} = Main.layoutManager.currentMonitor;
-        return JSON.stringify({x, y, width, height});
+    // The monitors, and where the pointer is among them.
+    Desktop() {
+        const [x, y] = global.get_pointer();
+        const monitors = Main.layoutManager.monitors.map(monitor => ({
+            x: monitor.x, y: monitor.y, width: monitor.width, height: monitor.height,
+        }));
+        return JSON.stringify({monitors, pointer: {x, y}});
     }
 
     CopyToClipboard(text) {

@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::clock::MonotonicTime;
 use crate::drawing::FinishedDrawing;
-use crate::geometry::{Point, Rect};
+use crate::geometry::Point;
 use crate::keys::Toggle;
 
 mod placement;
@@ -29,7 +29,7 @@ cfg_select! {
     }
 }
 
-pub use imp::{Capture, Desktop, Muted, block_on, play, read_frames, setup};
+pub use imp::{Capture, Desktop, Muted, Region, block_on, play, read_frames, setup};
 
 /// The frame rate of every recording.
 pub const FRAMES_PER_SECOND: u32 = 60;
@@ -95,8 +95,7 @@ pub struct TakeId(pub u64);
 /// The window, or the area standing in for it, that a window recording records.
 #[derive(Clone, Debug)]
 pub struct WindowInfo {
-    /// The area in desktop coordinates.
-    pub frame: Rect,
+    pub frame: Region,
     /// The window's title, where the desktop names the window.
     pub title: Option<String>,
 }
@@ -135,8 +134,8 @@ impl Cancellation {
 pub struct CaptureRequest {
     /// The file the video is written to.
     pub video: PathBuf,
-    /// The part of the desktop to record, in desktop coordinates; the whole monitor if `None`.
-    pub region: Option<Rect>,
+    /// The part of the desktop to record; the whole monitor if `None`.
+    pub region: Option<Region>,
     /// Ends a start that is taken back, as one that failed.
     pub cancellation: Cancellation,
 }

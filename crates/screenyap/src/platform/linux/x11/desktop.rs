@@ -9,7 +9,7 @@ use x11rb::rust_connection::RustConnection;
 
 use super::setup::Setup;
 use crate::geometry::{Point, Rect};
-use crate::platform::WindowInfo;
+use crate::platform::{Region, WindowInfo};
 
 /// The monitors' areas in X screen pixels.
 pub(super) fn monitors(
@@ -126,7 +126,7 @@ fn describe_focused_window(
         height: f64::from(geometry.height) + top + bottom,
     };
     Ok(Some(WindowInfo {
-        frame,
+        frame: Region::OnX(frame),
         title: title(connection, setup, window)?,
     }))
 }

@@ -51,15 +51,19 @@ pub(super) fn shared_monitors() -> Vec<SharedMonitor> {
 }
 
 /// Adds to the `shared` monitors that `monitor` was shared now, with the `token` that shares it
-/// again, if the user lets the portal remember it; the token `used` for it works only once and is
-/// forgotten.
+/// again, if the user lets the portal remember it.
+///
+/// The token `used` for it works only once and is forgotten, and so is every monitor that `monitor`
+/// overlaps, which is from before the monitors were rearranged.
 fn remember(
     shared: &mut Vec<SharedMonitor>,
     monitor: Rect,
     token: Option<&str>,
     used: Option<&str>,
 ) {
-    shared.retain(|known| known.monitor != monitor && Some(known.token.as_str()) != used);
+    shared.retain(|known| {
+        known.monitor.intersect(&monitor).is_none() && Some(known.token.as_str()) != used
+    });
     if let Some(token) = token {
         let token = token.to_owned();
         shared.insert(0, SharedMonitor { monitor, token });
@@ -225,8 +229,16 @@ mod tests {
             [(left, "c".to_owned()), (right, "b".to_owned())]
         );
 
-        // The monitors were swapped, and the user does not let the portal remember the choice.
-        remember(&mut shared, right, None, Some("c"));
+        // A wider monitor took the left one's place, so neither old place exists any more.
+        let wide = Rect {
+            width: 2560.0,
+            ..left
+        };
+        remember(&mut shared, wide, Some("d"), None);
+        assert_eq!(known(&shared), [(wide, "d".to_owned())]);
+
+        // The token shared another monitor, which the user does not let the portal remember.
+        remember(&mut shared, monitor(2560.0), None, Some("d"));
         assert_eq!(known(&shared), []);
     }
 }

@@ -1,6 +1,6 @@
 # 24. A take uses any GNOME Shell extension that can draw it, and says when none can
 
-**Status:** accepted; amended by [ADR 52](0052-a-screen-recording-under-wayland-shows-the-monitor-in-use.md), under which the X11 overlay draws a take of an area dragged out on it · **Date:** 2026-12-05 · **Supersedes:** the protocol check in [ADR 11](0011-linux-draws-through-one-x11-overlay.md)
+**Status:** accepted · **Date:** 2026-12-05 · **Supersedes:** the protocol check in [ADR 11](0011-linux-draws-through-one-x11-overlay.md)
 
 ## Context
 

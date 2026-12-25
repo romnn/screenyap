@@ -38,7 +38,7 @@ use crate::clock::MonotonicTime;
 use crate::geometry::{Point, Rect};
 use crate::platform::placement::{Placement, place_on_monitors};
 use crate::platform::timing::Timing;
-use crate::platform::{CaptureRequest, CaptureSummary};
+use crate::platform::{CaptureRequest, CaptureSummary, Region};
 use crate::video::{Frame, VideoMapping};
 use pipeline::Progress;
 use portal::PortalSession;
@@ -62,15 +62,17 @@ pub struct Capture {
 #[derive(Debug)]
 pub enum Screen<'a> {
     /// The ScreenCast portal shares a monitor, which the user picks unless the portal remembers.
-    ///
-    /// `monitors` are the overlay's monitor areas; the one the portal shares is found among
-    /// them, so the request's region and the drawings use overlay coordinates throughout.
-    /// `None` means the overlay uses the compositor's logical coordinates, as the portal does.
-    /// A recording of the whole screen shows the monitor `in_use`, in the same coordinates, where
-    /// the desktop says which that is, and else the one shared last.
     Portal {
+        /// The X screen's monitors, when the request's region is in its pixels or the X11 overlay
+        /// draws; the one the portal shares is found among them.
+        /// `None` means that everything is in the compositor's logical coordinates, as the portal
+        /// is.
         monitors: Option<&'a [Rect]>,
-        in_use: Option<Rect>,
+        /// The monitor to record, in the same coordinates, or `None` when the desktop does not say
+        /// where the pointer is, which records the monitor shared last.
+        wanted: Option<Rect>,
+        /// Whether whoever draws the take uses the compositor's logical coordinates.
+        draws_logical: bool,
     },
     /// The X server's screen, in which the overlay's coordinates are the screen's pixels.
     ///
@@ -116,9 +118,11 @@ impl Capture {
     /// a first frame.
     pub async fn start(request: CaptureRequest, screen: Screen<'_>) -> eyre::Result<Self> {
         match screen {
-            Screen::Portal { monitors, in_use } => {
-                Self::start_portal(request, monitors, in_use).await
-            }
+            Screen::Portal {
+                monitors,
+                wanted,
+                draws_logical,
+            } => Self::start_portal(request, monitors, wanted, draws_logical).await,
             Screen::X11 {
                 monitors,
                 pointer,
@@ -136,23 +140,37 @@ impl Capture {
     async fn start_portal(
         request: CaptureRequest,
         monitors: Option<&[Rect]>,
-        in_use: Option<Rect>,
+        wanted: Option<Rect>,
+        draws_logical: bool,
     ) -> eyre::Result<Self> {
-        let wanted = request.region.or(in_use);
-        let shared = portal::shared_monitors();
+        let region = request.region.map(Region::rect);
+        // Which of the `monitors` a monitor in the portal's coordinates is.
+        let find = |shared: Rect| match monitors {
+            Some(monitors) => crop::matching_monitor(shared, monitors),
+            None => Some(shared),
+        };
+        let known = portal::shared_monitors();
         let again = match wanted {
-            Some(area) => most_of(&shared, monitors, area),
-            None => shared.first(),
+            Some(wanted) => known
+                .iter()
+                .find(|known| find(known.monitor) == Some(wanted)),
+            None => known.first(),
         };
         let mut stream = portal::open_portal_stream(again, &request.cancellation).await?;
-        if again.is_some() && place(stream.monitor, monitors, wanted).is_err() {
-            // The monitors were rearranged since, so the portal asks which one to share.
+        let right = match wanted {
+            Some(wanted) => find(stream.monitor) == Some(wanted),
+            None => place(stream.monitor, find(stream.monitor), region).is_ok(),
+        };
+        if again.is_some() && !right {
+            // The token shared another monitor, after the monitors were rearranged, so the portal
+            // asks which one to share.
             portal::close_portal(stream.session).await;
             stream = portal::open_portal_stream(None, &request.cancellation).await?;
         }
         // For the whole screen, whichever monitor the user picked is the right one.
-        let placed = place(stream.monitor, monitors, request.region);
+        let placed = place(stream.monitor, find(stream.monitor), region);
         let Placement { monitor, region } = match placed {
+            Ok(placement) if draws_logical => crop::in_logical(placement, stream.monitor),
             Ok(placement) => placement,
             Err(err) => {
                 portal::close_portal(stream.session).await;
@@ -180,7 +198,8 @@ impl Capture {
         pointer: Point,
         changes: watch::Receiver<u64>,
     ) -> eyre::Result<Self> {
-        let Placement { region, .. } = place_on_monitors(monitors, pointer, request.region)?;
+        let Placement { region, .. } =
+            place_on_monitors(monitors, pointer, request.region.map(Region::rect))?;
         let screen = x11::Screen {
             area: region,
             changes,
@@ -416,34 +435,12 @@ fn remove_empty_video(video: &Path) {
     }
 }
 
-/// The one of the `shared` monitors that holds the most of `area`, if any holds some.
-fn most_of<'a>(
-    shared: &'a [portal::SharedMonitor],
-    monitors: Option<&[Rect]>,
-    area: Rect,
-) -> Option<&'a portal::SharedMonitor> {
-    let held = |shared: &portal::SharedMonitor| {
-        let placement = place(shared.monitor, monitors, Some(area)).ok()?;
-        Some(placement.region.area())
-    };
-    shared
-        .iter()
-        .filter_map(|shared| Some((held(shared)?, shared)))
-        .max_by(|(a, _), (b, _)| a.total_cmp(b))
-        .map(|(_, shared)| shared)
-}
-
-/// Places the requested `region` on the `shared` monitor, given in the compositor's logical
+/// Places the requested `region` on the `shared` monitor, which was `found` in the region's
 /// coordinates; a recording covers one monitor.
-fn place(shared: Rect, monitors: Option<&[Rect]>, region: Option<Rect>) -> eyre::Result<Placement> {
-    let monitor = match monitors {
-        Some(monitors) => crop::matching_monitor(shared, monitors).ok_or_else(|| {
-            eyre::eyre!(
-                "the shared monitor at {shared:?} is not among the X screen's monitors {monitors:?}"
-            )
-        })?,
-        None => shared,
-    };
+fn place(shared: Rect, found: Option<Rect>, region: Option<Rect>) -> eyre::Result<Placement> {
+    let monitor = found.ok_or_else(|| {
+        eyre::eyre!("the shared monitor at {shared:?} is not among the X screen's monitors")
+    })?;
     let region = match region {
         Some(region) => region.intersect(&monitor).ok_or_else(|| {
             eyre::eyre!("the area to record is not on the monitor chosen to share")
