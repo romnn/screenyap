@@ -87,7 +87,10 @@ enum Mode {
         from: Option<Point>,
         to: Point,
         outline: Retained<CAShapeLayer>,
-        reply: Option<oneshot::Sender<Option<Rect>>>,
+        /// The area, once it is dragged out; `None` when the user cancels.
+        area: Option<Rect>,
+        /// Gets `area` once the panel is gone.
+        reply: oneshot::Sender<Option<Rect>>,
     },
 }
 
@@ -145,7 +148,8 @@ pub fn select(
             from: None,
             to: Point { x: 0.0, y: 0.0 },
             outline,
-            reply: Some(reply),
+            area: None,
+            reply,
         },
         Some(DIM_ALPHA),
     )
@@ -159,10 +163,8 @@ pub fn end() {
     overlay.panel.orderOut(None);
     overlay.panel.close();
     overlay.canvas.removeFromSuperlayer();
-    if let Mode::Selecting {
-        reply: Some(reply), ..
-    } = overlay.mode
-        && reply.send(None).is_err()
+    if let Mode::Selecting { area, reply, .. } = overlay.mode
+        && reply.send(area).is_err()
     {
         tracing::debug!("nobody waited for the area");
     }
@@ -353,25 +355,13 @@ impl Overlay {
                 *to = at;
                 self.draw_outline(origin);
             }
-            (
-                Mode::Selecting {
-                    from, to, reply, ..
-                },
-                Pointer::Select,
-            ) => {
+            (Mode::Selecting { from, to, area, .. }, Pointer::Select) => {
                 // Only the dimmed display can be chosen, wherever the drag ended.
-                let area =
-                    from.and_then(|from| Rect::spanning(from, *to).intersect(&self.display.bounds));
-                let meant =
-                    area.filter(|area| area.width >= MIN_AREA_SIDE && area.height >= MIN_AREA_SIDE);
-                if let Some(reply) = reply.take()
-                    && reply.send(meant).is_err()
-                {
-                    tracing::debug!("nobody waited for the area");
-                }
+                *area = from
+                    .and_then(|from| Rect::spanning(from, *to).intersect(&self.display.bounds))
+                    .filter(|area| area.width >= MIN_AREA_SIDE && area.height >= MIN_AREA_SIDE);
                 return true;
             }
-            // Closing the panel answers that there is no area.
             (Mode::Selecting { .. }, Pointer::CancelSelection) => return true,
             _ => {}
         }

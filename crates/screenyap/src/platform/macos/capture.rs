@@ -751,7 +751,7 @@ impl Recorder {
         reason = "cancelling a writer is an FFI call objc2 marks unsafe"
     )]
     fn discard(&self) -> bool {
-        if *self.heard.borrow() && self.timing.video_started() {
+        if *self.heard.borrow() && self.frames.borrow().is_some() {
             return false;
         }
         let Some(writing) = self.writing.lock().take() else {
