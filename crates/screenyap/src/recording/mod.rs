@@ -22,6 +22,7 @@ use crate::video::Frame;
 use stills::FRAMES_DIR;
 
 mod document;
+mod room;
 mod speech_frames;
 mod stills;
 mod strips;
@@ -36,6 +37,10 @@ const SHOW_SETTLE: Duration = Duration::from_millis(80);
 /// How soon after a pen drawing's last stroke a pen stroke must start to join it, as part of one
 /// gesture such as an icon or an arrow.
 const GESTURE_PAUSE: Duration = Duration::from_millis(1500);
+
+/// How often a take looks whether the disk has room for more video, a second of which is a few
+/// megabytes.
+const ROOM_CHECK: Duration = Duration::from_secs(1);
 
 /// A recording folder's name: the local time its take started, to the second.
 const FOLDER_NAME: &str = "%Y-%m-%d_%H-%M-%S";
@@ -66,6 +71,10 @@ pub struct ActiveRecording {
     hidden: bool,
     /// Where in the video each cut is, in order, which bounds the still searches before it.
     cuts: watch::Sender<Vec<Duration>>,
+    /// When to look again whether the disk has room for more video.
+    room_checks: tokio::time::Interval,
+    /// Whether the disk ran out of room, which ends the take.
+    out_of_room: bool,
 }
 
 /// What the user should hear of a drawing that was added to a take.
@@ -269,6 +278,8 @@ impl ActiveRecording {
             recording_pill,
             hidden: false,
             cuts: watch::Sender::new(Vec::new()),
+            room_checks: tokio::time::interval(ROOM_CHECK),
+            out_of_room: false,
         }))
     }
 
@@ -429,10 +440,20 @@ impl ActiveRecording {
         });
     }
 
-    /// Resolves when the capture ends on its own, such as when the user stops the sharing from
-    /// the desktop.
-    pub async fn ended(&self) {
-        self.capture.ended().await;
+    /// Resolves when the take ends on its own: the capture ends, such as when the user stops the
+    /// sharing from the desktop, or the disk has no room for more video.
+    pub async fn ended(&mut self) {
+        while !self.out_of_room {
+            tokio::select! {
+                () = self.capture.ended() => return,
+                _ = self.room_checks.tick() => self.out_of_room = !room::for_video(&self.folder),
+            }
+        }
+    }
+
+    /// Whether the take ended because the disk has no room for more video.
+    pub fn out_of_room(&self) -> bool {
+        self.out_of_room
     }
 
     /// Ends the take's timeline now, so nothing captured from here on reaches the video or the
@@ -461,6 +482,7 @@ impl ActiveRecording {
             clicks,
             recording_pill,
             cuts,
+            out_of_room,
             ..
         } = self;
         // No stroke comes after the stop.
@@ -481,6 +503,7 @@ impl ActiveRecording {
             clicks,
             recording_pill,
             cuts,
+            out_of_room,
         }
     }
 }
@@ -501,6 +524,7 @@ pub struct SavingRecording {
     /// It closes once the capture is finished, which ends the still searches still waiting for a
     /// frame.
     cuts: watch::Sender<Vec<Duration>>,
+    out_of_room: bool,
 }
 
 impl SavingRecording {
@@ -517,6 +541,7 @@ impl SavingRecording {
             clicks,
             recording_pill,
             cuts,
+            out_of_room,
         } = self;
         // The video is finalized while the still searches run, since ending the stream releases
         // the last frames before the cut that the frame rate converter still holds.
@@ -548,18 +573,25 @@ impl SavingRecording {
             moments
         };
         let (summary, moments) = tokio::join!(stopped, stills);
-        match &summary {
-            Ok(CaptureSummary { duration }) => tracing::info!(
+        let (length, capture_failure) = match summary {
+            Ok(CaptureSummary { duration }) => (
+                Some(duration),
+                out_of_room.then(|| "the disk was nearly full".to_owned()),
+            ),
+            Err(err) => (None, Some(format!("{err:#}"))),
+        };
+        match &capture_failure {
+            None => tracing::info!(
                 folder = %folder.display(),
-                ?duration,
+                duration = ?length.unwrap_or_default(),
                 drawings = moments.len(),
                 stills = moments.iter().filter(|moment| moment.still.is_some()).count(),
                 "recording saved; transcribing"
             ),
-            Err(err) => tracing::warn!(
-                ?err,
+            Some(reason) => tracing::warn!(
+                reason,
                 folder = %folder.display(),
-                "the capture ended with an error; delivering what is on disk"
+                "the capture ended early; delivering what is on disk"
             ),
         }
         StoppedRecording {
@@ -567,7 +599,8 @@ impl SavingRecording {
             claim,
             created,
             source,
-            summary,
+            length,
+            capture_failure,
             moments,
             clicks,
             recording_pill,
@@ -583,7 +616,10 @@ pub struct StoppedRecording {
     claim: Claim,
     created: jiff::Timestamp,
     source: Source,
-    summary: eyre::Result<CaptureSummary>,
+    /// How long the video is, unless the capture failed to finish it.
+    length: Option<Duration>,
+    /// Why the recording holds less than the user meant it to.
+    capture_failure: Option<String>,
     moments: Vec<DrawMoment>,
     clicks: Vec<ClickMoment>,
     recording_pill: bool,
@@ -606,13 +642,13 @@ impl StoppedRecording {
             claim,
             created,
             source,
-            summary,
+            length,
+            capture_failure,
             mut moments,
             clicks,
             recording_pill,
             cuts,
         } = self;
-        let length = summary.as_ref().ok().map(|summary| summary.duration);
         let evidence = async {
             let video = folder.join(arec::VIDEO_FILE);
             let frames_dir = folder.join(FRAMES_DIR);
@@ -641,7 +677,7 @@ impl StoppedRecording {
                 moments,
                 clicks,
                 shows_pill: recording_pill,
-                capture_failure: summary.err().map(|err| format!("{err:#}")),
+                capture_failure,
             }
         };
         document::publish(&folder, &claim, created, evidence, transcriber).await?;
@@ -654,6 +690,11 @@ impl StoppedRecording {
 fn create_folder(output_dir: &Path, name: &str) -> eyre::Result<PathBuf> {
     std::fs::create_dir_all(output_dir)
         .wrap_err_with(|| format!("failed to create {}", output_dir.display()))?;
+    eyre::ensure!(
+        room::for_video(output_dir),
+        "the disk is nearly full; make room in {}",
+        output_dir.display()
+    );
     for attempt in 1_u32.. {
         let folder = if attempt == 1 {
             output_dir.join(name)

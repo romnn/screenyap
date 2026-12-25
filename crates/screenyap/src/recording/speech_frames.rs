@@ -14,13 +14,6 @@ use crate::transcribe::Segment;
 /// small enough that a take with many remarks stays light to read.
 const LONG_EDGE: u32 = 1280;
 
-/// Free space a recording's folder keeps for its document: no frame of speech is written that
-/// would leave less, since the frames are optional and `recording.arec` is not.
-const RESERVE_BYTES: u64 = 256 * 1024 * 1024;
-
-/// Free files, inodes, a recording's folder keeps for its document, by the same reasoning.
-const RESERVE_FILES: u64 = 1024;
-
 /// A transcript segment that no moment's pictures cover.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Uncovered {
@@ -82,10 +75,6 @@ pub fn save(video: &Path, frames_dir: &Path, wanted: &[Uncovered]) -> Vec<Speech
         let Some(&first) = lines.first() else {
             return;
         };
-        if !has_room(frames_dir) {
-            tracing::warn!("the disk is nearly full, so speech gets no frame of the screen");
-            return;
-        }
         let name = format!("{:012}-{first}-speech.jpg", start.as_millis());
         match write_jpeg(&frame.shrink(LONG_EDGE), &frames_dir.join(&name)) {
             Ok(()) => saved.extend(lines.into_iter().map(|line| SpeechFrame {
@@ -99,18 +88,6 @@ pub fn save(video: &Path, frames_dir: &Path, wanted: &[Uncovered]) -> Vec<Speech
         tracing::warn!(?err, "failed to read the frames of the speech");
     }
     saved
-}
-
-/// Whether the disk holding `folder` keeps [`RESERVE_BYTES`] and [`RESERVE_FILES`] free; a disk
-/// that cannot say keeps the room for the document.
-///
-/// A filesystem without a fixed number of files, such as btrfs, reports none in all, and has no
-/// limit on them.
-fn has_room(folder: &Path) -> bool {
-    rustix::fs::statvfs(folder).is_ok_and(|stats| {
-        stats.f_bavail.saturating_mul(stats.f_frsize) >= RESERVE_BYTES
-            && (stats.f_files == 0 || stats.f_favail >= RESERVE_FILES)
-    })
 }
 
 #[cfg(test)]

@@ -57,7 +57,7 @@ The binary's crate is `crates/screenyap`; each module owns one part of the workf
 | `keys/` | the key model, chord parsing (`chord.rs`), and the tracker that turns key events into actions (`tracker.rs`) |
 | `drawing/` | tools, shapes and the ink style; `stroke.rs` is a stroke's geometry and what a finished drawing reports, shared by the overlays |
 | `geometry.rs`, `video.rs`, `clock.rs` | desktop coordinates; video frames, sizes and the desktop-to-video mapping; the monotonic clock events and frames share |
-| `recording/` | one take, from start to delivery; `stills.rs` finds and saves each drawing's still, and `strips.rs` the frame strip around it |
+| `recording/` | one take, from start to delivery; `stills.rs` finds and saves each drawing's still, `strips.rs` the frame strip around it, and `room.rs` what all of it leaves free on the disk |
 | `arec/` | the AREC document |
 | `transcribe/` | the transcript, the endpoint client, the local fallback and audio decoding |
 | `daemon.rs`, `quit.rs`, `config.rs`, `main.rs` | the event loop and the states of a take, the signals that end it, the configuration file, and wiring |

@@ -15,6 +15,7 @@ use std::time::Duration;
 use color_eyre::eyre;
 use tokio::sync::watch;
 
+use super::room;
 use crate::arec::Still;
 use crate::drawing::{INK, Rgb};
 use crate::geometry::{Point, Rect};
@@ -133,6 +134,8 @@ pub(super) enum StillError {
     },
     #[error("captured frame is smaller than its size says")]
     Truncated,
+    #[error("the disk is nearly full, and keeps its room for the recording's document")]
+    NoRoom,
 }
 
 /// The file name of the still taken at `at`, as the AREC convention names frames: the time in
@@ -238,6 +241,9 @@ fn publish(bytes: &[u8], path: &Path) -> Result<(), StillError> {
         source,
     };
     let folder = path.parent().unwrap_or_else(|| Path::new("."));
+    if !room::for_picture(folder) {
+        return Err(StillError::NoRoom);
+    }
     // Hidden while it is written, and readable as any file the user writes, as the umask
     // allows.
     let mut partial = tempfile::Builder::new()

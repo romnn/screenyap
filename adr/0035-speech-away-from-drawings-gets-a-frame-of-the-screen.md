@@ -1,6 +1,6 @@
 # 35. Speech away from drawings gets a frame of the screen
 
-**Status:** accepted; the image format amended by [ADR 41](0041-frames-are-jpeg-except-the-crops.md), which saves the frame as JPEG · **Date:** 2026-12-09
+**Status:** accepted; the image format amended by [ADR 41](0041-frames-are-jpeg-except-the-crops.md), which saves the frame as JPEG; the free space it leaves amended by [ADR 53](0053-a-take-leaves-room-on-the-disk-for-its-document.md), under which everything a take writes leaves it · **Date:** 2026-12-09
 
 ## Context
 
