@@ -209,7 +209,7 @@ impl ActiveRecording {
             Err(err) => {
                 remove_empty_folder(&folder);
                 if cancellation.is_requested() {
-                    tracing::info!("the start was taken back");
+                    tracing::info!(?err, "the start was taken back");
                     return Ok(None);
                 }
                 return Err(err);

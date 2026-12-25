@@ -1181,18 +1181,13 @@ mod tests {
     /// A start that is taken back ends at once, while its capture still waits for a first frame.
     #[tokio::test]
     async fn a_start_taken_back_does_not_wait_for_a_frame() -> eyre::Result<()> {
-        gst::init()?;
-        let folder = tempfile::tempdir()?;
-        let timing = Arc::new(Timing::new());
-        // It never plays, so no frame ever comes.
-        let pipeline = test_capture(&folder.path().join("none.mp4"), &timing)?;
-        let progress = watch_progress(&pipeline)?;
+        let (progress, _) = watch::channel(Progress::Starting);
         let (cancel, cancellation) = Cancellation::new();
         let (_size, mapping) = oneshot::channel();
         cancel.send_replace(true);
         let started = tokio::time::timeout(
             Duration::from_secs(5),
-            wait_for_start(mapping, &timing, &progress, &cancellation),
+            wait_for_start(mapping, &Timing::new(), &progress, &cancellation),
         )
         .await?;
         assert!(started.is_err());

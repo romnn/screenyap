@@ -13,7 +13,7 @@ use crate::drawing::FinishedDrawing;
 use crate::keys::KeyTracker;
 use crate::keys::{RecordingKind, Toggle};
 use crate::platform::{Cancellation, Click, Desktop, DesktopEvents, TakeId};
-use crate::quit::QuitSignals;
+use crate::quit::QuitRequest;
 use crate::recording::{ActiveRecording, StoppedRecording};
 use crate::transcribe::Transcriber;
 
@@ -39,8 +39,13 @@ enum Current {
 
 /// What became of the current take on its own.
 enum Change {
-    /// The start is over; `None` when it failed or was taken back.
-    Started(Option<Box<ActiveRecording>>),
+    /// The start is over.
+    Started {
+        /// The take, unless the start failed or was taken back in time.
+        recording: Option<Box<ActiveRecording>>,
+        /// Whether the user took the start back, in time or not.
+        taken_back: bool,
+    },
     /// The capture ended.
     Ended,
 }
@@ -50,7 +55,10 @@ impl Current {
     async fn changed(&mut self) -> Change {
         match self {
             Self::Nothing => std::future::pending().await,
-            Self::Starting(starting) => Change::Started(starting.finished().await),
+            Self::Starting(starting) => Change::Started {
+                recording: starting.finished().await,
+                taken_back: *starting.cancel.borrow(),
+            },
             Self::Recording(active) => {
                 active.ended().await;
                 Change::Ended
@@ -112,22 +120,13 @@ struct Daemon {
 ///
 /// Returns an error when the desktop cannot be connected.
 pub async fn run(options: Options) -> eyre::Result<()> {
-    let quit = QuitSignals::listen()?;
-    tokio::select! {
-        outcome = serve(options, &quit) => outcome,
-        () = quit.insisted() => {
-            tracing::warn!(
-                "quitting at once; the video of a recording that is not finished plays up to its \
-                 last second, and `screenyap recover` finishes its folder"
-            );
-            // A save that never ends would hold the runtime's shutdown too.
-            std::process::exit(130);
-        }
-    }
-}
-
-/// Runs until it is asked to quit, and then finishes what it is doing.
-async fn serve(options: Options, quit: &QuitSignals) -> eyre::Result<()> {
+    let quit = QuitRequest::listen(|| {
+        tracing::warn!(
+            "quitting at once; the video of a recording that is not finished plays up to its last \
+             second, and `screenyap recover` finishes its folder"
+        );
+        std::process::exit(130);
+    })?;
     let Options {
         keys,
         transcriber,
@@ -169,20 +168,15 @@ async fn serve(options: Options, quit: &QuitSignals) -> eyre::Result<()> {
         // What the desktop reports of a take while it starts waits until the take runs.
         let starting = matches!(daemon.current, Current::Starting(_));
         tokio::select! {
+            // What the user asked for comes first, so a key pressed while a take starts still
+            // applies to that take when the start is over by now.
+            biased;
+            () = quit.requested() => break Ok(()),
             toggle = toggles.recv() => {
                 let Some(toggle) = toggle else { break Ok(()) };
                 daemon.toggle(toggle).await;
             }
-            // A click on an earlier take's indicator, still on its way, stops nothing.
-            Some(take) = stops.recv(), if !starting => {
-                if matches!(&daemon.current, Current::Recording(active) if active.take() == take) {
-                    tracing::info!("the recording indicator asked to stop the recording");
-                    daemon.stop().await;
-                }
-            }
-            () = saved(&mut daemon.saving) => {
-                daemon.saving = None;
-            }
+            Some(take) = stops.recv(), if !starting => daemon.stop_take(take).await,
             Some(drawing) = daemon.events.drawings.recv(), if !starting => {
                 if let Current::Recording(active) = &mut daemon.current {
                     active.add_drawing(&drawing);
@@ -193,12 +187,14 @@ async fn serve(options: Options, quit: &QuitSignals) -> eyre::Result<()> {
                     active.add_click(&click);
                 }
             }
+            () = saved(&mut daemon.saving) => {
+                daemon.saving = None;
+            }
             change = daemon.current.changed() => daemon.changed(change).await,
             reason = desktop.overlay_stopped() => {
                 notify(&desktop, "screenyap stopped", &format!("The drawing overlay stopped: {reason}"), None).await;
                 break Err(eyre::eyre!("the drawing overlay stopped: {reason}"));
             }
-            () = quit.requested() => break Ok(()),
         }
     };
 
@@ -212,7 +208,7 @@ async fn serve(options: Options, quit: &QuitSignals) -> eyre::Result<()> {
 impl Daemon {
     /// Does what a recording key or the hiding key asks for.
     async fn toggle(&mut self, toggle: Toggle) {
-        match (toggle, &mut self.current) {
+        match (toggle, std::mem::take(&mut self.current)) {
             // Whether the last take is still saving is decided at the press.
             (Toggle::Recording(_), Current::Nothing)
                 if self.saving.as_ref().is_some_and(|task| !task.is_finished()) =>
@@ -220,17 +216,21 @@ impl Daemon {
                 report_still_saving(&self.desktop).await;
             }
             (Toggle::Recording(kind), Current::Nothing) => self.start(kind),
-            (Toggle::Recording(_), Current::Starting(starting)) => starting.take_back(),
-            (Toggle::Recording(_), Current::Recording(_)) => self.stop().await,
-            (Toggle::Hidden, Current::Recording(active)) => {
+            (Toggle::Recording(_), Current::Starting(starting)) => {
+                starting.take_back();
+                self.current = Current::Starting(starting);
+            }
+            (Toggle::Recording(_), Current::Recording(active)) => self.stop(active).await,
+            (Toggle::Hidden, Current::Recording(mut active)) => {
                 active.toggle_hidden(&self.desktop).await;
+                self.current = Current::Recording(active);
             }
             // Outside a recording nothing shows, so there is nothing to hide.
-            (Toggle::Hidden, Current::Nothing | Current::Starting(_)) => {}
+            (Toggle::Hidden, other) => self.current = other,
         }
     }
 
-    /// Starts a take, and then shows its indicator, or says why it did not start.
+    /// Starts a take in the background, and tells the user if it does not start.
     fn start(&mut self, kind: RecordingKind) {
         self.takes += 1;
         let take = TakeId(self.takes);
@@ -241,52 +241,57 @@ impl Daemon {
             let started =
                 ActiveRecording::start(&desktop, take, kind, &output_dir, chimes, &cancellation)
                     .await;
-            match started {
-                Ok(started) => {
-                    if let Some(active) = &started {
-                        desktop.show_indicator(active.take()).await;
-                    }
-                    started.map(Box::new)
-                }
-                Err(err) => {
-                    report_start_failure(&desktop, &err).await;
+            started
+                .map(|active| active.map(Box::new))
+                .unwrap_or_else(|err| {
+                    // The next press starts a new take, also while the desktop shows this.
+                    tokio::spawn(async move { report_start_failure(&desktop, &err).await });
                     None
-                }
-            }
+                })
         });
         self.current = Current::Starting(Starting { task, cancel });
     }
 
     /// Goes on after the current take changed on its own.
     async fn changed(&mut self, change: Change) {
-        match change {
-            Change::Started(started) => {
-                let taken_back = match &self.current {
-                    Current::Starting(starting) => *starting.cancel.borrow(),
-                    Current::Nothing | Current::Recording(_) => false,
-                };
-                self.current = started.map_or(Current::Nothing, Current::Recording);
+        match (change, std::mem::take(&mut self.current)) {
+            (
+                Change::Started {
+                    recording: Some(active),
+                    taken_back,
+                },
+                _,
+            ) => {
                 if taken_back {
-                    self.stop().await;
+                    self.stop(active).await;
+                } else {
+                    self.desktop.show_indicator(active.take()).await;
+                    self.current = Current::Recording(active);
                 }
             }
-            Change::Ended => {
+            (Change::Ended, Current::Recording(active)) => {
                 tracing::warn!("the capture ended on its own; finishing the recording");
-                self.stop().await;
+                self.stop(active).await;
             }
+            _ => {}
         }
     }
 
-    /// Ends the take being recorded, if there is one, with every drawing and click from before
-    /// the stop, and finishes saving it in the background, which then queues it for delivery.
-    async fn stop(&mut self) {
-        let mut active = match std::mem::take(&mut self.current) {
-            Current::Recording(active) => active,
-            other => {
-                self.current = other;
-                return;
+    /// Ends the current take if it is `take`: a click on an earlier take's indicator, still on
+    /// its way, stops nothing.
+    async fn stop_take(&mut self, take: TakeId) {
+        match std::mem::take(&mut self.current) {
+            Current::Recording(active) if active.take() == take => {
+                tracing::info!("the recording indicator asked to stop the recording");
+                self.stop(active).await;
             }
-        };
+            other => self.current = other,
+        }
+    }
+
+    /// Ends `active` with every drawing and click from before the stop, and finishes saving it in
+    /// the background, which then queues it for delivery.
+    async fn stop(&mut self, mut active: Box<ActiveRecording>) {
         // The cut and the chime come before anything that waits on the desktop, so the take ends,
         // and says so, at the press.
         active.cut();
@@ -334,12 +339,17 @@ impl Daemon {
 
     /// Ends the current take, or takes its start back, and waits until it is saved.
     async fn finish(mut self) {
-        if let Current::Starting(starting) = &mut self.current {
-            starting.take_back();
-            let change = self.current.changed().await;
-            self.changed(change).await;
+        let unfinished = match std::mem::take(&mut self.current) {
+            Current::Nothing => None,
+            Current::Starting(mut starting) => {
+                starting.take_back();
+                starting.finished().await
+            }
+            Current::Recording(active) => Some(active),
+        };
+        if let Some(active) = unfinished {
+            self.stop(active).await;
         }
-        self.stop().await;
         if self.saving.is_some() {
             saved(&mut self.saving).await;
         }

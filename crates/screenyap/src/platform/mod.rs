@@ -101,7 +101,8 @@ pub struct WindowInfo {
     pub title: Option<String>,
 }
 
-/// Whether the user has taken back a take that is starting, which every wait of a start heeds.
+/// Whether the user has taken back a take that is starting, which ends its waits for the user and
+/// for the capture.
 #[derive(Clone, Debug)]
 pub struct Cancellation(watch::Receiver<bool>);
 

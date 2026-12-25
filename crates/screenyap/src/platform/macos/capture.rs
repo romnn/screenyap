@@ -324,6 +324,8 @@ async fn wait_for_start(
     };
     let mut ended = progress.clone();
     tokio::select! {
+        // A capture that has started is kept, whatever else came at the same moment.
+        biased;
         started = ready => started,
         stopped = ended.wait_for(|progress| matches!(progress, Progress::Ended(_))) => {
             match stopped.as_deref() {

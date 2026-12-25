@@ -694,16 +694,18 @@ impl State {
 
     fn finish_selection(&mut self, area: Option<Rect>) -> eyre::Result<()> {
         let catch = self.setup.windows.catch;
-        if let Mode::Selecting { area: reply, .. } = std::mem::replace(&mut self.mode, Mode::Hidden)
-            && reply.send(area).is_err()
-        {
-            tracing::debug!("nobody waited for the area");
-        }
         self.connection.unmap_window(catch)?;
         self.connection.change_window_attributes(
             catch,
             &ChangeWindowAttributesAux::new().background_pixel(0),
         )?;
+        // Whoever waits for the area finds the screen as it was before.
+        self.connection.sync()?;
+        if let Mode::Selecting { area: reply, .. } = std::mem::replace(&mut self.mode, Mode::Hidden)
+            && reply.send(area).is_err()
+        {
+            tracing::debug!("nobody waited for the area");
+        }
         Ok(())
     }
 
