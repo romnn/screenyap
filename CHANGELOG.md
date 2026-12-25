@@ -11,6 +11,7 @@
 - **On GNOME versions before 46, screenyap says that its extension does not support them, instead of asking to log out and back in.**
 - **On Linux, a recording that fails to start no longer leaves a folder with an empty video.**
 - **On Linux, a recording whose video encoder fails keeps everything recorded until then, even when that is less than a second.** It says what failed.
+- **A transcription request that gets no answer is given up after two minutes instead of twenty.** The built-in Whisper then transcribes the recording.
 
 ## v0.3.0
 
