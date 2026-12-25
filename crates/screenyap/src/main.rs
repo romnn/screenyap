@@ -39,6 +39,7 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 use config::Config;
 use keys::KeyTracker;
 use platform::KeyboardAccess;
+use quit::QuitRequest;
 use transcribe::Transcriber;
 
 /// Record talk-and-draw design feedback for coding agents.
@@ -138,6 +139,7 @@ fn run(options: Options) -> eyre::Result<()> {
     }
 
     let options = daemon::Options {
+        quit: QuitRequest::listen(|| std::process::exit(130))?,
         keys: KeyTracker::new(config.bindings()?),
         transcriber: Transcriber::new(&config.transcription, api_key)?,
         output_dir: config.output_dir(),

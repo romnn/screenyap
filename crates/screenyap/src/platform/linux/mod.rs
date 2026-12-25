@@ -587,11 +587,15 @@ impl Desktop {
         {
             tracing::debug!(?err, "failed to say how to choose the area");
         }
+        let choosing = self.overlays.x11.select_area();
+        tokio::pin!(choosing);
         let area = tokio::select! {
-            area = self.overlays.x11.select_area() => area?,
+            // The selection begins before it can be cancelled.
+            biased;
+            area = &mut choosing => area?,
             () = cancellation.requested() => {
                 self.overlays.x11.cancel_selection()?;
-                None
+                choosing.await?
             }
         };
         Ok(area.map(|frame| WindowInfo { frame, title: None }))

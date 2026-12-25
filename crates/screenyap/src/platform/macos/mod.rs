@@ -193,7 +193,7 @@ impl Desktop {
             return Ok(focused);
         }
         let display = displays::at(pointer());
-        let (reply, area) = oneshot::channel();
+        let (reply, mut area) = oneshot::channel();
         let routing = Arc::clone(&self.routing);
         // The selection takes presses only once its panel is on screen, so a cancel cannot
         // arrive before the panel it ends.
@@ -207,12 +207,13 @@ impl Desktop {
         .await?;
         eyre::ensure!(shown, "the area selection could not be shown");
         let area = tokio::select! {
-            area = area => area.ok().flatten(),
+            area = &mut area => area,
             () = cancellation.requested() => {
                 self.routing.lock().cancel_selection();
-                None
+                area.await
             }
         };
+        let area = area.ok().flatten();
         Ok(area.map(|frame| WindowInfo { frame, title: None }))
     }
 

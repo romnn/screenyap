@@ -5,6 +5,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
 /// Tells when screenyap is asked to quit.
+#[derive(Debug)]
 pub struct QuitRequest(watch::Receiver<bool>);
 
 impl QuitRequest {

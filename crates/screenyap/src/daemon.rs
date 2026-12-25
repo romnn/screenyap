@@ -20,6 +20,7 @@ use crate::transcribe::Transcriber;
 /// What the daemon needs to run.
 #[derive(Debug)]
 pub struct Options {
+    pub quit: QuitRequest,
     /// Turns keys into actions; the desktop runs it in its input path.
     pub keys: KeyTracker,
     pub transcriber: Transcriber,
@@ -114,20 +115,12 @@ struct Daemon {
 /// Recordings are delivered one after another in the order they stopped, so the clipboard ends
 /// up with the latest one, while keys keep being handled and a new recording can start.
 ///
-/// On a second Ctrl-C or `kill`, the process ends at once, whatever it is doing.
-///
 /// # Errors
 ///
 /// Returns an error when the desktop cannot be connected.
 pub async fn run(options: Options) -> eyre::Result<()> {
-    let quit = QuitRequest::listen(|| {
-        tracing::warn!(
-            "quitting at once; the video of a recording that is not finished plays up to its last \
-             second, and `screenyap recover` finishes its folder"
-        );
-        std::process::exit(130);
-    })?;
     let Options {
+        quit,
         keys,
         transcriber,
         output_dir,
@@ -198,7 +191,10 @@ pub async fn run(options: Options) -> eyre::Result<()> {
         }
     };
 
-    tracing::info!("finishing up; press Ctrl-C again to quit at once");
+    tracing::info!(
+        "finishing up; press Ctrl-C again to quit at once, and `screenyap recover` then finishes \
+         the folder of an unfinished recording"
+    );
     // This closes the queue, so the delivery task ends once it has delivered what is in it.
     daemon.finish().await;
     delivery.await?;
