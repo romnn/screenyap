@@ -178,21 +178,22 @@ async fn share(
         .streams()
         .first()
         .ok_or_eyre("the screen cast has no stream")?;
-    let (Some((x, y)), Some((width, height))) = (stream.position(), stream.size()) else {
-        eyre::bail!("the screen cast did not say which part of the desktop it shows");
-    };
     // Hyprland's portal puts every monitor at the desktop's corner, with its size in the picture's
     // pixels, but also names it.
     let named = match (overlay, stream.mapping_id()) {
         (Some(overlay), Some(name)) => overlay.monitor_named(name).await?,
         _ => None,
     };
-    let monitor = named.unwrap_or(Rect {
-        x: f64::from(x),
-        y: f64::from(y),
-        width: f64::from(width),
-        height: f64::from(height),
-    });
+    let monitor = match (named, stream.position(), stream.size()) {
+        (Some(monitor), ..) => monitor,
+        (None, Some((x, y)), Some((width, height))) => Rect {
+            x: f64::from(x),
+            y: f64::from(y),
+            width: f64::from(width),
+            height: f64::from(height),
+        },
+        _ => eyre::bail!("the screen cast did not say which part of the desktop it shows"),
+    };
     let mut shared = shared_monitors();
     remember(&mut shared, monitor, streams.restore_token(), token);
     // Without it, the next recording of this monitor only shows the portal's dialog again.

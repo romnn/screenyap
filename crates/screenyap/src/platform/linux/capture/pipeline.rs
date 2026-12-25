@@ -284,8 +284,6 @@ pub(super) fn size_from_negotiated_caps(
     let crop = element(pipeline, "crop")?;
     let size = element(pipeline, "size")?;
     let pictures = static_pad(&crop, "sink")?;
-    let (sender, receiver) = oneshot::channel();
-    let picture = Arc::new(parking_lot::Mutex::new(PictureSize::Unknown));
     // Setting the crop and the size asks every element before them to negotiate again. PipeWire's
     // source does so by leaving the stream and joining it anew, which loses the first picture, the
     // only one of a still screen, and which the portal of wlroots does not survive. Its format does
@@ -296,81 +294,82 @@ pub(super) fn size_from_negotiated_caps(
             _ => gst::PadProbeReturn::Ok,
         }
     });
-    pictures.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, {
-        let picture = Arc::clone(&picture);
-        move |pictures, info| {
-            let Some(gst::EventView::Caps(caps)) = info.event().map(|event| event.view()) else {
-                return gst::PadProbeReturn::Ok;
-            };
-            let Some(structure) = caps.caps().structure(0) else {
-                return gst::PadProbeReturn::Ok;
-            };
-            let (Ok(width), Ok(height)) = (
-                structure.get::<i32>("width"),
-                structure.get::<i32>("height"),
-            ) else {
-                return gst::PadProbeReturn::Ok;
-            };
-            let pixels = PixelSize {
-                width: u32::try_from(width).unwrap_or(0),
-                height: u32::try_from(height).unwrap_or(0),
-            };
-            let known = *picture.lock();
-            if let PictureSize::Settled(settled) = known {
-                if settled == pixels {
-                    return gst::PadProbeReturn::Ok;
-                }
-                tracing::warn!(
-                    ?pixels,
-                    "the monitor changed its size; ending the recording"
-                );
-                pictures.send_event(gst::event::Eos::new());
-                return gst::PadProbeReturn::Drop;
-            }
-            let plan = CropPlan::new(monitor, region, pixels);
-            tracing::info!(?pixels, ?plan, "capture negotiated");
-            crop.set_property("left", plan.left);
-            crop.set_property("right", plan.right);
-            crop.set_property("top", plan.top);
-            crop.set_property("bottom", plan.bottom);
-            let video = plan.mapping.video;
-            size.set_property(
-                "caps",
-                gst::Caps::builder("video/x-raw")
-                    .field("width", i32::try_from(video.width).unwrap_or(i32::MAX))
-                    .field("height", i32::try_from(video.height).unwrap_or(i32::MAX))
-                    .build(),
-            );
-            *picture.lock() = PictureSize::Announced(pixels, plan.mapping);
-            gst::PadProbeReturn::Ok
-        }
+    let (sender, receiver) = oneshot::channel();
+    let start = parking_lot::Mutex::new(Start {
+        negotiated: None,
+        report: Some(sender),
     });
-    // How a picture has to be turned comes with it, after the size it has unturned, so only the
-    // size negotiated by the first picture is the one it has.
-    let sender = parking_lot::Mutex::new(Some(sender));
-    pictures.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-        let mut picture = picture.lock();
-        if let PictureSize::Announced(pixels, mapping) = *picture {
-            *picture = PictureSize::Settled(pixels);
-            if let Some(sender) = sender.lock().take()
-                && sender.send(mapping).is_err()
+    let probed = gst::PadProbeType::EVENT_DOWNSTREAM | gst::PadProbeType::BUFFER;
+    pictures.add_probe(probed, move |pictures, info| {
+        // PipeWire's source says how to turn a picture only with the first one, after announcing
+        // the size it has unturned, so the size is final once that picture is here.
+        if info.buffer().is_some() {
+            let mut start = start.lock();
+            if let Some((_, mapping)) = start.negotiated
+                && let Some(report) = start.report.take()
+                && report.send(mapping).is_err()
             {
                 tracing::debug!("capture start was abandoned");
             }
+            return gst::PadProbeReturn::Ok;
         }
-        gst::PadProbeReturn::Remove
+        let Some(gst::EventView::Caps(caps)) = info.event().map(|event| event.view()) else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let Some(structure) = caps.caps().structure(0) else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let (Ok(width), Ok(height)) = (
+            structure.get::<i32>("width"),
+            structure.get::<i32>("height"),
+        ) else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let pixels = PixelSize {
+            width: u32::try_from(width).unwrap_or(0),
+            height: u32::try_from(height).unwrap_or(0),
+        };
+        let (settled, last) = {
+            let start = start.lock();
+            (start.report.is_none(), start.negotiated)
+        };
+        if last.is_some_and(|(last, _)| last == pixels) {
+            return gst::PadProbeReturn::Ok;
+        }
+        if settled {
+            tracing::warn!(
+                ?pixels,
+                "the monitor changed its size; ending the recording"
+            );
+            pictures.send_event(gst::event::Eos::new());
+            return gst::PadProbeReturn::Drop;
+        }
+        let plan = CropPlan::new(monitor, region, pixels);
+        tracing::info!(?pixels, ?plan, "capture negotiated");
+        crop.set_property("left", plan.left);
+        crop.set_property("right", plan.right);
+        crop.set_property("top", plan.top);
+        crop.set_property("bottom", plan.bottom);
+        let video = plan.mapping.video;
+        size.set_property(
+            "caps",
+            gst::Caps::builder("video/x-raw")
+                .field("width", i32::try_from(video.width).unwrap_or(i32::MAX))
+                .field("height", i32::try_from(video.height).unwrap_or(i32::MAX))
+                .build(),
+        );
+        start.lock().negotiated = Some((pixels, plan.mapping));
+        gst::PadProbeReturn::Ok
     });
     Ok(receiver)
 }
 
-/// What is known of the size of a capture's pictures.
-#[derive(Clone, Copy)]
-enum PictureSize {
-    Unknown,
-    /// The size negotiated last, before any picture, and the mapping it leads to.
-    Announced(PixelSize, VideoMapping),
-    /// The first picture's size.
-    Settled(PixelSize),
+/// What the start of a capture has yet to learn of its pictures.
+struct Start {
+    /// The pictures' size as announced last, and the mapping it leads to.
+    negotiated: Option<(PixelSize, VideoMapping)>,
+    /// Whom to tell the mapping once the first picture is here.
+    report: Option<oneshot::Sender<VideoMapping>>,
 }
 
 /// Drops each track's buffers from before time zero and inside a cut, as [`Timing`] decides,
