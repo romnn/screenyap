@@ -131,6 +131,17 @@ impl State {
             .collect()
     }
 
+    /// The place on the desktop of the monitor the compositor calls `name`.
+    pub(super) fn monitor_named(&self, name: &str) -> Option<Rect> {
+        self.outputs
+            .outputs()
+            .find(|output| {
+                let info = self.outputs.info(output);
+                info.is_some_and(|info| info.name.as_deref() == Some(name))
+            })
+            .and_then(|output| self.place(&output))
+    }
+
     fn place(&self, output: &WlOutput) -> Option<Rect> {
         let info = self.outputs.info(output)?;
         let ((x, y), (width, height)) = (info.logical_position?, info.logical_size?);

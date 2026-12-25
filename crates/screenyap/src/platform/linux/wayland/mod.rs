@@ -238,6 +238,18 @@ impl Overlay {
         .await
     }
 
+    /// The place on the desktop of the monitor the compositor calls `name`.
+    pub async fn monitor_named(&self, name: &str) -> eyre::Result<Option<Rect>> {
+        let name = name.to_owned();
+        self.ask(move |state, monitor| {
+            if monitor.send(state.monitor_named(&name)).is_err() {
+                tracing::debug!("nobody waited for the monitor");
+            }
+            Ok(())
+        })
+        .await
+    }
+
     fn send(
         &self,
         command: impl FnOnce(&mut State) -> eyre::Result<()> + Send + 'static,
