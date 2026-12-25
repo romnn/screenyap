@@ -24,9 +24,9 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::x11_utils::TryParse as _;
 
-use super::state::monotonic_now;
 use crate::clock::MonotonicTime;
 use crate::geometry::Point;
+use crate::platform::linux::clock::monotonic_now;
 use crate::platform::{Click, ClickPosition};
 
 /// Reports a take's clicks until it is dropped.

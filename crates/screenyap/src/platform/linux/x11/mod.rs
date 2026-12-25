@@ -341,6 +341,7 @@ mod integration_tests {
     use super::*;
     use crate::drawing::Shape;
     use crate::keys::BindingsSpec;
+    use crate::platform::linux::clock::monotonic_now;
 
     /// Keys on every keyboard map an X server starts with.
     const LEFT_CTRL: u8 = 37;
@@ -574,7 +575,7 @@ mod integration_tests {
         }
         presses(&core)?;
 
-        let asked = state::monotonic_now();
+        let asked = monotonic_now();
         press(1, (110, 120))?;
         press(3, (530, 140))?;
         press(4, (111, 121))?;
@@ -605,7 +606,7 @@ mod integration_tests {
             }
             // The X server reads a clock that ticks once a millisecond, in whole milliseconds.
             assert!(click.at.as_nanos() + 2_000_000 >= asked.as_nanos());
-            assert!(click.at <= state::monotonic_now());
+            assert!(click.at <= monotonic_now());
             places.push((rounded(x), rounded(y)));
         }
         assert_eq!(places, [(110, 120), (530, 140), (150, 160)]);

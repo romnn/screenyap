@@ -21,10 +21,10 @@ use super::Command;
 use super::chords::{self, Chords};
 use super::desktop;
 use super::setup::{OVERHANG, Setup, overhung};
-use crate::clock::MonotonicTime;
 use crate::drawing::{FinishedDrawing, Tool};
 use crate::geometry::{Point, Rect};
-use crate::platform::linux::sketch::Sketch;
+use crate::platform::linux::clock::monotonic_now;
+use crate::platform::linux::sketch::{MIN_AREA_SIDE, Sketch};
 
 /// How long after connecting the overlay maps no 32-bit window.
 ///
@@ -34,10 +34,6 @@ const SETTLE_TIME: Duration = Duration::from_secs(1);
 
 /// The screen dims to this premultiplied ARGB color while an area is dragged out.
 const DIM: u32 = 0x5000_0000;
-
-/// An area dragged smaller than this many pixels on a side counts as a click, which the
-/// selection ignores.
-const MIN_AREA_SIDE: f64 = 8.0;
 
 const PRIMARY_BUTTON: u8 = 1;
 
@@ -637,12 +633,4 @@ fn root_point(x: i16, y: i16) -> Point {
         x: f64::from(x),
         y: f64::from(y),
     }
-}
-
-/// Now on `CLOCK_MONOTONIC`, the clock the capture pipeline runs on.
-pub(super) fn monotonic_now() -> MonotonicTime {
-    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
-    let seconds = u64::try_from(now.tv_sec).unwrap_or(0);
-    let nanos = u64::try_from(now.tv_nsec).unwrap_or(0);
-    MonotonicTime::from_nanos(seconds.saturating_mul(1_000_000_000).saturating_add(nanos))
 }

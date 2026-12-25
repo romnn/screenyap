@@ -14,6 +14,10 @@ use crate::drawing::{FinishedDrawing, Shape, Tool};
 use crate::geometry::{Point, Rect};
 pub use pill::Pill;
 
+/// An area to record dragged smaller than this many of the overlay's pixels on a side counts as a
+/// click, which the selection ignores.
+pub const MIN_AREA_SIDE: f64 = 8.0;
+
 /// The drawings and the pill of one take.
 pub struct Sketch {
     scale: f64,
