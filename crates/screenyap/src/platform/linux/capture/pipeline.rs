@@ -99,11 +99,13 @@ pub(super) fn shut_down(pipeline: &gst::Pipeline) {
 ///
 /// The portal of wlroots shares the picture of a rotated monitor as it lies in the buffer and says
 /// how to turn it, which `videoflip` then does; others share it turned.
+/// It also shares one rendered in 10-bit color as it is, which `videoflip` does not take, so that
+/// is converted first; any other passes `videoconvert` untouched.
 pub(super) fn screen_source(fd: i32, node: u32) -> String {
     format!(
         "pipewiresrc name=src fd={fd} path={node} do-timestamp=true always-copy=true min-buffers=4 \
          keepalive-time={KEEPALIVE_MS} \
-         ! videoflip video-direction=auto"
+         ! videoconvert n-threads=4 dither=none ! videoflip video-direction=auto"
     )
 }
 

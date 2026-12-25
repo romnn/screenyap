@@ -22,6 +22,7 @@
 - **Drawing works on Sway and Hyprland.** Clicks reach the apps during a recording, nothing is blurred, the first stroke after pressing the keys draws, a recording of a still screen starts, and the folder's path reaches the clipboard.
 - **On KDE Plasma, Sway and Hyprland, drawings and the recording pill are sharp on every monitor, whatever its scale.**
 - **On Sway, a rotated monitor is recorded the way you see it, with its drawings,** instead of on its side.
+- **On Sway, a monitor in 10-bit color is recorded,** instead of failing to start.
 - **On Hyprland, drawings are in place on scaled monitors and on every monitor.** It needs xdg-desktop-portal-hyprland 1.4 or newer.
 - **On Hyprland, changing the resolution during a recording ends and saves it,** instead of leaving a video that does not play.
 - **In X11 sessions, a fast pen stroke takes about half the processor time.** Drawings are painted at most once for each picture the screen shows.
