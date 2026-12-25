@@ -23,11 +23,11 @@ A Wayland session has one overlay, chosen when screenyap starts: the layer shell
 - The surface takes the pointer only while a tool is in use, through its input region.
   Compositors look for what is under the pointer again when a surface comes or goes, and not when an input region changes.
   Sway looks before a new surface has its content.
-  An empty surface therefore comes after the change and goes before the next one.
+  An empty surface on the same monitor therefore comes after the change and goes with the next one.
 - What the pen, the rectangle, the eraser and the pill do is one type, `Sketch`, which both overlays paint.
 - `smithay-client-toolkit` and `wl-clipboard-rs` speak the protocols, in Rust alone, so the binary needs no other library of the system.
 
-While a capture starts, the overlay changes something invisible on every monitor 20 times a second.
+While the stream of the shared monitor starts, the overlay changes something invisible on every monitor 20 times a second.
 Compositors send a new picture only when something changes, and the portal of Sway sends its first one before PipeWire has linked the recorder, which loses it.
 On a still screen nothing else would change until the overlay shows, and that waits for the capture.
 
