@@ -10,6 +10,7 @@
 - **In X11 sessions, a recording logs clicks, as on macOS.** Each press of a mouse button that reaches an app is a moment in `recording.arec` with its time and place; Wayland sessions still log none.
 - **A pen stroke drawn after clearing or erasing one no longer counts as part of it.** The two shared one moment, which had no picture.
 - **On GNOME versions before 46, screenyap says that its extension does not support them, instead of asking to log out and back in.**
+- **On Linux, a recording whose video encoder is slower than the screen holds about 0.5 GB of waiting frames.** At 2560×1440 it was 2.6 GB.
 - **On Linux, a recording that fails to start no longer leaves a folder with an empty video.**
 - **On Linux, a recording whose video encoder fails keeps everything recorded until then, even when that is less than a second.** It says what failed.
 - **A transcription request that gets no answer is given up after two minutes instead of twenty.** The built-in Whisper then transcribes the recording.
