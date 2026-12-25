@@ -92,6 +92,10 @@ struct DrawingJson {
     finished_us: u64,
     bounds: Rect,
     samples: Vec<Point>,
+    /// An extension from before a screenyap update, which runs until the next login, may not
+    /// say it.
+    #[serde(default)]
+    after_removal: bool,
 }
 
 /// The focused window as the extension reports it.
@@ -303,6 +307,7 @@ fn parse_drawing(json: &str) -> eyre::Result<FinishedDrawing> {
         finished_us,
         bounds,
         samples,
+        after_removal,
     } = serde_json::from_str(json)?;
     Ok(FinishedDrawing {
         shape,
@@ -312,6 +317,7 @@ fn parse_drawing(json: &str) -> eyre::Result<FinishedDrawing> {
         // the visible ink is half the ink's width wider on each side.
         bounds: bounds.grown(INK.width / 2.0),
         samples,
+        after_removal,
     })
 }
 
@@ -353,5 +359,7 @@ mod tests {
         );
         assert_eq!(drawing.finished_at, MonotonicTime::from_nanos(2_500_000));
         assert_eq!(drawing.samples.len(), 2);
+        // An older extension does not say whether ink was removed.
+        assert!(!drawing.after_removal);
     }
 }

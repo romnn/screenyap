@@ -78,4 +78,6 @@ pub struct FinishedDrawing {
     pub bounds: Rect,
     /// Points on the stroke in logical desktop coordinates, spread along its length.
     pub samples: Vec<Point>,
+    /// Whether the user cleared or erased ink since the drawing before this one.
+    pub after_removal: bool,
 }

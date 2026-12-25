@@ -341,6 +341,7 @@ mod integration_tests {
     /// Keys on every keyboard map an X server starts with.
     const LEFT_CTRL: u8 = 37;
     const LEFT_SHIFT: u8 = 50;
+    const LEFT_ALT: u8 = 64;
     const LEFT_SUPER: u8 = 133;
 
     /// The user's mouse and keyboard, which the X server sees at once.
@@ -421,7 +422,8 @@ mod integration_tests {
     fn chord(tool: Tool) -> &'static [u8] {
         match tool {
             Tool::Rectangle => &[LEFT_CTRL, LEFT_SHIFT],
-            _ => &[LEFT_CTRL],
+            Tool::Eraser => &[LEFT_CTRL, LEFT_ALT],
+            Tool::Pen => &[LEFT_CTRL],
         }
     }
 
@@ -785,6 +787,44 @@ mod integration_tests {
 
         assert!(overlay.set_armed(false).await?.is_none());
         assert!(drawings.try_recv().is_err());
+        Ok(())
+    }
+
+    /// A drawing says whether ink was cleared or erased since the one before it, which an eraser
+    /// that touched nothing does not count as.
+    #[tokio::test]
+    async fn a_drawing_tells_of_ink_removed_before_it() -> eyre::Result<()> {
+        let (sender, mut drawings) = mpsc::unbounded_channel();
+        let overlay = armed(sender).await?;
+        let user = User::new()?;
+        let drag = |tool: Tool, y: i16| {
+            user.move_to((300, y))?;
+            user.keys(KEY_PRESS_EVENT, chord(tool))?;
+            user.button(BUTTON_PRESS_EVENT)?;
+            user.move_to((500, y))?;
+            user.button(BUTTON_RELEASE_EVENT)?;
+            user.keys(KEY_RELEASE_EVENT, chord(tool))
+        };
+        drag(Tool::Pen, 200)?;
+        drag(Tool::Pen, 300)?;
+        // Along the second stroke.
+        drag(Tool::Eraser, 300)?;
+        drag(Tool::Pen, 400)?;
+        // Where nothing is drawn.
+        drag(Tool::Eraser, 700)?;
+        drag(Tool::Pen, 500)?;
+        // A right-click with a chord held clears everything.
+        user.keys(KEY_PRESS_EVENT, chord(Tool::Pen))?;
+        user.input(BUTTON_PRESS_EVENT, 3, 0, 0)?;
+        user.input(BUTTON_RELEASE_EVENT, 3, 0, 0)?;
+        user.keys(KEY_RELEASE_EVENT, chord(Tool::Pen))?;
+        drag(Tool::Pen, 600)?;
+
+        assert!(overlay.set_armed(false).await?.is_none());
+        let told: Vec<bool> = std::iter::from_fn(|| drawings.try_recv().ok())
+            .map(|drawing| drawing.after_removal)
+            .collect();
+        assert_eq!(told, [false, false, true, false, true]);
         Ok(())
     }
 }

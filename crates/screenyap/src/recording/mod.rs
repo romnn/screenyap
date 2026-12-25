@@ -299,6 +299,12 @@ impl ActiveRecording {
     /// Places a finished drawing on the video and starts looking for its still image, as a
     /// drawing of its own or as the next stroke of the drawing before it.
     pub fn add_drawing(&mut self, drawing: &FinishedDrawing) {
+        // A gesture whose ink the user removes is over: no later frame shows it whole.
+        if drawing.after_removal
+            && let Some(open) = self.open.take()
+        {
+            self.close(open);
+        }
         let mapping = self.capture.mapping();
         let Some(bounds) = mapping.normalize_rect(&drawing.bounds) else {
             tracing::debug!("ignored a drawing outside the recorded area");

@@ -121,15 +121,22 @@ impl Stroke {
             .any(|&(start, end)| segment_distance(from, to, start, end) <= reach)
     }
 
-    /// Finishes the drawing; its bounds are the visible ink, so a straight line has an area.
+    /// Finishes the drawing, before which ink was removed or not; its bounds are the visible ink,
+    /// so a straight line has an area.
     #[must_use]
-    pub fn finish(&self, finished_at: MonotonicTime, scale: f64) -> FinishedDrawing {
+    pub fn finish(
+        &self,
+        finished_at: MonotonicTime,
+        scale: f64,
+        after_removal: bool,
+    ) -> FinishedDrawing {
         FinishedDrawing {
             shape: self.shape,
             started_at: self.started_at,
             finished_at,
             bounds: self.bounds().grown(INK.width * scale / 2.0),
             samples: self.samples(),
+            after_removal,
         }
     }
 
@@ -284,7 +291,7 @@ mod tests {
     fn a_horizontal_stroke_reports_visible_bounds_and_samples_along_it() {
         let mut stroke = Stroke::new(Shape::Pen, at(100.0, 50.0), time());
         stroke.extend(&[at(200.0, 50.0)]);
-        let drawing = stroke.finish(time(), 2.0);
+        let drawing = stroke.finish(time(), 2.0, false);
 
         // The bounds cover the ink, five logical pixels wide at twice the scale.
         assert_eq!(
@@ -319,7 +326,7 @@ mod tests {
         }));
 
         // Every sample lies on one of the four sides.
-        let drawing = rectangle.finish(time(), 1.0);
+        let drawing = rectangle.finish(time(), 1.0, false);
         assert!(drawing.samples.iter().all(|sample| {
             near(sample.x, 0.0)
                 || near(sample.x, 200.0)
@@ -336,7 +343,7 @@ mod tests {
 
         let dot = Stroke::new(Shape::Pen, at(10.0, 10.0), time());
         assert!(!dot.is_accidental(1.0));
-        assert_eq!(dot.finish(time(), 1.0).samples, vec![at(10.0, 10.0)]);
+        assert_eq!(dot.finish(time(), 1.0, false).samples, vec![at(10.0, 10.0)]);
     }
 
     #[test]
@@ -369,7 +376,7 @@ mod tests {
         path.reshape(Shape::Pen);
         assert_eq!(path.outline().len(), 4);
 
-        let drawing = stroke.finish(time(), 1.0);
+        let drawing = stroke.finish(time(), 1.0, false);
         assert_eq!(drawing.shape, Shape::Rectangle);
         assert_eq!(
             stroke.bounds(),
