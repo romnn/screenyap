@@ -231,7 +231,12 @@ export class Overlay {
         });
     }
 
+    // Removes every drawing, one in progress too, whose drag then only keeps the pointer.
     _clear() {
+        if (this._drag?.stroke) {
+            this._drag.stroke.actor.destroy();
+            this._drag.stroke = null;
+        }
         for (const stroke of this._strokes)
             stroke.actor.destroy();
         this._strokes = [];
