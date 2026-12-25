@@ -1,13 +1,17 @@
-//! Linux: an X11 overlay draws, natively or through XWayland, or the optional GNOME Shell
-//! extension where GNOME Shell runs it; evdev reads keys, and GStreamer records the ScreenCast
-//! portal's stream in a Wayland session and the X server's screen in an X11 session.
+//! Linux: the compositor's layer shell, the X server or the optional GNOME Shell extension puts the
+//! overlay above every window; evdev reads keys, and GStreamer records the ScreenCast portal's
+//! stream in a Wayland session and the X server's screen in an X11 session.
 
 mod capture;
+mod clock;
 mod frames;
 mod gnome_shell;
 mod input;
 mod notify;
+mod overlays;
+mod sketch;
 mod sound;
+mod wayland;
 mod x11;
 
 use std::future::Future;
@@ -22,14 +26,14 @@ use capture::Screen;
 pub use capture::{Capture, Muted};
 pub use frames::read_frames;
 pub use input::setup;
+use overlays::{Drawer, Overlays};
 pub use sound::play;
 
 use crate::drawing::{FinishedDrawing, Tool};
 use crate::geometry::{Point, Rect};
 use crate::keys::{Action, KeyTracker};
-use crate::platform::placement::place_on_monitors;
+use crate::platform::placement::{Placement, place_on_monitors};
 use crate::platform::{Cancellation, CaptureRequest, Click, DesktopEvents, TakeId, WindowInfo};
-use x11::Overlay;
 
 /// Runs `future` on `runtime` to its end.
 ///
@@ -46,10 +50,10 @@ pub fn block_on(
 /// An area to record, in the coordinates it was found in.
 #[derive(Clone, Copy, Debug)]
 pub enum Region {
-    /// In the compositor's logical coordinates, which the GNOME Shell extension draws in.
+    /// In the compositor's logical coordinates, which overlays draw in unless they are the X server's.
     Logical(Rect),
-    /// In the X screen's pixels, which the X11 overlay draws in, and on which the user drags an
-    /// area out whoever draws the take.
+    /// In the X screen's pixels, which the X11 overlay draws in, and which it lets the user drag an
+    /// area out in even when the GNOME Shell extension draws the take.
     OnX(Rect),
 }
 
@@ -61,19 +65,9 @@ impl Region {
     }
 }
 
-/// The kind of session, which decides where the screen comes from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Session {
-    /// The ScreenCast portal shares the screen, and the overlay draws through XWayland.
-    Wayland,
-    /// The X server's screen is captured directly, and the overlay draws on it.
-    X11,
-}
-
 /// The desktop session screenyap runs in.
 #[derive(Debug)]
 pub struct Desktop {
-    session: Session,
     /// Shows notifications and opens a recording's folder when its notification is clicked.
     notifier: notify::Notifier,
     /// Shared with the task that routes keys, which changes the tool.
@@ -88,78 +82,6 @@ pub struct Desktop {
 
 /// How often the recording pill checks whether its time turned over.
 const PILL_TICK: Duration = Duration::from_millis(250);
-
-/// Whoever draws: the X11 overlay, or the GNOME Shell extension for a take it draws.
-#[derive(Debug)]
-struct Overlays {
-    /// Draws unless the extension does, and owns the clipboard either way.
-    x11: Overlay,
-    /// The GNOME Shell extension's interface, on GNOME under Wayland, whether or not GNOME Shell
-    /// runs it.
-    extension: Option<gnome_shell::Extension>,
-    /// Whether the extension draws the current take, as [`Desktop::prepare_take`] chose.
-    extension_draws: AtomicBool,
-}
-
-impl Overlays {
-    /// The extension, if it draws the current take.
-    fn drawing_extension(&self) -> Option<&gnome_shell::Extension> {
-        self.extension
-            .as_ref()
-            .filter(|_| self.extension_draws.load(Ordering::Acquire))
-    }
-
-    /// Hands the pointer to the overlay with `tool`, or back to the apps with `None`, and
-    /// returns the drawing this finished, if one was in progress.
-    ///
-    /// The extension reports every drawing through its signal instead, so with it this returns
-    /// `None`, and its signal can still be on its way when this returns.
-    async fn set_tool(&self, tool: Option<Tool>) -> eyre::Result<Option<FinishedDrawing>> {
-        match self.drawing_extension() {
-            Some(extension) => extension.set_tool(tool).await.map(|()| None),
-            None => self.x11.set_tool(tool).await,
-        }
-    }
-
-    /// Goes on with `tool` in place of the one in use, also in a drag in progress.
-    async fn grow_tool(&self, tool: Tool) {
-        let grown = match self.drawing_extension() {
-            Some(extension) => extension.grow_tool(tool).await,
-            None => self.x11.grow_tool(tool),
-        };
-        if let Err(err) = grown {
-            tracing::warn!(?err, "failed to switch the drawing tool");
-        }
-    }
-
-    /// Lets tool chords reach whoever draws, or puts the tool in use away and returns the drawing
-    /// this finished, as [`Overlays::set_tool`] does.
-    ///
-    /// The extension takes the pointer only while it has a tool, so it needs no arming.
-    async fn set_armed(&self, armed: bool) -> eyre::Result<Option<FinishedDrawing>> {
-        match self.drawing_extension() {
-            Some(_) if armed => Ok(None),
-            Some(extension) => extension.set_tool(None).await.map(|()| None),
-            None => self.x11.set_armed(armed).await,
-        }
-    }
-
-    /// Hides the ink and the recording pill without forgetting them, or shows them again.
-    async fn set_hidden(&self, hidden: bool) -> eyre::Result<()> {
-        match self.drawing_extension() {
-            Some(extension) => extension.set_hidden(hidden).await,
-            None => self.x11.set_hidden(hidden).await,
-        }
-    }
-
-    /// Removes the recording pill once the recording stops, and leaves the drawings.
-    async fn hide_pill(&self) -> eyre::Result<()> {
-        match self.drawing_extension() {
-            Some(extension) => extension.hide_pill().await,
-            None => self.x11.hide_pill(),
-        }
-    }
-}
 
 /// What the daemon asks of the task that routes keys.
 #[derive(Debug)]
@@ -204,7 +126,7 @@ async fn route_keys(
     let mut held = None;
     // Whether the armed take shows the recording pill.
     let mut pill = false;
-    // Turns the X11 overlay's pill over while it shows; the extension times its own.
+    // Turns the pill over while it shows, unless the extension does, which times its own.
     let mut pill_clock: Option<tokio::time::Interval> = None;
     loop {
         let delivered = tokio::select! {
@@ -214,7 +136,7 @@ async fn route_keys(
                     None => std::future::pending().await,
                 }
             } => {
-                if let Err(err) = overlays.x11.tick() {
+                if let Err(err) = overlays.tick() {
                     tracing::debug!(?err, "failed to update the recording pill");
                 }
                 true
@@ -245,8 +167,8 @@ async fn route_keys(
                     armed = true;
                     hidden = false;
                     pill = shows_pill;
-                    let x11_pill = pill && overlays.drawing_extension().is_none();
-                    pill_clock = x11_pill.then(start_pill_clock);
+                    let times_itself = matches!(overlays.drawer(), Drawer::Extension(_));
+                    pill_clock = (pill && !times_itself).then(start_pill_clock);
                     let delivered = arm(&overlays, held, &events.drawings).await;
                     if done.send(()).is_err() {
                         tracing::debug!("nobody waited for the drawing to start");
@@ -363,36 +285,28 @@ impl Desktop {
         let drawings = events.drawings.clone();
         let clicks = events.clicks.clone();
         gstreamer::init()?;
-        let session = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            Session::Wayland
-        } else {
-            Session::X11
-        };
-        tracing::info!(?session, "connecting to the desktop");
         let connection = zbus::Connection::session().await?;
         let notifier = notify::Notifier::start(&connection).await?;
-        let overlay = Overlay::connect(
-            drawings.clone(),
-            // Under Wayland an X client gets no press meant for a Wayland window.
-            (session == Session::X11).then_some(&tracker.bindings),
-        )?;
-        // The extension makes up for what Wayland keeps from X11 clients, which an X11 session
-        // does not.
-        let on_gnome = std::env::var("XDG_CURRENT_DESKTOP")
-            .is_ok_and(|desktops| desktops.split(':').any(|desktop| desktop == "GNOME"));
-        let extension = if session == Session::Wayland && on_gnome {
-            Some(
-                gnome_shell::Extension::connect(&connection, drawings, events.stops.clone())
-                    .await?,
-            )
+        let overlays = if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            // Only in an X11 session does the X server hand over the presses made with a chord.
+            Overlays::X11(x11::Overlay::connect(drawings, Some(&tracker.bindings))?)
+        } else if let Some(overlay) = wayland::Overlay::connect(drawings.clone())? {
+            Overlays::Layers(overlay)
         } else {
-            None
+            let on_gnome = std::env::var("XDG_CURRENT_DESKTOP")
+                .is_ok_and(|desktops| desktops.split(':').any(|desktop| desktop == "GNOME"));
+            Overlays::XWayland {
+                x11: x11::Overlay::connect(drawings.clone(), None)?,
+                extension: if on_gnome {
+                    let stops = events.stops.clone();
+                    Some(gnome_shell::Extension::connect(&connection, drawings, stops).await?)
+                } else {
+                    None
+                },
+                extension_draws: AtomicBool::new(false),
+            }
         };
-        let overlays = Arc::new(Overlays {
-            x11: overlay,
-            extension,
-            extension_draws: AtomicBool::new(false),
-        });
+        let overlays = Arc::new(overlays);
         let (keys, key_events) = mpsc::unbounded_channel();
         input::spawn(keys)?;
         let (drawing, requests) = mpsc::unbounded_channel();
@@ -404,7 +318,6 @@ impl Desktop {
             events,
         ));
         Ok(Self {
-            session,
             notifier,
             overlays,
             drawing,
@@ -413,37 +326,45 @@ impl Desktop {
         })
     }
 
-    /// Chooses who draws the next take: the extension when GNOME Shell runs it now, and the
-    /// X11 overlay otherwise, so enabling or disabling the extension takes effect at once.
+    /// Chooses who draws the next take, where there is a choice: the extension when GNOME Shell runs
+    /// it now, and the X11 overlay otherwise, so enabling or disabling the extension takes effect
+    /// at once.
     ///
     /// # Errors
     ///
     /// Returns an error in an X11 session without a compositing manager, where the overlay's
     /// transparent windows would hide the screen.
     pub async fn prepare_take(&self) -> eyre::Result<()> {
-        let draws = match &self.overlays.extension {
-            Some(extension) => match extension.can_draw().await {
-                Ok(()) => true,
-                Err(why) => {
-                    self.tell_no_extension(why).await;
-                    false
-                }
-            },
-            None => false,
-        };
-        self.overlays
-            .extension_draws
-            .store(draws, Ordering::Release);
-        // Checked for each take, since a compositing manager may start after screenyap.
-        eyre::ensure!(
-            self.session == Session::Wayland || self.overlays.x11.composited().await?,
-            "screenyap draws on X11 through a compositing manager, and none is running; turn on \
-             the window manager's compositing or start one, such as picom"
-        );
-        let overlay = if draws {
-            "GNOME Shell extension"
-        } else {
-            "X11"
+        match &*self.overlays {
+            // Checked for each take, since a compositing manager may start after screenyap.
+            Overlays::X11(x11) => eyre::ensure!(
+                x11.composited().await?,
+                "screenyap draws on X11 through a compositing manager, and none is running; turn \
+                 on the window manager's compositing or start one, such as picom"
+            ),
+            Overlays::Layers(_) => {}
+            Overlays::XWayland {
+                extension,
+                extension_draws,
+                ..
+            } => {
+                let draws = match extension {
+                    Some(extension) => match extension.can_draw().await {
+                        Ok(()) => true,
+                        Err(why) => {
+                            self.tell_no_extension(why).await;
+                            false
+                        }
+                    },
+                    None => false,
+                };
+                extension_draws.store(draws, Ordering::Release);
+            }
+        }
+        let overlay = match self.overlays.drawer() {
+            Drawer::X11(_) => "X11",
+            Drawer::Layers(_) => "layer shell",
+            Drawer::Extension(_) => "GNOME Shell extension",
         };
         tracing::info!(overlay, "this take draws through the {overlay} overlay");
         Ok(())
@@ -486,12 +407,11 @@ impl Desktop {
     /// Shows the overlay for a recording, and says whether it shows the recording pill, which
     /// the capture then records.
     pub async fn begin_overlay(&self, capture: &Capture) -> eyre::Result<bool> {
-        let pill = match self.overlays.drawing_extension() {
-            Some(extension) => extension.begin_overlay(capture.mapping().source).await?,
-            None => self
-                .overlays
-                .x11
-                .begin(capture.overlay_scale(), capture.mapping().source)?,
+        let recorded = capture.mapping().source;
+        let pill = match self.overlays.drawer() {
+            Drawer::X11(x11) => x11.begin(capture.overlay_scale(), recorded)?,
+            Drawer::Layers(overlay) => overlay.begin(recorded)?,
+            Drawer::Extension(extension) => extension.begin_overlay(recorded).await?,
         };
         let (done, armed) = oneshot::channel();
         self.drawing
@@ -506,24 +426,21 @@ impl Desktop {
     /// Shows the recording icon for `take` in the top bar, which only the GNOME Shell extension
     /// draws; a click on it sends `take` to [`DesktopEvents::stops`].
     pub async fn show_indicator(&self, take: TakeId) {
-        if let Some(extension) = self.overlays.drawing_extension() {
+        if let Drawer::Extension(extension) = self.overlays.drawer() {
             extension.show_indicator(take).await;
         }
     }
 
     /// Removes the recording icon, if one shows.
     pub async fn hide_indicator(&self) {
-        if let Some(extension) = self.overlays.drawing_extension() {
+        if let Drawer::Extension(extension) = self.overlays.drawer() {
             extension.hide_indicator().await;
         }
     }
 
     /// Removes the overlay and every drawing on it.
     pub async fn end_overlay(&self) -> eyre::Result<()> {
-        match self.overlays.drawing_extension() {
-            Some(extension) => extension.end_overlay().await,
-            None => self.overlays.x11.end(),
-        }
+        self.overlays.end().await
     }
 
     /// Hides everything the overlay draws during a take, with the tool in use put away and tool
@@ -588,15 +505,16 @@ impl Desktop {
         &self,
         cancellation: &Cancellation,
     ) -> eyre::Result<Option<WindowInfo>> {
-        if let Some(extension) = self.overlays.drawing_extension()
-            && let Some(window) = extension.focused_window().await?
-        {
-            return Ok(Some(window));
-        }
-        if self.session == Session::X11
-            && let Some(window) = self.overlays.x11.focused_window().await?
-        {
-            return Ok(Some(window));
+        let focused = match &*self.overlays {
+            Overlays::X11(x11) => x11.focused_window().await?,
+            Overlays::Layers(_) => None,
+            Overlays::XWayland { .. } => match self.overlays.drawer() {
+                Drawer::Extension(extension) => extension.focused_window().await?,
+                _ => None,
+            },
+        };
+        if focused.is_some() {
+            return Ok(focused);
         }
         // The dimmed screen alone does not say that it waits for a drag.
         if let Err(err) = self
@@ -609,34 +527,33 @@ impl Desktop {
         {
             tracing::debug!(?err, "failed to say how to choose the area");
         }
-        let choosing = self.overlays.x11.select_area();
+        let choosing = self.overlays.select_area();
         tokio::pin!(choosing);
         let area = tokio::select! {
             // The selection begins before it can be cancelled.
             biased;
             area = &mut choosing => area?,
             () = cancellation.requested() => {
-                self.overlays.x11.cancel_selection()?;
+                self.overlays.cancel_selection()?;
                 // The overlay answers once the screen is as it was before.
                 choosing.await?;
                 None
             }
         };
-        Ok(area.map(|area| WindowInfo {
-            frame: Region::OnX(area),
-            title: None,
-        }))
+        Ok(area.map(|frame| WindowInfo { frame, title: None }))
     }
 
     /// Starts recording the screen and the microphone.
     pub async fn start_capture(&self, request: CaptureRequest) -> eyre::Result<Capture> {
-        match self.session {
-            Session::Wayland => self.start_portal_capture(request).await,
-            Session::X11 => {
-                let changes = self.overlays.x11.screen_changes();
-                let monitors = self.overlays.x11.monitors().await?;
-                let pointer = self.overlays.x11.pointer().await?;
-                let scale = self.overlays.x11.scale().await?;
+        match &*self.overlays {
+            Overlays::Layers(_) | Overlays::XWayland { .. } => {
+                self.start_portal_capture(request).await
+            }
+            Overlays::X11(x11) => {
+                let changes = x11.screen_changes();
+                let monitors = x11.monitors().await?;
+                let pointer = x11.pointer().await?;
+                let scale = x11.scale().await?;
                 // Under Wayland nothing tells which presses reach the apps.
                 let clicks = x11::record_clicks(self.clicks.clone())
                     .inspect_err(|err| tracing::warn!(?err, "this recording logs no clicks"))
@@ -661,44 +578,45 @@ impl Desktop {
     /// requested region, or for the whole screen of the one the pointer is on, as far as the
     /// desktop says where that is.
     async fn start_portal_capture(&self, request: CaptureRequest) -> eyre::Result<Capture> {
-        let extension = self.overlays.drawing_extension();
-        let (x_monitors, desktop) = match (extension, request.region) {
-            (Some(extension), None | Some(Region::Logical(_))) => {
-                (None, extension.desktop().await?)
-            }
-            _ => (Some(self.overlays.x11.monitors().await?), None),
-        };
         let region = request.region.map(Region::rect);
-        let wanted = match (&x_monitors, desktop) {
-            (None, Some(desktop)) => Some(place_on_monitors(
-                &desktop.monitors,
-                desktop.pointer,
-                region,
-            )?),
-            // An X client under Wayland does not know where the pointer is, which places only a
-            // recording of the whole screen.
-            (Some(monitors), _) if region.is_some() => {
-                let nowhere = Point { x: 0.0, y: 0.0 };
-                Some(place_on_monitors(monitors, nowhere, region)?)
+        let (x_monitors, wanted) = match (&*self.overlays, self.overlays.drawer()) {
+            (Overlays::Layers(overlay), _) => {
+                (None, place_region(&overlay.monitors().await?, region)?)
             }
-            _ => None,
+            (_, Drawer::Extension(extension))
+                if !matches!(request.region, Some(Region::OnX(_))) =>
+            {
+                let desktop = extension.desktop().await?;
+                let wanted = desktop
+                    .map(|desktop| place_on_monitors(&desktop.monitors, desktop.pointer, region));
+                (None, wanted.transpose()?)
+            }
+            (Overlays::X11(x11) | Overlays::XWayland { x11, .. }, _) => {
+                let monitors = x11.monitors().await?;
+                let wanted = place_region(&monitors, region)?;
+                (Some(monitors), wanted)
+            }
         };
         let screen = Screen::Portal {
             monitors: x_monitors.as_deref(),
             wanted: wanted.map(|placement| placement.monitor),
-            draws_logical: extension.is_some(),
+            draws_logical: !matches!(self.overlays.drawer(), Drawer::X11(_)),
+            stirred_by: match &*self.overlays {
+                Overlays::Layers(overlay) => Some(overlay),
+                _ => None,
+            },
         };
         Capture::start(request, screen).await
     }
 
     /// Resolves when the overlay can no longer draw, with the reason.
     pub async fn overlay_stopped(&self) -> String {
-        self.overlays.x11.stopped().await
+        self.overlays.stopped().await
     }
 
     /// Puts `text` on the clipboard.
     pub async fn copy_to_clipboard(&self, text: &str) -> eyre::Result<()> {
-        self.overlays.x11.copy(text).await
+        self.overlays.copy(text).await
     }
 
     /// Shows a desktop notification, which opens `folder` when it is clicked.
@@ -710,4 +628,13 @@ impl Desktop {
     ) -> eyre::Result<()> {
         self.notifier.send(summary, body, folder).await
     }
+}
+
+/// Places a recording of `region` on one of the `monitors`; for the whole screen `None`, since nobody
+/// says where the pointer is.
+fn place_region(monitors: &[Rect], region: Option<Rect>) -> eyre::Result<Option<Placement>> {
+    let nowhere = Point { x: 0.0, y: 0.0 };
+    region
+        .map(|region| place_on_monitors(monitors, nowhere, Some(region)))
+        .transpose()
 }

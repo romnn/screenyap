@@ -6,6 +6,8 @@ use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::Errno;
 use tokio::sync::{mpsc, oneshot, watch};
 use x11rb::CURRENT_TIME;
 use x11rb::connection::Connection as _;
@@ -20,13 +22,11 @@ use x11rb::wrapper::ConnectionExt as _;
 use super::Command;
 use super::chords::{self, Chords};
 use super::desktop;
-use super::ink;
-use super::pill::Pill;
 use super::setup::{OVERHANG, Setup, overhung};
-use crate::clock::MonotonicTime;
-use crate::drawing::stroke::Stroke;
-use crate::drawing::{FinishedDrawing, Shape, Tool};
+use crate::drawing::{FinishedDrawing, Tool};
 use crate::geometry::{Point, Rect};
+use crate::platform::linux::clock::monotonic_now;
+use crate::platform::linux::sketch::{MIN_AREA_SIDE, Sketch};
 
 /// How long after connecting the overlay maps no 32-bit window.
 ///
@@ -37,9 +37,11 @@ const SETTLE_TIME: Duration = Duration::from_secs(1);
 /// The screen dims to this premultiplied ARGB color while an area is dragged out.
 const DIM: u32 = 0x5000_0000;
 
-/// An area dragged smaller than this many pixels on a side counts as a click, which the
-/// selection ignores.
-const MIN_AREA_SIDE: f64 = 8.0;
+/// How long after a painting the next one begins at the earliest.
+///
+/// The X server does not say when the screen shows a picture, and this is about as often as fast
+/// screens do; a mouse reports up to 1000 motions a second, which gather meanwhile.
+const PAINT_INTERVAL: Duration = Duration::from_millis(8);
 
 const PRIMARY_BUTTON: u8 = 1;
 
@@ -55,7 +57,12 @@ pub(super) enum Mode {
         armed: bool,
         /// The tool whose keys are down, as far as screenyap has heard of them.
         tool: Option<Tool>,
-        drag: Option<Drag>,
+        /// The modifiers the X server gave the press in progress to the overlay for.
+        ///
+        /// The modifiers in the drag's own events then say when its chord is released, since what
+        /// screenyap hears of the keys can be older than the press.
+        chord: Option<u16>,
+        sketch: Sketch,
     },
     /// An area is being dragged out on the dimmed screen.
     Selecting {
@@ -63,22 +70,6 @@ pub(super) enum Mode {
         from: Option<Point>,
         to: Point,
     },
-}
-
-/// A press of the primary button that has not been released yet.
-pub(super) struct Drag {
-    pub(super) gesture: Gesture,
-    /// The modifiers the X server gave this press to the overlay for.
-    ///
-    /// The modifiers in the drag's own events then say when its chord is released, since what
-    /// screenyap hears of the keys can be older than the press.
-    chord: Option<u16>,
-}
-
-/// What a drag does.
-pub(super) enum Gesture {
-    Ink(Stroke),
-    Erase { last: Point },
 }
 
 pub(super) struct State {
@@ -92,21 +83,13 @@ pub(super) struct State {
     ready_at: Instant,
     chords: Chords,
     pub(super) mode: Mode,
-    pub(super) strokes: Vec<Stroke>,
-    /// Whether ink was cleared or erased since the last finished drawing.
-    ink_removed: bool,
-    pub(super) scale: f64,
     /// Where the pointer went since the last repaint.
     ///
     /// A mouse reports up to a thousand motions a second, more than can each be painted: handled
     /// one by one they pile up behind the painting, and the ink falls further behind for as long
     /// as the mouse moves.
     moved: Vec<Point>,
-    /// Areas of the ink window to repaint once the queued events are handled.
-    pub(super) damage: Vec<Rect>,
     pub(super) clipboard: Option<Vec<u8>>,
-    /// The recording pill, while a recording shows one.
-    pub(super) pill: Option<Pill>,
 }
 
 impl State {
@@ -127,32 +110,52 @@ impl State {
             ready_at: Instant::now() + SETTLE_TIME,
             chords,
             mode: Mode::Hidden,
-            strokes: Vec::new(),
-            ink_removed: false,
-            scale: 1.0,
             moved: Vec::new(),
-            damage: Vec::new(),
             clipboard: None,
-            pill: None,
         }
     }
 
-    /// Handles events and commands until the X connection fails.
+    /// Handles events and commands until the X connection fails, and paints at most once every
+    /// [`PAINT_INTERVAL`].
     pub(super) fn run(mut self) -> eyre::Result<std::convert::Infallible> {
+        let mut next_painting = Instant::now();
         loop {
-            let event = self.connection.wait_for_event()?;
-            let batch = tracing::debug_span!("x11_batch", events = tracing::field::Empty).entered();
-            self.handle(event)?;
-            // Motion arrives faster than it is worth painting, so the queue is drained first.
-            let mut events = 1_u32;
-            while let Some(event) = self.connection.poll_for_event()? {
-                self.handle(event)?;
-                events += 1;
-            }
-            batch.record("events", events);
-            self.follow_pointer()?;
-            self.repaint()?;
+            // Sending can read events as well, so it comes before looking for them.
             self.connection.flush()?;
+            if let Some(event) = self.connection.poll_for_event()? {
+                self.handle(event)?;
+                continue;
+            }
+            let now = Instant::now();
+            if !self.has_yet_to_paint() {
+                let event = self.connection.wait_for_event()?;
+                self.handle(event)?;
+            } else if now < next_painting {
+                self.wait_for_events(next_painting - now)?;
+            } else {
+                self.follow_pointer()?;
+                self.repaint()?;
+                next_painting = now + PAINT_INTERVAL;
+            }
+        }
+    }
+
+    /// Whether a drag went on or something else changed since the last painting.
+    fn has_yet_to_paint(&self) -> bool {
+        !self.moved.is_empty()
+            || matches!(&self.mode, Mode::Drawing { sketch, .. } if sketch.is_damaged())
+    }
+
+    /// Waits until the X server has sent something, for `at_most` that long.
+    ///
+    /// Another thread's sending can read that something first, which this does not notice, so it is
+    /// only for short waits.
+    fn wait_for_events(&self, at_most: Duration) -> eyre::Result<()> {
+        let at_most = Timespec::try_from(at_most)?;
+        let mut stream = [PollFd::new(self.connection.stream(), PollFlags::IN)];
+        match poll(&mut stream, Some(&at_most)) {
+            Ok(_) | Err(Errno::INTR) => Ok(()),
+            Err(err) => Err(err.into()),
         }
     }
 
@@ -204,11 +207,9 @@ impl State {
                 // The X server has already cleared it to the window's transparent background, so
                 // only what is drawn there is sent: the whole of a large screen is 85 MB, and a
                 // tool chord pressed meanwhile waits behind it and loses its first stroke.
-                let shown: Vec<Rect> = self
-                    .shown()
-                    .filter_map(|bounds| bounds.intersect(&exposed))
-                    .collect();
-                self.damage.extend(shown);
+                if let Mode::Drawing { sketch, .. } = &mut self.mode {
+                    sketch.repaint(exposed);
+                }
             }
             Event::Expose(expose) if expose.window == windows.catch => self.draw_outline()?,
             Event::EnterNotify(enter) if enter.event == windows.catch => {
@@ -248,12 +249,9 @@ impl State {
     fn command(&mut self, command: Command) -> eyre::Result<()> {
         let windows = self.setup.windows;
         match command {
-            Command::Begin { scale, pill } => self.begin(scale, pill)?,
+            Command::Begin(sketch) => self.begin(sketch)?,
             Command::End => {
                 self.disarm()?;
-                self.strokes.clear();
-                self.damage.clear();
-                self.pill = None;
                 self.mode = Mode::Hidden;
                 self.connection.unmap_window(windows.ink)?;
             }
@@ -270,8 +268,8 @@ impl State {
                 }
             }
             Command::Tick => {
-                if let Some(changed) = self.pill.as_mut().and_then(Pill::tick) {
-                    self.damage.push(changed);
+                if let Mode::Drawing { sketch, .. } = &mut self.mode {
+                    sketch.tick();
                 }
             }
             Command::SetHidden { hidden, done } => {
@@ -281,8 +279,9 @@ impl State {
                 }
             }
             Command::HidePill => {
-                self.damage
-                    .extend(self.pill.take().as_ref().map(Pill::bounds));
+                if let Mode::Drawing { sketch, .. } = &mut self.mode {
+                    sketch.hide_pill();
+                }
             }
             Command::SetTool { tool, finished } => {
                 let drawing = self.set_tool(tool)?;
@@ -336,8 +335,8 @@ impl State {
         Ok(())
     }
 
-    /// Shows the ink window for a take, with the pill if there is one.
-    fn begin(&mut self, scale: f64, pill: Option<Pill>) -> eyre::Result<()> {
+    /// Shows the ink window for a take, which starts with `sketch`.
+    fn begin(&mut self, sketch: Sketch) -> eyre::Result<()> {
         let windows = self.setup.windows;
         if !self.blended()? {
             // The capture of this take ends on the change, and the take with it.
@@ -346,15 +345,12 @@ impl State {
             return Ok(());
         }
         self.settle();
-        self.scale = scale;
-        self.strokes.clear();
         self.mode = Mode::Drawing {
             armed: false,
             tool: None,
-            drag: None,
+            chord: None,
+            sketch,
         };
-        self.pill = pill;
-        self.damage.extend(self.pill.as_ref().map(Pill::bounds));
         self.connection.map_window(windows.ink)?;
         self.raise(windows.ink)?;
         Ok(())
@@ -364,14 +360,17 @@ impl State {
     /// the X server gave the overlay follows its own events.
     fn grow_tool(&mut self, tool: Tool) {
         let Mode::Drawing {
-            tool: active, drag, ..
+            tool: active,
+            chord,
+            sketch,
+            ..
         } = &mut self.mode
         else {
             return;
         };
         *active = Some(tool);
-        if drag.as_ref().is_some_and(|drag| drag.chord.is_none()) {
-            self.grow_drag(tool, None);
+        if chord.is_none() {
+            sketch.grow(tool);
         }
     }
 
@@ -379,10 +378,7 @@ impl State {
     /// that make another tool's chord make it that tool's, and any other change ends it.
     fn follow_chord(&mut self, state: KeyButMask) -> eyre::Result<()> {
         let Mode::Drawing {
-            drag: Some(Drag {
-                chord: Some(chord), ..
-            }),
-            ..
+            chord: Some(chord), ..
         } = self.mode
         else {
             return Ok(());
@@ -393,46 +389,21 @@ impl State {
         }
         // The change came after the motions before it.
         self.follow_pointer()?;
-        match self.chords.tool(state) {
-            Some(tool) if held & chord == chord => self.grow_drag(tool, Some(held)),
+        match (self.chords.tool(state), &mut self.mode) {
+            (
+                Some(tool),
+                Mode::Drawing {
+                    chord: grown,
+                    sketch,
+                    ..
+                },
+            ) if held & chord == chord => {
+                *grown = Some(held);
+                sketch.grow(tool);
+            }
             _ => self.end_drag(),
         }
         Ok(())
-    }
-
-    /// Goes on with a stroke in progress as if it had been `tool`'s from its press; an erase ends,
-    /// since what it took is gone.
-    fn grow_drag(&mut self, tool: Tool, held: Option<u16>) {
-        let Mode::Drawing { drag, .. } = &mut self.mode else {
-            return;
-        };
-        let Some(Drag {
-            gesture: Gesture::Ink(stroke),
-            chord,
-        }) = drag
-        else {
-            *drag = None;
-            return;
-        };
-        *chord = held;
-        let reach = ink::reach(self.scale);
-        self.damage.push(stroke.bounds().grown(reach));
-        let shape = match tool {
-            Tool::Pen => Shape::Pen,
-            Tool::Rectangle => Shape::Rectangle,
-            Tool::Eraser => {
-                let last = stroke.end();
-                *drag = Some(Drag {
-                    gesture: Gesture::Erase { last },
-                    chord: held,
-                });
-                self.erase(last, last);
-                return;
-            }
-        };
-        stroke.reshape(shape);
-        // The pointer's path can lead outside the rectangle between its ends.
-        self.damage.push(stroke.bounds().grown(reach));
     }
 
     /// Lets presses made with a tool's chord draw.
@@ -460,35 +431,11 @@ impl State {
         Ok(finished)
     }
 
-    /// The areas the drawings and the pill cover.
-    fn shown(&self) -> impl Iterator<Item = Rect> {
-        let in_progress = match &self.mode {
-            Mode::Drawing {
-                drag:
-                    Some(Drag {
-                        gesture: Gesture::Ink(stroke),
-                        ..
-                    }),
-                ..
-            } => Some(stroke),
-            _ => None,
-        };
-        let reach = ink::reach(self.scale);
-        self.strokes
-            .iter()
-            .chain(in_progress)
-            .map(move |stroke| stroke.bounds().grown(reach))
-            .chain(self.pill.as_ref().map(Pill::bounds))
-    }
-
     fn set_tool(&mut self, tool: Option<Tool>) -> eyre::Result<Option<FinishedDrawing>> {
         let catch = self.setup.windows.catch;
         let finished = match &self.mode {
             // The drag's own events say when its chord is released.
-            Mode::Drawing {
-                drag: Some(Drag { chord: Some(_), .. }),
-                ..
-            } => None,
+            Mode::Drawing { chord: Some(_), .. } => None,
             _ => self.finish_drag(),
         };
         let Mode::Drawing { tool: active, .. } = &mut self.mode else {
@@ -521,43 +468,34 @@ impl State {
         grabbed: Option<(u16, Tool)>,
         point: Point,
     ) -> eyre::Result<()> {
-        let (chord, tool) = match (grabbed, &self.mode) {
-            (Some((chord, tool)), _) => (Some(chord), Some(tool)),
-            (None, Mode::Drawing { tool, .. }) => (None, *tool),
-            (None, _) => (None, None),
-        };
-        match (&mut self.mode, tool) {
-            (Mode::Drawing { drag, .. }, Some(tool)) if button == PRIMARY_BUTTON => {
-                let now = monotonic_now();
-                let gesture = match tool {
-                    Tool::Pen => Gesture::Ink(Stroke::new(Shape::Pen, point, now)),
-                    Tool::Rectangle => Gesture::Ink(Stroke::new(Shape::Rectangle, point, now)),
-                    Tool::Eraser => Gesture::Erase { last: point },
+        match &mut self.mode {
+            Mode::Drawing {
+                tool,
+                chord,
+                sketch,
+                ..
+            } => {
+                let (held, tool) = match grabbed {
+                    Some((held, tool)) => (Some(held), Some(tool)),
+                    None => (None, *tool),
                 };
-                *drag = Some(Drag { gesture, chord });
-                if tool == Tool::Eraser {
-                    self.erase(point, point);
-                } else {
-                    self.damage
-                        .push(Rect::spanning(point, point).grown(ink::reach(self.scale)));
+                let Some(tool) = tool else { return Ok(()) };
+                if button == PRIMARY_BUTTON {
+                    *chord = held;
+                    sketch.press(tool, point, monotonic_now());
+                } else if button == SECONDARY_BUTTON {
+                    *chord = None;
+                    sketch.clear();
+                    // The window's transparent background replaces everything, without a repaint.
+                    self.connection
+                        .clear_area(false, self.setup.windows.ink, 0, 0, 0, 0)?;
                 }
             }
-            (Mode::Drawing { drag, .. }, Some(_)) if button == SECONDARY_BUTTON => {
-                *drag = None;
-                self.strokes.clear();
-                self.ink_removed = true;
-                self.damage.clear();
-                // The window's transparent background replaces everything, without a repaint.
-                self.connection
-                    .clear_area(false, self.setup.windows.ink, 0, 0, 0, 0)?;
-                // Clearing took the pill with the drawings.
-                self.damage.extend(self.pill.as_ref().map(Pill::bounds));
-            }
-            (Mode::Selecting { from, to, .. }, _) if button == PRIMARY_BUTTON => {
+            Mode::Selecting { from, to, .. } if button == PRIMARY_BUTTON => {
                 *from = Some(point);
                 *to = point;
             }
-            (Mode::Selecting { .. }, _) if button == SECONDARY_BUTTON => {
+            Mode::Selecting { .. } if button == SECONDARY_BUTTON => {
                 self.finish_selection(None)?;
             }
             _ => {}
@@ -572,36 +510,7 @@ impl State {
             return Ok(());
         };
         match &mut self.mode {
-            Mode::Drawing {
-                drag:
-                    Some(Drag {
-                        gesture: Gesture::Ink(stroke),
-                        ..
-                    }),
-                ..
-            } => {
-                let reach = ink::reach(self.scale);
-                self.damage.extend(
-                    stroke
-                        .extend(&moved)
-                        .into_iter()
-                        .map(|changed| changed.grown(reach)),
-                );
-            }
-            Mode::Drawing {
-                drag:
-                    Some(Drag {
-                        gesture: Gesture::Erase { last },
-                        ..
-                    }),
-                ..
-            } => {
-                let mut from = std::mem::replace(last, end);
-                for to in moved {
-                    self.erase(from, to);
-                    from = to;
-                }
-            }
+            Mode::Drawing { sketch, .. } => sketch.follow(&moved),
             Mode::Selecting {
                 from: Some(_), to, ..
             } => {
@@ -661,35 +570,11 @@ impl State {
 
     /// Ends the drag in progress and returns the drawing it made, if one was meant.
     fn finish_drag(&mut self) -> Option<FinishedDrawing> {
-        let Mode::Drawing { drag, .. } = &mut self.mode else {
+        let Mode::Drawing { chord, sketch, .. } = &mut self.mode else {
             return None;
         };
-        let Gesture::Ink(stroke) = drag.take()?.gesture else {
-            return None;
-        };
-        if stroke.is_accidental(self.scale) {
-            self.damage
-                .push(stroke.bounds().grown(ink::reach(self.scale)));
-            return None;
-        }
-        let after_removal = std::mem::take(&mut self.ink_removed);
-        let drawing = stroke.finish(monotonic_now(), self.scale, after_removal);
-        self.strokes.push(stroke);
-        Some(drawing)
-    }
-
-    /// Removes every drawing the eraser touches on its way from `from` to `to`.
-    fn erase(&mut self, from: Point, to: Point) {
-        let (scale, reach) = (self.scale, ink::reach(self.scale));
-        let (damage, ink_removed) = (&mut self.damage, &mut self.ink_removed);
-        self.strokes.retain(|stroke| {
-            let touched = stroke.touched_by(from, to, scale);
-            if touched {
-                *ink_removed = true;
-                damage.push(stroke.bounds().grown(reach));
-            }
-            !touched
-        });
+        *chord = None;
+        sketch.finish(monotonic_now())
     }
 
     fn finish_selection(&mut self, area: Option<Rect>) -> eyre::Result<()> {
@@ -749,22 +634,19 @@ impl State {
     /// Hides a take's ink window, drawings and pill included, without forgetting them, or shows
     /// it; once this returns the X server has it, painted when shown.
     fn set_hidden(&mut self, hidden: bool) -> eyre::Result<()> {
-        // The pill's clock stands still while hidden, as the cut video does.
-        if let Some(pill) = &mut self.pill {
-            pill.set_paused(hidden);
-        }
-        if !matches!(self.mode, Mode::Drawing { .. }) {
+        let Mode::Drawing { sketch, .. } = &mut self.mode else {
             return Ok(());
-        }
+        };
+        // The pill's clock stands still while hidden, as the cut video does.
+        sketch.set_paused(hidden);
         let ink = self.setup.windows.ink;
         if hidden {
             self.connection.unmap_window(ink)?;
         } else {
+            // Painted at once rather than at its expose, so the ink is back when this returns.
+            sketch.repaint(self.setup.screen());
             self.connection.map_window(ink)?;
             self.raise(ink)?;
-            // Painted at once rather than at its expose, so the ink is back when this returns.
-            let shown: Vec<Rect> = self.shown().collect();
-            self.damage.extend(shown);
             self.repaint()?;
         }
         self.connection.sync()?;
@@ -784,12 +666,4 @@ fn root_point(x: i16, y: i16) -> Point {
         x: f64::from(x),
         y: f64::from(y),
     }
-}
-
-/// Now on `CLOCK_MONOTONIC`, the clock the capture pipeline runs on.
-pub(super) fn monotonic_now() -> MonotonicTime {
-    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
-    let seconds = u64::try_from(now.tv_sec).unwrap_or(0);
-    let nanos = u64::try_from(now.tv_nsec).unwrap_or(0);
-    MonotonicTime::from_nanos(seconds.saturating_mul(1_000_000_000).saturating_add(nanos))
 }

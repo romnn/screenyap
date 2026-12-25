@@ -280,6 +280,16 @@ pub(super) fn size_from_negotiated_caps(
     let (sender, receiver) = oneshot::channel();
     // Probes run as `Fn`, so the one-shot sender is taken out from behind a lock.
     let sender = parking_lot::Mutex::new(Some(sender));
+    // Setting the crop and the size asks every element before them to negotiate again. PipeWire's
+    // source does so by leaving the stream and joining it anew, which loses the first picture, the
+    // only one of a still screen, and which the portal of wlroots does not survive. Its format does
+    // not depend on either, so it does not hear of them.
+    static_pad(&crop, "sink")?.add_probe(gst::PadProbeType::EVENT_UPSTREAM, |_, info| {
+        match info.event().map(|event| event.type_()) {
+            Some(gst::EventType::Reconfigure) => gst::PadProbeReturn::Drop,
+            _ => gst::PadProbeReturn::Ok,
+        }
+    });
     source_pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
         let Some(gst::EventView::Caps(caps)) = info.event().map(|event| event.view()) else {
             return gst::PadProbeReturn::Ok;
