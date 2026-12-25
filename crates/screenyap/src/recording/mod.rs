@@ -534,10 +534,7 @@ impl SavingRecording {
             // Closing the cuts tells the still searches that the capture is finished.
             // ast-grep-ignore: no-explicit-drop
             drop(cuts);
-            match summary {
-                Ok(_) if out_of_room => Err(eyre::eyre!("the disk was nearly full")),
-                summary => summary,
-            }
+            summary
         };
         let stills = async {
             let mut moments = Vec::with_capacity(drawings.len());
@@ -559,18 +556,25 @@ impl SavingRecording {
             moments
         };
         let (summary, moments) = tokio::join!(stopped, stills);
-        match &summary {
-            Ok(CaptureSummary { duration }) => tracing::info!(
+        let (length, capture_failure) = match summary {
+            Ok(CaptureSummary { duration }) => (
+                Some(duration),
+                out_of_room.then(|| "the disk was nearly full".to_owned()),
+            ),
+            Err(err) => (None, Some(format!("{err:#}"))),
+        };
+        match &capture_failure {
+            None => tracing::info!(
                 folder = %folder.display(),
-                ?duration,
+                duration = ?length.unwrap_or_default(),
                 drawings = moments.len(),
                 stills = moments.iter().filter(|moment| moment.still.is_some()).count(),
                 "recording saved; transcribing"
             ),
-            Err(err) => tracing::warn!(
-                ?err,
+            Some(reason) => tracing::warn!(
+                reason,
                 folder = %folder.display(),
-                "the capture ended with an error; delivering what is on disk"
+                "the capture ended early; delivering what is on disk"
             ),
         }
         StoppedRecording {
@@ -578,7 +582,8 @@ impl SavingRecording {
             claim,
             created,
             source,
-            summary,
+            length,
+            capture_failure,
             moments,
             clicks,
             recording_pill,
@@ -594,7 +599,10 @@ pub struct StoppedRecording {
     claim: Claim,
     created: jiff::Timestamp,
     source: Source,
-    summary: eyre::Result<CaptureSummary>,
+    /// How long the video is, unless the capture failed to finish it.
+    length: Option<Duration>,
+    /// Why the recording holds less than the user meant it to.
+    capture_failure: Option<String>,
     moments: Vec<DrawMoment>,
     clicks: Vec<ClickMoment>,
     recording_pill: bool,
@@ -617,13 +625,13 @@ impl StoppedRecording {
             claim,
             created,
             source,
-            summary,
+            length,
+            capture_failure,
             mut moments,
             clicks,
             recording_pill,
             cuts,
         } = self;
-        let length = summary.as_ref().ok().map(|summary| summary.duration);
         let evidence = async {
             let video = folder.join(arec::VIDEO_FILE);
             let frames_dir = folder.join(FRAMES_DIR);
@@ -652,7 +660,7 @@ impl StoppedRecording {
                 moments,
                 clicks,
                 shows_pill: recording_pill,
-                capture_failure: summary.err().map(|err| format!("{err:#}")),
+                capture_failure,
             }
         };
         document::publish(&folder, &claim, created, evidence, transcriber).await?;
