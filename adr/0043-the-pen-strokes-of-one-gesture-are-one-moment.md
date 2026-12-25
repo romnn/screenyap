@@ -1,6 +1,6 @@
 # 43. The pen strokes of one gesture are one moment
 
-**Status:** accepted; amended by [ADR 51](0051-removing-ink-ends-a-pen-gesture.md), which ends a gesture when ink is removed · **Date:** 2026-12-11 · **Amends:** the key moments in [ADR 7](0007-write-each-recording-as-an-arec-folder-around-the-full-video.md), one per finished drawing
+**Status:** accepted; amended by [ADR 51](0051-removing-ink-ends-a-pen-gesture.md), which ends a gesture when ink is removed; the stills amended by [ADR 56](0056-the-frame-a-drawing-ends-on-can-be-its-still.md), where no later frame shows a drawing · **Date:** 2026-12-11 · **Amends:** the key moments in [ADR 7](0007-write-each-recording-as-an-arec-folder-around-the-full-video.md), one per finished drawing
 
 ## Context
 

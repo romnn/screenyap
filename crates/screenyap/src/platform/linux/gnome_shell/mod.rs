@@ -48,6 +48,7 @@ trait Overlay {
     fn end(&self) -> zbus::Result<()>;
     fn set_tool(&self, tool: &str) -> zbus::Result<()>;
     fn grow_tool(&self, tool: &str) -> zbus::Result<()>;
+    fn finish_drawing(&self) -> zbus::Result<String>;
     fn focused_window(&self) -> zbus::Result<String>;
     fn desktop(&self) -> zbus::Result<String>;
 
@@ -239,8 +240,7 @@ impl Extension {
         Ok(self.overlay.hide_pill().await?)
     }
 
-    /// Hides the drawings and the pill without forgetting them, with the tool put away, or
-    /// shows them again.
+    /// Hides the drawings and the pill without forgetting them, or shows them again.
     pub async fn set_hidden(&self, hidden: bool) -> eyre::Result<()> {
         match self.overlay.set_hidden(hidden).await {
             Err(err) if is_unknown_method(&err) => eyre::bail!(
@@ -286,6 +286,17 @@ impl Extension {
         match self.overlay.grow_tool(tool_name(tool)).await {
             Err(err) if is_unknown_method(&err) => self.set_tool(Some(tool)).await,
             grown => Ok(grown?),
+        }
+    }
+
+    /// Puts the tool away, with a drag in progress finished where it is, and returns the drawing
+    /// that made; with an extension older than protocol 6 the drag goes on until its button is
+    /// released.
+    pub async fn finish_drawing(&self) -> eyre::Result<Option<FinishedDrawing>> {
+        match self.overlay.finish_drawing().await {
+            Err(err) if is_unknown_method(&err) => self.set_tool(None).await.map(|()| None),
+            Ok(none) if none.is_empty() => Ok(None),
+            drawing => parse_drawing(&drawing?).map(Some),
         }
     }
 

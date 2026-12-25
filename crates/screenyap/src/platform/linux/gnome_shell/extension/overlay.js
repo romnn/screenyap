@@ -61,6 +61,15 @@ export class Overlay {
         }
     }
 
+    // Puts the tool away at once, with a drag in progress finished where it is, and returns the
+    // drawing that made, or null.
+    finishDrawing() {
+        this._tool = null;
+        const drawing = this._finishDrag();
+        this._setReactive(false);
+        return drawing;
+    }
+
     // Goes on with `tool` once a key was added to the last tool's: a stroke in progress becomes
     // this tool's from where it started, and an erase ends, since what it took is gone.
     growTool(tool) {
@@ -85,15 +94,8 @@ export class Overlay {
         return this._pill.shown;
     }
 
-    // Hides the drawings and the pill without forgetting them, with the tool put away, or
-    // shows them again.
+    // Hides the drawings and the pill without forgetting them, or shows them again.
     setHidden(hidden) {
-        if (hidden) {
-            // Hiding ends a drag in progress, whose release the layer then never sees.
-            this._tool = null;
-            this._finishDrag();
-            this._setReactive(false);
-        }
         this._pill.setPaused(hidden);
         this._layer.visible = !hidden;
     }
@@ -193,32 +195,35 @@ export class Overlay {
         if (event.get_button() !== PRIMARY_BUTTON)
             return Clutter.EVENT_STOP;
         this._drag?.stroke?.extend(event.get_coords());
-        this._finishDrag();
+        const drawing = this._finishDrag();
+        if (drawing)
+            this._onFinished(drawing);
         if (!this._tool)
             this._setReactive(false);
         return Clutter.EVENT_STOP;
     }
 
-    // Ends a drag: a stroke is reported as finished, an erase just stops.
+    // Ends a drag and returns the drawing it made; an erase just stops, and returns null.
     _finishDrag() {
         const stroke = this._drag?.stroke;
         this._drag = null;
-        if (stroke) {
-            if (stroke.isEmpty()) {
-                stroke.actor.destroy();
-            } else {
-                this._strokes.push(stroke);
-                this._onFinished({
-                    shape: stroke.shape,
-                    started_us: stroke.startedUs,
-                    finished_us: GLib.get_monotonic_time(),
-                    bounds: stroke.bounds(),
-                    samples: stroke.samples(),
-                    after_removal: this._inkRemoved,
-                });
-                this._inkRemoved = false;
-            }
+        if (!stroke)
+            return null;
+        if (stroke.isEmpty()) {
+            stroke.actor.destroy();
+            return null;
         }
+        this._strokes.push(stroke);
+        const afterRemoval = this._inkRemoved;
+        this._inkRemoved = false;
+        return {
+            shape: stroke.shape,
+            started_us: stroke.startedUs,
+            finished_us: GLib.get_monotonic_time(),
+            bounds: stroke.bounds(),
+            samples: stroke.samples(),
+            after_removal: afterRemoval,
+        };
     }
 
     _erase(from, to) {

@@ -266,6 +266,9 @@ fn publish(bytes: &[u8], path: &Path) -> Result<(), StillError> {
 /// It stops at the frame [`STILL_WINDOW`] after the drawing, at the first of the `cuts` after
 /// it, since the frames after a cut may show other things under the same ink, or when the
 /// `cuts` close, once the capture is finished and no frame comes after the newest one.
+///
+/// Stopping or hiding ends a drawing in progress and lets no later frame show it.
+/// The frame before its end is then the one, since it shows until the next frame comes.
 pub async fn find_frame(
     mut frames: watch::Receiver<Option<Arc<Frame>>>,
     mut cuts: watch::Receiver<Vec<Duration>>,
@@ -273,6 +276,7 @@ pub async fn find_frame(
     finished: Duration,
 ) -> Option<Arc<Frame>> {
     let mut capture_finished = false;
+    let mut before = None;
     loop {
         let frame = frames.borrow_and_update().clone();
         let cut = cuts
@@ -284,7 +288,9 @@ pub async fn find_frame(
             if frame.at >= finished + STILL_WINDOW || cut.is_some_and(|cut| frame.at >= cut) {
                 break;
             }
-            if frame.at >= finished && shows_strokes(&frame, &strokes, INK.color) {
+            if frame.at < finished {
+                before = Some(frame);
+            } else if shows_strokes(&frame, &strokes, INK.color) {
                 return Some(frame);
             }
         }
@@ -298,7 +304,7 @@ pub async fn find_frame(
             changed = frames.changed() => capture_finished = changed.is_err(),
         }
     }
-    None
+    before.filter(|frame| shows_strokes(frame, &strokes, INK.color))
 }
 
 /// Saves `frame` and its region around the drawing's `bounds`; a crop that cannot be written
@@ -535,13 +541,35 @@ mod tests {
         let still = last.await?.ok_or_else(|| eyre::eyre!("no still"))?;
         assert_eq!(still.at, Duration::from_millis(1_200));
 
-        let frames = watch::Sender::new(Some(frame_at(Duration::from_millis(900))));
+        std::fs::remove_dir_all(&frames_dir)?;
+        Ok(())
+    }
+
+    /// Stopping, which finishes the capture, and hiding, which cuts, let no frame after a drawing
+    /// show it, so the frame it ended on does.
+    #[tokio::test]
+    async fn the_frame_an_interrupted_drawing_ended_on_is_its_still() -> eyre::Result<()> {
+        let frames_dir =
+            std::env::temp_dir().join(format!("screenyap-interrupted-{}", std::process::id()));
+        std::fs::create_dir_all(&frames_dir)?;
+        let ended_on = Duration::from_millis(900);
+
+        let frames = watch::Sender::new(Some(frame_at(ended_on)));
         let cuts = watch::Sender::new(Vec::new());
-        let unfinished = search(&frames, &cuts, &frames_dir);
-        // Closing the cuts finishes the capture.
+        let stopped = search(&frames, &cuts, &frames_dir);
         // ast-grep-ignore: no-explicit-drop
         drop(cuts);
-        assert!(unfinished.await?.is_none());
+        let still = stopped.await?.ok_or_else(|| eyre::eyre!("no still"))?;
+        assert_eq!(still.at, ended_on);
+
+        let frames = watch::Sender::new(Some(frame_at(ended_on)));
+        let cuts = watch::Sender::new(vec![Duration::from_millis(1_010)]);
+        let hidden = search(&frames, &cuts, &frames_dir);
+        // The search has looked at the frame before the cut and waits.
+        tokio::task::yield_now().await;
+        frames.send_replace(Some(frame_at(Duration::from_millis(1_020))));
+        let still = hidden.await?.ok_or_else(|| eyre::eyre!("no still"))?;
+        assert_eq!(still.at, ended_on);
         std::fs::remove_dir_all(&frames_dir)?;
         Ok(())
     }

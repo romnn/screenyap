@@ -77,8 +77,8 @@ impl Overlays {
         }
     }
 
-    /// Lets tool chords reach whoever draws, or puts the tool in use away and returns the drawing
-    /// this finished, as [`Overlays::set_tool`] does.
+    /// Lets tool chords reach whoever draws, or puts the tool in use away, with a drag in progress
+    /// finished where it is, and returns the drawing that made.
     ///
     /// Only the X11 overlay takes the pointer without having been given a tool, so only it needs
     /// arming.
@@ -86,7 +86,8 @@ impl Overlays {
         match self.drawer() {
             Drawer::X11(x11) => x11.set_armed(armed).await,
             _ if armed => Ok(None),
-            _ => self.set_tool(None).await,
+            Drawer::Layers(overlay) => overlay.set_tool(None).await,
+            Drawer::Extension(extension) => extension.finish_drawing().await,
         }
     }
 
