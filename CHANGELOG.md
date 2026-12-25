@@ -21,6 +21,7 @@
 - **Quitting screenyap finishes and delivers the recording, however it is asked to:** Ctrl-C, `kill`, a closed terminal, or a stop by the system. A second Ctrl-C or `kill` quits at once.
 - **Drawing works on Sway and Hyprland.** Clicks reach the apps during a recording, nothing is blurred, the first stroke after pressing the keys draws, a recording of a still screen starts, and the folder's path reaches the clipboard.
 - **On KDE Plasma, Sway and Hyprland, drawings and the recording pill are sharp on every monitor, whatever its scale.**
+- **On Sway, a rotated monitor is recorded the way you see it, with its drawings,** instead of on its side.
 - **In X11 sessions, a fast pen stroke takes about half the processor time.** Drawings are painted at most once for each picture the screen shows.
 - **On Linux, a recording whose video encoder fails keeps everything recorded until then, even when that is less than a second.** It says what failed.
 - **A recording that fills the disk ends while there is still room for its drawings and transcript, instead of losing them.** screenyap needs 512 MB free to record, and says so.

@@ -71,6 +71,7 @@ RUN /opt/meson/bin/meson setup build gstreamer --prefix=/gstreamer --libdir=lib 
         -Dgst-plugins-good:isomp4=enabled \
         -Dgst-plugins-good:pulse=enabled \
         -Dgst-plugins-good:videocrop=enabled \
+        -Dgst-plugins-good:videofilter=enabled \
         -Dgst-plugins-good:wavparse=enabled \
         -Dgst-plugins-bad:nvcodec=enabled \
         -Dgst-plugins-ugly:x264=enabled \

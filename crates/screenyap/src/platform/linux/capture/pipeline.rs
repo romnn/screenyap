@@ -96,10 +96,14 @@ pub(super) fn shut_down(pipeline: &gst::Pipeline) {
 ///
 /// It asks for four buffers at least, the most KDE Plasma offers, where its default is eight.
 /// If two were enough, Sway would give two instead of sixteen, and a busy machine misses frames.
+///
+/// The portal of wlroots shares the picture of a rotated monitor as it lies in the buffer and says
+/// how to turn it, which `videoflip` then does; others share it turned.
 pub(super) fn screen_source(fd: i32, node: u32) -> String {
     format!(
         "pipewiresrc name=src fd={fd} path={node} do-timestamp=true always-copy=true min-buffers=4 \
-         keepalive-time={KEEPALIVE_MS}"
+         keepalive-time={KEEPALIVE_MS} \
+         ! videoflip video-direction=auto"
     )
 }
 
@@ -264,10 +268,10 @@ fn static_pad(element: &gst::Element, name: &str) -> eyre::Result<gst::Pad> {
         .ok_or_else(|| eyre::eyre!("{} has no {name} pad", element.name()))
 }
 
-/// Sets the crop and the video size once the source's pixel size is known, and reports the
+/// Sets the crop and the video size once the picture's pixel size is known, and reports the
 /// mapping from desktop coordinates to video pixels through the returned channel.
 ///
-/// The stream's pixels can differ from desktop coordinates, under fractional scaling for one,
+/// The picture's pixels can differ from desktop coordinates, under fractional scaling for one,
 /// so the crop can only be computed from the negotiated caps.
 pub(super) fn size_from_negotiated_caps(
     pipeline: &gst::Pipeline,
@@ -276,57 +280,67 @@ pub(super) fn size_from_negotiated_caps(
 ) -> eyre::Result<oneshot::Receiver<VideoMapping>> {
     let crop = element(pipeline, "crop")?;
     let size = element(pipeline, "size")?;
-    let source_pad = static_pad(&element(pipeline, "src")?, "src")?;
+    let pictures = static_pad(&crop, "sink")?;
     let (sender, receiver) = oneshot::channel();
-    // Probes run as `Fn`, so the one-shot sender is taken out from behind a lock.
-    let sender = parking_lot::Mutex::new(Some(sender));
+    let negotiated = Arc::new(parking_lot::Mutex::new(None));
     // Setting the crop and the size asks every element before them to negotiate again. PipeWire's
     // source does so by leaving the stream and joining it anew, which loses the first picture, the
     // only one of a still screen, and which the portal of wlroots does not survive. Its format does
     // not depend on either, so it does not hear of them.
-    static_pad(&crop, "sink")?.add_probe(gst::PadProbeType::EVENT_UPSTREAM, |_, info| {
+    pictures.add_probe(gst::PadProbeType::EVENT_UPSTREAM, |_, info| {
         match info.event().map(|event| event.type_()) {
             Some(gst::EventType::Reconfigure) => gst::PadProbeReturn::Drop,
             _ => gst::PadProbeReturn::Ok,
         }
     });
-    source_pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
-        let Some(gst::EventView::Caps(caps)) = info.event().map(|event| event.view()) else {
-            return gst::PadProbeReturn::Ok;
-        };
-        let Some(structure) = caps.caps().structure(0) else {
-            return gst::PadProbeReturn::Ok;
-        };
-        let (Ok(width), Ok(height)) = (
-            structure.get::<i32>("width"),
-            structure.get::<i32>("height"),
-        ) else {
-            return gst::PadProbeReturn::Ok;
-        };
-        let pixels = PixelSize {
-            width: u32::try_from(width).unwrap_or(0),
-            height: u32::try_from(height).unwrap_or(0),
-        };
-        let plan = CropPlan::new(monitor, region, pixels);
-        crop.set_property("left", plan.left);
-        crop.set_property("right", plan.right);
-        crop.set_property("top", plan.top);
-        crop.set_property("bottom", plan.bottom);
-        let video = plan.mapping.video;
-        size.set_property(
-            "caps",
-            gst::Caps::builder("video/x-raw")
-                .field("width", i32::try_from(video.width).unwrap_or(i32::MAX))
-                .field("height", i32::try_from(video.height).unwrap_or(i32::MAX))
-                .build(),
-        );
-        if let Some(sender) = sender.lock().take() {
+    pictures.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, {
+        let negotiated = Arc::clone(&negotiated);
+        move |_, info| {
+            let Some(gst::EventView::Caps(caps)) = info.event().map(|event| event.view()) else {
+                return gst::PadProbeReturn::Ok;
+            };
+            let Some(structure) = caps.caps().structure(0) else {
+                return gst::PadProbeReturn::Ok;
+            };
+            let (Ok(width), Ok(height)) = (
+                structure.get::<i32>("width"),
+                structure.get::<i32>("height"),
+            ) else {
+                return gst::PadProbeReturn::Ok;
+            };
+            let pixels = PixelSize {
+                width: u32::try_from(width).unwrap_or(0),
+                height: u32::try_from(height).unwrap_or(0),
+            };
+            let plan = CropPlan::new(monitor, region, pixels);
             tracing::info!(?pixels, ?plan, "capture negotiated");
-            if sender.send(plan.mapping).is_err() {
-                tracing::debug!("capture start was abandoned");
-            }
+            crop.set_property("left", plan.left);
+            crop.set_property("right", plan.right);
+            crop.set_property("top", plan.top);
+            crop.set_property("bottom", plan.bottom);
+            let video = plan.mapping.video;
+            size.set_property(
+                "caps",
+                gst::Caps::builder("video/x-raw")
+                    .field("width", i32::try_from(video.width).unwrap_or(i32::MAX))
+                    .field("height", i32::try_from(video.height).unwrap_or(i32::MAX))
+                    .build(),
+            );
+            *negotiated.lock() = Some(plan.mapping);
+            gst::PadProbeReturn::Ok
         }
-        gst::PadProbeReturn::Ok
+    });
+    // How a picture has to be turned comes with it, after the size it has unturned, so only the
+    // size negotiated by the first picture is the one it has.
+    let sender = parking_lot::Mutex::new(Some(sender));
+    pictures.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+        if let Some(mapping) = *negotiated.lock()
+            && let Some(sender) = sender.lock().take()
+            && sender.send(mapping).is_err()
+        {
+            tracing::debug!("capture start was abandoned");
+        }
+        gst::PadProbeReturn::Remove
     });
     Ok(receiver)
 }
@@ -1108,6 +1122,67 @@ mod tests {
             "{ended:?}"
         );
         Ok(frames.load(Ordering::Relaxed))
+    }
+
+    /// A picture that comes with how it has to be turned, as those of a rotated monitor do in Sway,
+    /// is cropped as the user sees it.
+    /// The source is not asked to negotiate again, since PipeWire's would leave the stream.
+    #[tokio::test]
+    async fn a_picture_is_turned_before_it_is_cropped() -> eyre::Result<()> {
+        gst::init()?;
+        let pipeline = gst::parse::launch(
+            "videotestsrc name=src num-buffers=5 ! video/x-raw,format=BGRx,width=640,height=320 \
+             ! videoflip video-direction=auto ! videocrop name=crop ! videoscale \
+             ! capsfilter name=size ! appsink name=out sync=false",
+        )?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| eyre::eyre!("not a pipeline"))?;
+        let source = static_pad(&element(&pipeline, "src")?, "src")?;
+        source.add_probe(gst::PadProbeType::BUFFER, |pad, _| {
+            let mut tags = gst::TagList::new();
+            if let Some(tags) = tags.get_mut() {
+                tags.add::<gst::tags::ImageOrientation>(&"rotate-90", gst::TagMergeMode::Replace);
+            }
+            pad.push_event(gst::event::Tag::new(tags));
+            gst::PadProbeReturn::Remove
+        });
+        let asked_again = Arc::new(AtomicU32::new(0));
+        source.add_probe(gst::PadProbeType::EVENT_UPSTREAM, {
+            let asked_again = Arc::clone(&asked_again);
+            move |_, info| {
+                if let Some(gst::EventView::Reconfigure(_)) = info.event().map(|event| event.view())
+                {
+                    asked_again.fetch_add(1, Ordering::Relaxed);
+                }
+                gst::PadProbeReturn::Ok
+            }
+        });
+        let rect = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let monitor = rect(0.0, 0.0, 160.0, 320.0);
+        let region = rect(40.0, 80.0, 80.0, 200.0);
+        let mapping = size_from_negotiated_caps(&pipeline, monitor, region)?;
+
+        pipeline.set_state(gst::State::Playing)?;
+        let mapping = mapping.await?;
+        assert_eq!(mapping.source, region);
+        let sink = element(&pipeline, "out")?
+            .downcast::<gst_app::AppSink>()
+            .map_err(|_| eyre::eyre!("not an appsink"))?;
+        let picture = sink.pull_sample()?;
+        let caps = picture.caps().ok_or_else(|| eyre::eyre!("no caps"))?;
+        let picture = caps.structure(0).ok_or_else(|| eyre::eyre!("no size"))?;
+        assert_eq!(
+            (picture.get("width")?, picture.get("height")?),
+            (160_i32, 400_i32)
+        );
+        assert_eq!(asked_again.load(Ordering::Relaxed), 0);
+        pipeline.set_state(gst::State::Null)?;
+        Ok(())
     }
 
     /// An encoder that fails ends only its own track: the file holds every frame that was
