@@ -11,7 +11,7 @@ pub struct Point {
 }
 
 /// An axis-aligned rectangle with its origin at the top left.
-#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct Rect {
     pub x: f64,
     pub y: f64,
@@ -45,6 +45,11 @@ impl Rect {
             width: right - x,
             height: bottom - y,
         }
+    }
+
+    #[must_use]
+    pub fn area(&self) -> f64 {
+        self.width * self.height
     }
 
     /// This rectangle with `margin` added on every side.

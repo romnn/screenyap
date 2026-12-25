@@ -2,6 +2,7 @@
 
 use crate::geometry::Rect;
 use crate::platform::MAX_LONG_EDGE;
+use crate::platform::placement::Placement;
 use crate::video::{VideoMapping, VideoSize};
 
 /// A source's size in pixels.
@@ -62,6 +63,25 @@ impl CropPlan {
                 video: VideoSize::fit(cropped_width, cropped_height, MAX_LONG_EDGE),
             },
         }
+    }
+}
+
+/// The place of `placement` on the same monitor in the compositor's `logical` coordinates.
+pub(super) fn in_logical(placement: Placement, logical: Rect) -> Placement {
+    let Placement { monitor, region } = placement;
+    // A logical size is rounded to whole pixels, so the two can differ a little.
+    let (scale_x, scale_y) = (
+        monitor.width / logical.width,
+        monitor.height / logical.height,
+    );
+    Placement {
+        monitor: logical,
+        region: Rect {
+            x: logical.x + (region.x - monitor.x) / scale_x,
+            y: logical.y + (region.y - monitor.y) / scale_y,
+            width: region.width / scale_x,
+            height: region.height / scale_y,
+        },
     }
 }
 
@@ -189,5 +209,24 @@ mod tests {
                 height: 1440
             }
         );
+    }
+
+    /// A place in the X screen's pixels, on a second monitor at 1.5, in logical coordinates.
+    #[test]
+    fn a_place_keeps_its_part_of_the_monitor_in_logical_coordinates() {
+        let rect = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let on_x = Placement {
+            monitor: rect(3840.0, 300.0, 2880.0, 1620.0),
+            region: rect(3990.0, 600.0, 1500.0, 900.0),
+        };
+        let monitor = rect(2560.0, 200.0, 1920.0, 1080.0);
+        let logical = in_logical(on_x, monitor);
+        assert_eq!(logical.monitor, monitor);
+        assert_eq!(logical.region, rect(2660.0, 400.0, 1000.0, 600.0));
     }
 }

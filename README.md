@@ -117,7 +117,7 @@ It runs on:
 3. Tap <kbd>Alt</kbd> twice and talk.
    Hold <kbd>Ctrl</kbd> and drag to draw where you mean.
    Tap <kbd>Alt</kbd> twice again to stop.
-   On GNOME, the first recording asks which monitor to share.
+   On GNOME, the first recording of each monitor asks to share it.
 
 4. The folder's path is on your clipboard:
 

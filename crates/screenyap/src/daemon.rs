@@ -14,7 +14,7 @@ use crate::keys::KeyTracker;
 use crate::keys::{RecordingKind, Toggle};
 use crate::platform::{Cancellation, Click, Desktop, DesktopEvents, TakeId};
 use crate::quit::QuitRequest;
-use crate::recording::{ActiveRecording, StoppedRecording};
+use crate::recording::{ActiveRecording, Added, StoppedRecording};
 use crate::transcribe::Transcriber;
 
 /// What the daemon needs to run.
@@ -171,8 +171,10 @@ pub async fn run(options: Options) -> eyre::Result<()> {
             }
             Some(take) = stops.recv(), if !starting => daemon.stop_take(take).await,
             Some(drawing) = daemon.events.drawings.recv(), if !starting => {
-                if let Current::Recording(active) = &mut daemon.current {
-                    active.add_drawing(&drawing);
+                if let Current::Recording(active) = &mut daemon.current
+                    && active.add_drawing(&drawing) == Added::FirstOutside
+                {
+                    report_outside(&daemon.desktop);
                 }
             }
             Some(click) = daemon.events.clicks.recv(), if !starting => {
@@ -299,7 +301,9 @@ impl Daemon {
             tracing::warn!(?err, "failed to put the drawing tool away");
         }
         while let Ok(drawing) = self.events.drawings.try_recv() {
-            active.add_drawing(&drawing);
+            if active.add_drawing(&drawing) == Added::FirstOutside {
+                report_outside(&self.desktop);
+            }
         }
         // Clicks reach the daemon as they happen, so every one before the press is queued by now;
         // only those are taken, so clicks that keep coming never hold up the stop, and the take
@@ -433,6 +437,20 @@ async fn report_still_saving(desktop: &Desktop) {
         None,
     )
     .await;
+}
+
+/// Says that what the user drew is not in the recording, while the take goes on.
+fn report_outside(desktop: &Arc<Desktop>) {
+    let desktop = Arc::clone(desktop);
+    tokio::spawn(async move {
+        notify(
+            &desktop,
+            "Your drawing is not in the recording",
+            "The recording shows another part of the desktop.",
+            None,
+        )
+        .await;
+    });
 }
 
 async fn report_start_failure(desktop: &Desktop, err: &eyre::Report) {

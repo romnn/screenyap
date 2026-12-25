@@ -31,6 +31,9 @@ use crate::drawing::FinishedDrawing;
 use crate::geometry::Point;
 use crate::keys::KeyTracker;
 use crate::platform::{Cancellation, CaptureRequest, DesktopEvents, TakeId, WindowInfo};
+
+/// An area to record, in global coordinates.
+pub type Region = crate::geometry::Rect;
 use input::Routing;
 
 /// The desktop session screenyap runs in.
