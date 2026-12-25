@@ -1,5 +1,5 @@
 //! The recording pill: a small dark capsule with a red dot and the elapsed time, at the bottom
-//! center of the recorded area, painted into the ink window under the drawings.
+//! center of the recorded area, painted under the drawings.
 //!
 //! Its colors keep it apart from the ink: the dot is a warm red with no blue, which the still
 //! search does not take for the ink's pink, and the capsule's dark fill separates it from the
@@ -38,7 +38,7 @@ const DOT_COLOR: [u8; 4] = [255, 56, 0, 255];
 const TEXT_COLOR: [u8; 4] = [242, 242, 247, 255];
 
 /// The pill of one recording.
-pub(super) struct Pill {
+pub struct Pill {
     face: &'static Face<'static>,
     /// The recorded area, in the overlay's pixels.
     recorded: Rect,
@@ -54,7 +54,7 @@ pub(super) struct Pill {
 impl Pill {
     /// The pill of a recording of `recorded` that starts now, or `None` when the font does not
     /// load or the area is too small to hold it with the widest time below ten hours.
-    pub(super) fn new(recorded: Rect, scale: f64) -> Option<Self> {
+    pub fn new(recorded: Rect, scale: f64) -> Option<Self> {
         let pill = Self {
             face: FACE.as_ref()?,
             recorded,
@@ -124,12 +124,11 @@ impl Pill {
         (PADDING * 2.0 + DOT + GAP) * self.scale + text_width(self.face, label, self.text_size())
     }
 
-    /// Draws the pill onto `pixmap`, whose top left corner is at `origin`.
-    pub(super) fn render(&self, pixmap: &mut Pixmap, origin: Point) {
+    /// Draws the pill onto `pixmap`, whose pixels `to_pixels` leads to.
+    pub(super) fn render(&self, pixmap: &mut Pixmap, to_pixels: Transform) {
         let face = self.face;
         let bounds = self.bounds();
-        let local = |x: f64, y: f64| (to_f32(x - origin.x), to_f32(y - origin.y));
-        let (left, top) = local(bounds.x, bounds.y);
+        let (left, top) = (to_f32(bounds.x), to_f32(bounds.y));
         let (width, height) = (to_f32(bounds.width), to_f32(bounds.height));
 
         // The capsule, then its edge, drawn inside the bounds so a repaint of them covers it.
@@ -141,18 +140,12 @@ impl Pill {
             width - edge_width,
             height - edge_width,
         ) {
-            pixmap.fill_path(
-                &capsule,
-                &paint(FILL),
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
+            pixmap.fill_path(&capsule, &paint(FILL), FillRule::Winding, to_pixels, None);
             let edge = tiny_skia::Stroke {
                 width: edge_width,
                 ..tiny_skia::Stroke::default()
             };
-            pixmap.stroke_path(&capsule, &paint(EDGE), &edge, Transform::identity(), None);
+            pixmap.stroke_path(&capsule, &paint(EDGE), &edge, to_pixels, None);
         }
 
         // The dot, centered vertically.
@@ -160,13 +153,7 @@ impl Pill {
         let dot_x = left + to_f32((PADDING + DOT / 2.0) * self.scale);
         if let Some(dot) = PathBuilder::from_circle(dot_x, center_y, to_f32(DOT * self.scale / 2.0))
         {
-            pixmap.fill_path(
-                &dot,
-                &paint(DOT_COLOR),
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
+            pixmap.fill_path(&dot, &paint(DOT_COLOR), FillRule::Winding, to_pixels, None);
         }
 
         // The time, its digits centered on the capsule's middle.
@@ -200,7 +187,7 @@ impl Pill {
                 &text,
                 &paint(TEXT_COLOR),
                 FillRule::Winding,
-                Transform::identity(),
+                to_pixels,
                 None,
             );
         }
@@ -366,7 +353,7 @@ mod tests {
 
         let mut pixmap =
             Pixmap::new(800, 600).ok_or_else(|| color_eyre::eyre::eyre!("no pixmap"))?;
-        pill.render(&mut pixmap, Point { x: 0.0, y: 0.0 });
+        pill.render(&mut pixmap, Transform::identity());
         let pixel = |x: f64, y: f64| {
             #[expect(
                 clippy::cast_possible_truncation,

@@ -16,9 +16,7 @@ mod chords;
 mod clicks;
 mod clipboard;
 mod desktop;
-mod ink;
 mod paint;
-mod pill;
 mod setup;
 mod state;
 
@@ -36,9 +34,9 @@ use crate::drawing::{FinishedDrawing, Tool};
 use crate::geometry::{Point, Rect};
 use crate::keys::Bindings;
 use crate::platform::WindowInfo;
+use crate::platform::linux::sketch::{Pill, Sketch};
 use chords::Chords;
 pub use clicks::{Clicks, record_clicks};
-use pill::Pill;
 use setup::Setup;
 use state::State;
 
@@ -66,9 +64,8 @@ impl std::fmt::Debug for Overlay {
 
 /// What the overlay thread is asked to do.
 enum Command {
-    /// Shows the ink window for a recording, with `scale` overlay pixels per logical pixel, and
-    /// `pill` if the recorded area holds one.
-    Begin { scale: f64, pill: Option<Pill> },
+    /// Shows the ink window for a recording, with what the sketch holds.
+    Begin(Sketch),
     /// Lets tool chords draw, or gives the pointer back to the apps and answers with the drawing
     /// this finished; answered once the X server has it.
     SetArmed {
@@ -178,7 +175,7 @@ impl Overlay {
     pub fn begin(&self, scale: f64, recorded: Rect) -> eyre::Result<bool> {
         let pill = Pill::new(recorded, scale);
         let shown = pill.is_some();
-        self.send(Command::Begin { scale, pill })?;
+        self.send(Command::Begin(Sketch::new(scale, pill)))?;
         Ok(shown)
     }
 

@@ -12,6 +12,8 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::{COPY_DEPTH_FROM_PARENT, NONE};
 
+use crate::geometry::Rect;
+
 /// The X cursor font's crosshair glyph.
 const CROSSHAIR_GLYPH: u16 = 34;
 
@@ -161,6 +163,17 @@ impl Setup {
             size,
             needs_compositing_manager,
         })
+    }
+
+    /// The whole screen, in its pixels.
+    pub(super) fn screen(&self) -> Rect {
+        let (width, height) = self.size;
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: f64::from(width),
+            height: f64::from(height),
+        }
     }
 }
 

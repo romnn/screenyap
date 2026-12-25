@@ -7,6 +7,7 @@ mod frames;
 mod gnome_shell;
 mod input;
 mod notify;
+mod sketch;
 mod sound;
 mod x11;
 
