@@ -595,7 +595,9 @@ impl Desktop {
             area = &mut choosing => area?,
             () = cancellation.requested() => {
                 self.overlays.x11.cancel_selection()?;
-                choosing.await?
+                // The overlay answers once the screen is as it was before.
+                choosing.await?;
+                None
             }
         };
         Ok(area.map(|frame| WindowInfo { frame, title: None }))

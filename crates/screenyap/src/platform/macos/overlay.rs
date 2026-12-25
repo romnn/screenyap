@@ -371,14 +371,8 @@ impl Overlay {
                 }
                 return true;
             }
-            (Mode::Selecting { reply, .. }, Pointer::CancelSelection) => {
-                if let Some(reply) = reply.take()
-                    && reply.send(None).is_err()
-                {
-                    tracing::debug!("nobody waited for the area");
-                }
-                return true;
-            }
+            // Closing the panel answers that there is no area.
+            (Mode::Selecting { .. }, Pointer::CancelSelection) => return true,
             _ => {}
         }
         false
