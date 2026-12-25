@@ -273,6 +273,7 @@ impl Capture {
             progress,
             ..
         } = self;
+        // Read before the stop, which may end the stream with an error of its own.
         let progress = progress.borrow().clone();
         let stopped = clock::now().as_nanos();
         if let Err(err) = stop_stream(&stream).await {
@@ -477,7 +478,9 @@ impl Recorder {
             if self.timing.unpaused(captured).is_some() {
                 writing.waiting = Some((image, captured));
             }
-            self.write_waiting(writing)
+            let frame = self.write_waiting(writing);
+            self.write_sound(writing);
+            frame
         };
         self.publish(frame);
     }
@@ -533,14 +536,16 @@ impl Recorder {
                 return;
             }
             writing.sound.push_back(sample);
-            self.write_sound(writing);
             // The image seen before time zero is the video's first frame.
-            self.write_waiting(writing)
+            let frame = self.write_waiting(writing);
+            self.write_sound(writing);
+            frame
         };
         self.publish(frame);
     }
 
-    /// Writes the sound that waits, as far as the writer takes it.
+    /// Writes the sound that waits, as far as the writer takes it, which is until the sound is ahead
+    /// of the video; it is therefore called after a frame was written.
     fn write_sound(&self, writing: &mut Writing) {
         if writing.write_sound() {
             self.heard.send_replace(true);
@@ -575,25 +580,26 @@ impl Recorder {
         Some(frame)
     }
 
-    /// Writes what is due at the timer: the sound that waits, and a waiting image, or the last
-    /// image again when the screen has been idle for a frame; `false` once the file is done, which
-    /// ends the timer.
+    /// Writes what is due at the timer: a waiting image, or the last image again when the screen has
+    /// been idle for a frame, and the sound that waits; `false` once the file is done, which ends
+    /// the timer.
     fn tick(&self) -> bool {
         let frame = {
             let mut guard = self.writing.lock();
             let Some(writing) = guard.as_mut() else {
                 return false;
             };
-            self.write_sound(writing);
             let frame = self.write_waiting(writing);
-            if frame.is_none()
+            let frame = if frame.is_none()
                 && writing.waiting.is_none()
                 && let Some(now) = self.timing.unpaused(clock::now().as_nanos())
             {
                 self.repeat(writing, now)
             } else {
                 frame
-            }
+            };
+            self.write_sound(writing);
+            frame
         };
         self.publish(frame);
         true
@@ -686,11 +692,16 @@ impl Recorder {
         }
     }
 
-    /// Ends the capture with `reason`.
+    /// Ends the capture with `reason`, unless it has ended already.
     fn fail(&self, reason: &str) {
-        tracing::warn!(reason, "the screen capture ended");
-        self.progress
-            .send_replace(Progress::Ended(reason.to_owned()));
+        self.progress.send_if_modified(|progress| {
+            let running = !matches!(progress, Progress::Ended(_));
+            if running {
+                tracing::warn!(reason, "the screen capture ended");
+                *progress = Progress::Ended(reason.to_owned());
+            }
+            running
+        });
     }
 
     /// Finishes the file at `stopped`, a host-clock instant, and answers `done` once the writer
@@ -734,9 +745,12 @@ impl Recorder {
             }
             return;
         };
-        // The writer holds sound back until the video catches up, and no more video comes.
-        // SAFETY: nothing is appended to the input any more, since the recorder let go of it.
-        unsafe { writing.video.markAsFinished() };
+        if writing.is_running() {
+            // The writer holds sound back until the video catches up, and no more video comes.
+            // SAFETY: the writer is writing, and nothing is appended to the input any more, since
+            // the recorder let go of it.
+            unsafe { writing.video.markAsFinished() };
+        }
         writing.complete(queue, kept, done);
     }
 
@@ -935,6 +949,16 @@ impl Writing {
         self.sound.len() < waited
     }
 
+    /// Whether the writer still takes samples, which it stops doing for good once it has failed.
+    #[expect(
+        unsafe_code,
+        reason = "reading the writer's state is an FFI call objc2 marks unsafe"
+    )]
+    fn is_running(&self) -> bool {
+        // SAFETY: reading the writer's status has no preconditions.
+        unsafe { self.writer.status() == AVAssetWriterStatus::Writing }
+    }
+
     /// Writes the sound that waits, looking again on `queue` every frame interval until the
     /// writer has taken all of it or failed, and then ends the file at `kept`, or at its last frame
     /// when that is later, and answers `done`.
@@ -949,10 +973,20 @@ impl Writing {
         done: oneshot::Sender<eyre::Result<Option<u64>>>,
     ) {
         self.write_sound();
-        // SAFETY: reading the writer's status has no preconditions.
-        let running = unsafe { self.writer.status() } == AVAssetWriterStatus::Writing;
-        if running
-            && !self.sound.is_empty()
+        if !self.is_running() {
+            // A writer that has failed throws when it is asked to finish; the file holds what it
+            // wrote until then.
+            // SAFETY: reading the writer's error has no preconditions.
+            let reason = describe(unsafe { self.writer.error() }.as_deref());
+            if done
+                .send(Err(eyre::eyre!("failed to finish the video: {reason}")))
+                .is_err()
+            {
+                tracing::debug!("nobody waited for the file");
+            }
+            return;
+        }
+        if !self.sound.is_empty()
             && let Ok(soon) = DispatchTime::try_from(Duration::from_secs(1) / FRAMES_PER_SECOND)
         {
             let again = DispatchRetained::clone(queue);
