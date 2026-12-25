@@ -15,7 +15,7 @@ use crate::drawing::{FinishedDrawing, Shape};
 use crate::geometry::{Point, Rect};
 use crate::keys::RecordingKind;
 use crate::platform::{
-    Capture, CaptureRequest, CaptureSummary, Click, ClickPosition, Desktop, TakeId,
+    Cancellation, Capture, CaptureRequest, CaptureSummary, Click, ClickPosition, Desktop, TakeId,
 };
 use crate::transcribe::Transcriber;
 use crate::video::Frame;
@@ -164,7 +164,8 @@ impl OpenDrawing {
 
 impl ActiveRecording {
     /// Creates the recording's folder for `take`, starts the capture and shows the overlay;
-    /// `None` when the user cancels choosing the window to record.
+    /// `None` when the user cancels choosing the window to record, or takes the start back
+    /// through `cancellation`.
     ///
     /// With `chimes`, one plays once the take records, with the microphone silenced meanwhile,
     /// and another at the stop, which the stop's cut keeps out.
@@ -179,11 +180,12 @@ impl ActiveRecording {
         kind: RecordingKind,
         output_dir: &Path,
         chimes: Option<Chimes>,
+        cancellation: &Cancellation,
     ) -> eyre::Result<Option<Self>> {
         desktop.prepare_take().await?;
         let (region, source) = match kind {
             RecordingKind::Screen => (None, Source::Screen),
-            RecordingKind::Window => match desktop.window_to_record().await? {
+            RecordingKind::Window => match desktop.window_to_record(cancellation).await? {
                 Some(window) => (
                     Some(window.frame),
                     Source::Part {
@@ -199,12 +201,17 @@ impl ActiveRecording {
             .start_capture(CaptureRequest {
                 video: folder.join(arec::VIDEO_FILE),
                 region,
+                cancellation: cancellation.clone(),
             })
             .await
         {
             Ok(capture) => capture,
             Err(err) => {
                 remove_empty_folder(&folder);
+                if cancellation.is_requested() {
+                    tracing::info!(?err, "the start was taken back");
+                    return Ok(None);
+                }
                 return Err(err);
             }
         };

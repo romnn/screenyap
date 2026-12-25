@@ -130,13 +130,13 @@ impl Capture {
         request: CaptureRequest,
         monitors: Option<&[Rect]>,
     ) -> eyre::Result<Self> {
-        let mut stream = portal::open_portal_stream(true).await?;
+        let mut stream = portal::open_portal_stream(true, &request.cancellation).await?;
         let mut placed = place(&stream, monitors, request.region);
         if placed.is_err() && stream.restored {
             // The area is on another monitor than the one shared last time, so the portal asks
             // which monitor to share.
             portal::close_portal(stream.session).await;
-            stream = portal::open_portal_stream(false).await?;
+            stream = portal::open_portal_stream(false, &request.cancellation).await?;
             placed = place(&stream, monitors, request.region);
         }
         let Placement { monitor, region } = match placed {
@@ -198,7 +198,7 @@ impl Capture {
                 }
                 // A start fails only before the first encoded frame, so the next attempt, which
                 // writes the same file anew, replaces no video.
-                Err(err) if encoders.peek().is_some() => {
+                Err(err) if encoders.peek().is_some() && !request.cancellation.is_requested() => {
                     tracing::warn!(
                         ?err,
                         ?encoder,
@@ -258,7 +258,9 @@ impl Capture {
             return Err(err);
         }
 
-        let mapping = match pipeline::wait_for_start(mapping, &timing, &progress).await {
+        let started =
+            pipeline::wait_for_start(mapping, &timing, &progress, &request.cancellation).await;
+        let mapping = match started {
             Ok(mapping) => mapping,
             Err(err) => {
                 pipeline::shut_down(&pipeline);
@@ -428,6 +430,7 @@ fn place(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::Cancellation;
 
     /// A capture that does not start leaves no file behind, whatever stopped it: here the screen
     /// ends before its first frame, or there is no sound server.
@@ -435,9 +438,11 @@ mod tests {
     async fn a_failed_start_leaves_no_video() -> eyre::Result<()> {
         gst::init()?;
         let folder = tempfile::tempdir()?;
+        let (_kept, cancellation) = Cancellation::new();
         let request = CaptureRequest {
             video: folder.path().join("recording.mp4"),
             region: None,
+            cancellation,
         };
         let area = Rect {
             x: 0.0,

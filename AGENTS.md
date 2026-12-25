@@ -40,7 +40,7 @@ From Linux, `task lint:fc` checks the macOS target through cargo-zigbuild withou
 On Linux the binary contains a static GStreamer ([ADR 48](adr/0048-the-linux-binary-contains-its-gstreamer.md)), so run `task build:gstreamer` once, and again when `gstreamer/` changes; it needs Docker.
 
 To profile, build with `--features trace` and run with `--trace-output <FILE>`, which writes a Perfetto trace of screenyap's spans; release builds never carry the feature.
-Stop a traced daemon with Ctrl-C (SIGINT), which finishes the trace; SIGTERM ends the process before it can.
+Stop a traced daemon with one Ctrl-C or SIGTERM, which finishes the trace; a second one ends the process before it can.
 
 ## Tests
 
@@ -60,7 +60,7 @@ The binary's crate is `crates/screenyap`; each module owns one part of the workf
 | `recording/` | one take, from start to delivery; `stills.rs` finds and saves each drawing's still, and `strips.rs` the frame strip around it |
 | `arec/` | the AREC document |
 | `transcribe/` | the transcript, the endpoint client, the local fallback and audio decoding |
-| `daemon.rs`, `config.rs`, `main.rs` | the event loop, the configuration file, and wiring |
+| `daemon.rs`, `quit.rs`, `config.rs`, `main.rs` | the event loop and the states of a take, the signals that end it, the configuration file, and wiring |
 | `chime.rs` | the start and stop chimes, as WAV files each platform's `sound.rs` plays, and the one player that keeps them in order |
 | `platform/` | everything that differs per platform, behind one API (`platform/mod.rs`), and the rules both backends share: the capture's timeline (`timing.rs`) and which monitor a recording covers (`placement.rs`) |
 | `platform/linux/input/` | the keyboard reader (`mod.rs`) and how `screenyap setup` grants it the keyboards, through a udev rule or the `input` group (`access.rs`) |

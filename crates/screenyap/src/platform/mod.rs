@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::clock::MonotonicTime;
 use crate::drawing::FinishedDrawing;
@@ -101,6 +101,35 @@ pub struct WindowInfo {
     pub title: Option<String>,
 }
 
+/// Whether the user has taken back a take that is starting, which ends its waits for the user and
+/// for the capture.
+#[derive(Clone, Debug)]
+pub struct Cancellation(watch::Receiver<bool>);
+
+impl Cancellation {
+    /// A cancellation, and the sender that requests it by sending `true`.
+    #[must_use]
+    pub fn new() -> (watch::Sender<bool>, Self) {
+        let (request, requested) = watch::channel(false);
+        (request, Self(requested))
+    }
+
+    /// Whether it is requested now.
+    #[must_use]
+    pub fn is_requested(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// Resolves once it is requested.
+    pub async fn requested(&self) {
+        let mut requested = self.0.clone();
+        if requested.wait_for(|requested| *requested).await.is_err() {
+            // Nobody is left to request it.
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 /// What a capture records and where it writes.
 #[derive(Clone, Debug)]
 pub struct CaptureRequest {
@@ -108,6 +137,8 @@ pub struct CaptureRequest {
     pub video: PathBuf,
     /// The part of the desktop to record, in desktop coordinates; the whole monitor if `None`.
     pub region: Option<Rect>,
+    /// Ends a start that is taken back, as one that failed.
+    pub cancellation: Cancellation,
 }
 
 /// A finished capture.

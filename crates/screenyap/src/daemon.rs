@@ -1,23 +1,26 @@
 //! The daemon: turns keys into recordings and drawings into moments.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use color_eyre::eyre::{self, WrapErr as _};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::chime::Chimes;
 use crate::drawing::FinishedDrawing;
 use crate::keys::KeyTracker;
 use crate::keys::{RecordingKind, Toggle};
-use crate::platform::{Click, Desktop, DesktopEvents, TakeId};
+use crate::platform::{Cancellation, Click, Desktop, DesktopEvents, TakeId};
+use crate::quit::QuitRequest;
 use crate::recording::{ActiveRecording, StoppedRecording};
 use crate::transcribe::Transcriber;
 
 /// What the daemon needs to run.
 #[derive(Debug)]
 pub struct Options {
+    pub quit: QuitRequest,
     /// Turns keys into actions; the desktop runs it in its input path.
     pub keys: KeyTracker,
     pub transcriber: Transcriber,
@@ -26,7 +29,88 @@ pub struct Options {
     pub sounds: bool,
 }
 
-/// Runs until interrupted, finishing any recording in progress before it returns.
+/// The take the daemon is busy with, but for one that is only being saved.
+#[derive(Default)]
+enum Current {
+    #[default]
+    Nothing,
+    Starting(Starting),
+    Recording(Box<ActiveRecording>),
+}
+
+/// What became of the current take on its own.
+enum Change {
+    /// The start is over.
+    Started {
+        /// The take, unless the start failed or was taken back in time.
+        recording: Option<Box<ActiveRecording>>,
+        /// Whether the user took the start back, in time or not.
+        taken_back: bool,
+    },
+    /// The capture ended.
+    Ended,
+}
+
+impl Current {
+    /// Resolves when the current take changes on its own.
+    async fn changed(&mut self) -> Change {
+        match self {
+            Self::Nothing => std::future::pending().await,
+            Self::Starting(starting) => Change::Started {
+                recording: starting.finished().await,
+                taken_back: *starting.cancel.borrow(),
+            },
+            Self::Recording(active) => {
+                active.ended().await;
+                Change::Ended
+            }
+        }
+    }
+}
+
+/// A take that is starting, beside the daemon's loop, which goes on answering keys.
+struct Starting {
+    task: JoinHandle<Option<Box<ActiveRecording>>>,
+    cancel: watch::Sender<bool>,
+}
+
+impl Starting {
+    /// Has the start end as soon as it can.
+    fn take_back(&self) {
+        self.cancel.send_replace(true);
+    }
+
+    /// The started take; one can still come out of a start that was taken back too late.
+    async fn finished(&mut self) -> Option<Box<ActiveRecording>> {
+        (&mut self.task).await.unwrap_or_else(|err| {
+            tracing::error!(?err, "starting the recording stopped unexpectedly");
+            None
+        })
+    }
+}
+
+/// What the desktop reports during a take that the take keeps.
+struct TakeEvents {
+    drawings: mpsc::UnboundedReceiver<FinishedDrawing>,
+    clicks: mpsc::UnboundedReceiver<Click>,
+}
+
+/// What the daemon works with, and the takes it is busy with.
+struct Daemon {
+    desktop: Arc<Desktop>,
+    output_dir: PathBuf,
+    chimes: Option<Chimes>,
+    events: TakeEvents,
+    /// Stopped recordings, to be delivered in this order.
+    deliveries: mpsc::UnboundedSender<StoppedRecording>,
+    current: Current,
+    /// The take whose video is still being finished, which holds the desktop until it is.
+    saving: Option<JoinHandle<()>>,
+    /// How many takes there were.
+    takes: u64,
+}
+
+/// Runs until it is asked to quit, finishing any recording in progress before it returns.
 ///
 /// Recordings are delivered one after another in the order they stopped, so the clipboard ends
 /// up with the latest one, while keys keep being handled and a new recording can start.
@@ -36,13 +120,13 @@ pub struct Options {
 /// Returns an error when the desktop cannot be connected.
 pub async fn run(options: Options) -> eyre::Result<()> {
     let Options {
+        quit,
         keys,
         transcriber,
         output_dir,
         sounds,
     } = options;
     let _instance = lock_instance()?;
-    let chimes = sounds.then(Chimes::new);
     let (toggle_sender, mut toggles) = mpsc::unbounded_channel();
     let (drawing_sender, drawings) = mpsc::unbounded_channel();
     let (stop_sender, mut stops) = mpsc::unbounded_channel();
@@ -59,87 +143,213 @@ pub async fn run(options: Options) -> eyre::Result<()> {
         )
         .await?,
     );
-    let mut events = TakeEvents { drawings, clicks };
     let (deliveries, queue) = mpsc::unbounded_channel();
     let delivery = tokio::spawn(deliver_in_order(queue, Arc::clone(&desktop), transcriber));
-    let mut recording: Option<ActiveRecording> = None;
-    // The take whose video is still being finished, which holds the desktop until it is.
-    let mut saving: Option<JoinHandle<()>> = None;
-    let mut takes = 0;
+    let mut daemon = Daemon {
+        desktop: Arc::clone(&desktop),
+        output_dir,
+        chimes: sounds.then(Chimes::new),
+        events: TakeEvents { drawings, clicks },
+        deliveries,
+        current: Current::Nothing,
+        saving: None,
+        takes: 0,
+    };
     tracing::info!("screenyap is ready");
 
     let outcome = loop {
+        // What the desktop reports of a take while it starts waits until the take runs.
+        let starting = matches!(daemon.current, Current::Starting(_));
         tokio::select! {
+            // What the user asked for comes first, so a key pressed while a take starts still
+            // applies to that take when the start is over by now.
+            biased;
+            () = quit.requested() => break Ok(()),
             toggle = toggles.recv() => {
                 let Some(toggle) = toggle else { break Ok(()) };
-                match (toggle, recording.take()) {
-                    // Whether the last take is still saving is decided at the press.
-                    (Toggle::Recording(_), None) if saving.as_ref().is_some_and(|task| !task.is_finished()) => {
-                        report_still_saving(&desktop).await;
-                    }
-                    (Toggle::Recording(kind), None) => {
-                        takes += 1;
-                        let take = TakeId(takes);
-                        recording = start(&desktop, take, kind, &output_dir, chimes.clone()).await;
-                    }
-                    (Toggle::Recording(_), Some(active)) => {
-                        saving = Some(stop(active, &desktop, &mut events, &deliveries).await);
-                    }
-                    (Toggle::Hidden, Some(mut active)) => {
-                        active.toggle_hidden(&desktop).await;
-                        recording = Some(active);
-                    }
-                    // Outside a recording nothing shows, so there is nothing to hide.
-                    (Toggle::Hidden, None) => {}
+                daemon.toggle(toggle).await;
+            }
+            Some(take) = stops.recv(), if !starting => daemon.stop_take(take).await,
+            Some(drawing) = daemon.events.drawings.recv(), if !starting => {
+                if let Current::Recording(active) = &mut daemon.current {
+                    active.add_drawing(&drawing);
                 }
             }
-            // A click on an earlier take's indicator, still on its way, stops nothing.
-            Some(take) = stops.recv() => {
-                match recording.take() {
-                    Some(active) if active.take() == take => {
-                        tracing::info!("the recording indicator asked to stop the recording");
-                        saving = Some(stop(active, &desktop, &mut events, &deliveries).await);
-                    }
-                    other => recording = other,
+            Some(click) = daemon.events.clicks.recv(), if !starting => {
+                if let Current::Recording(active) = &mut daemon.current {
+                    active.add_click(&click);
                 }
             }
-            () = saved(&mut saving) => {
-                saving = None;
+            () = saved(&mut daemon.saving) => {
+                daemon.saving = None;
             }
-            Some(drawing) = events.drawings.recv() => {
-                if let Some(active) = &mut recording { active.add_drawing(&drawing); }
-            }
-            Some(click) = events.clicks.recv() => {
-                if let Some(active) = &mut recording { active.add_click(&click); }
-            }
-            () = capture_ended(recording.as_ref()) => {
-                if let Some(active) = recording.take() {
-                    tracing::warn!("the capture ended on its own; finishing the recording");
-                    saving = Some(stop(active, &desktop, &mut events, &deliveries).await);
-                }
-            }
+            change = daemon.current.changed() => daemon.changed(change).await,
             reason = desktop.overlay_stopped() => {
                 notify(&desktop, "screenyap stopped", &format!("The drawing overlay stopped: {reason}"), None).await;
                 break Err(eyre::eyre!("the drawing overlay stopped: {reason}"));
             }
-            interrupt = tokio::signal::ctrl_c() => {
-                break interrupt.map_err(eyre::Report::from);
-            }
         }
     };
 
-    tracing::info!("stopping");
-    if let Some(active) = recording.take() {
-        saving = Some(stop(active, &desktop, &mut events, &deliveries).await);
-    }
-    if let Some(task) = saving {
-        finish_saving(task).await?;
-    }
-    // Closing the queue lets the delivery task finish once it has delivered what is queued.
-    // ast-grep-ignore: no-explicit-drop
-    drop(deliveries);
+    tracing::info!(
+        "finishing up; press Ctrl-C again to quit at once, and `screenyap recover` then finishes \
+         the folder of an unfinished recording"
+    );
+    // This closes the queue, so the delivery task ends once it has delivered what is in it.
+    daemon.finish().await;
     delivery.await?;
     outcome
+}
+
+impl Daemon {
+    /// Does what a recording key or the hiding key asks for.
+    async fn toggle(&mut self, toggle: Toggle) {
+        match (toggle, std::mem::take(&mut self.current)) {
+            // Whether the last take is still saving is decided at the press.
+            (Toggle::Recording(_), Current::Nothing)
+                if self.saving.as_ref().is_some_and(|task| !task.is_finished()) =>
+            {
+                report_still_saving(&self.desktop).await;
+            }
+            (Toggle::Recording(kind), Current::Nothing) => self.start(kind),
+            (Toggle::Recording(_), Current::Starting(starting)) => {
+                starting.take_back();
+                self.current = Current::Starting(starting);
+            }
+            (Toggle::Recording(_), Current::Recording(active)) => self.stop(active).await,
+            (Toggle::Hidden, Current::Recording(mut active)) => {
+                active.toggle_hidden(&self.desktop).await;
+                self.current = Current::Recording(active);
+            }
+            // Outside a recording nothing shows, so there is nothing to hide.
+            (Toggle::Hidden, other) => self.current = other,
+        }
+    }
+
+    /// Starts a take in the background, and tells the user if it does not start.
+    fn start(&mut self, kind: RecordingKind) {
+        self.takes += 1;
+        let take = TakeId(self.takes);
+        let (cancel, cancellation) = Cancellation::new();
+        let desktop = Arc::clone(&self.desktop);
+        let (output_dir, chimes) = (self.output_dir.clone(), self.chimes.clone());
+        let task = tokio::spawn(async move {
+            let started =
+                ActiveRecording::start(&desktop, take, kind, &output_dir, chimes, &cancellation)
+                    .await;
+            started
+                .map(|active| active.map(Box::new))
+                .unwrap_or_else(|err| {
+                    // The next press starts a new take, also while the desktop shows this.
+                    tokio::spawn(async move { report_start_failure(&desktop, &err).await });
+                    None
+                })
+        });
+        self.current = Current::Starting(Starting { task, cancel });
+    }
+
+    /// Goes on after the current take changed on its own.
+    async fn changed(&mut self, change: Change) {
+        match (change, std::mem::take(&mut self.current)) {
+            (
+                Change::Started {
+                    recording: Some(active),
+                    taken_back,
+                },
+                _,
+            ) => {
+                if taken_back {
+                    self.stop(active).await;
+                } else {
+                    self.desktop.show_indicator(active.take()).await;
+                    self.current = Current::Recording(active);
+                }
+            }
+            (Change::Ended, Current::Recording(active)) => {
+                tracing::warn!("the capture ended on its own; finishing the recording");
+                self.stop(active).await;
+            }
+            _ => {}
+        }
+    }
+
+    /// Ends the current take if it is `take`: a click on an earlier take's indicator, still on
+    /// its way, stops nothing.
+    async fn stop_take(&mut self, take: TakeId) {
+        match std::mem::take(&mut self.current) {
+            Current::Recording(active) if active.take() == take => {
+                tracing::info!("the recording indicator asked to stop the recording");
+                self.stop(active).await;
+            }
+            other => self.current = other,
+        }
+    }
+
+    /// Ends `active` with every drawing and click from before the stop, and finishes saving it in
+    /// the background, which then queues it for delivery.
+    async fn stop(&mut self, mut active: Box<ActiveRecording>) {
+        // The cut and the chime come before anything that waits on the desktop, so the take ends,
+        // and says so, at the press.
+        active.cut();
+        // The indicator goes next, so it never offers to stop a take that is already stopping.
+        self.desktop.hide_indicator().await;
+        // Ending the drawing is the desktop's barrier: once it returns, every drawing finished
+        // before the stop is queued, and no new one starts.
+        if let Err(err) = self.desktop.end_drawing().await {
+            tracing::warn!(?err, "failed to put the drawing tool away");
+        }
+        while let Ok(drawing) = self.events.drawings.try_recv() {
+            active.add_drawing(&drawing);
+        }
+        // Clicks reach the daemon as they happen, so every one before the press is queued by now;
+        // only those are taken, so clicks that keep coming never hold up the stop, and the take
+        // leaves out any after its end.
+        for _ in 0..self.events.clicks.len() {
+            let Ok(click) = self.events.clicks.try_recv() else {
+                break;
+            };
+            active.add_click(&click);
+        }
+        let saving = active.stop(&self.desktop).await;
+        let deliveries = self.deliveries.clone();
+        self.saving = Some(tokio::spawn(async move {
+            let stopped = saving.finish().await;
+            if deliveries.send(stopped).is_err() {
+                tracing::error!(
+                    "the delivery of recordings stopped; this recording is not transcribed"
+                );
+            }
+        }));
+        // Keys go on being handled while the desktop shows the notification.
+        let desktop = Arc::clone(&self.desktop);
+        tokio::spawn(async move {
+            notify(
+                &desktop,
+                "Recording stopped",
+                "Saving it; the folder goes on the clipboard when it is ready.",
+                None,
+            )
+            .await;
+        });
+    }
+
+    /// Ends the current take, or takes its start back, and waits until it is saved.
+    async fn finish(mut self) {
+        let unfinished = match std::mem::take(&mut self.current) {
+            Current::Nothing => None,
+            Current::Starting(mut starting) => {
+                starting.take_back();
+                starting.finished().await
+            }
+            Current::Recording(active) => Some(active),
+        };
+        if let Some(active) = unfinished {
+            self.stop(active).await;
+        }
+        if self.saving.is_some() {
+            saved(&mut self.saving).await;
+        }
+    }
 }
 
 /// Takes the lock that keeps a second daemon from answering the same keys.
@@ -167,46 +377,6 @@ fn lock_instance() -> eyre::Result<std::fs::File> {
     }
 }
 
-/// Starts take `take` and shows its indicator; `None` when it did not start.
-async fn start(
-    desktop: &Desktop,
-    take: TakeId,
-    kind: RecordingKind,
-    output_dir: &Path,
-    chimes: Option<Chimes>,
-) -> Option<ActiveRecording> {
-    match ActiveRecording::start(desktop, take, kind, output_dir, chimes).await {
-        Ok(started) => {
-            if let Some(active) = &started {
-                desktop.show_indicator(active.take()).await;
-            }
-            started
-        }
-        Err(err) => {
-            report_start_failure(desktop, &err).await;
-            None
-        }
-    }
-}
-
-/// Waits for the last take to be saved before quitting, unless Ctrl-C is pressed again.
-async fn finish_saving(task: JoinHandle<()>) -> eyre::Result<()> {
-    tracing::info!("waiting for the last recording to be saved; press Ctrl-C again to quit now");
-    tokio::select! {
-        saved = task => saved?,
-        interrupt = tokio::signal::ctrl_c() => {
-            interrupt?;
-            tracing::warn!(
-                "quitting before the last recording is saved; its video plays up to its last \
-                 second, and `screenyap recover` finishes it"
-            );
-            // A save that never ends would hold the runtime's shutdown too.
-            std::process::exit(130);
-        }
-    }
-    Ok(())
-}
-
 /// Resolves when the take being saved is saved.
 async fn saved(saving: &mut Option<JoinHandle<()>>) {
     match saving {
@@ -217,77 +387,6 @@ async fn saved(saving: &mut Option<JoinHandle<()>>) {
         }
         None => std::future::pending().await,
     }
-}
-
-async fn capture_ended(recording: Option<&ActiveRecording>) {
-    match recording {
-        Some(active) => active.ended().await,
-        None => std::future::pending().await,
-    }
-}
-
-/// What the desktop reports during a take that the take keeps.
-struct TakeEvents {
-    drawings: mpsc::UnboundedReceiver<FinishedDrawing>,
-    clicks: mpsc::UnboundedReceiver<Click>,
-}
-
-/// Ends a take at once, with every drawing and click from before the stop, and finishes saving
-/// it in the background, which then queues it for delivery.
-async fn stop(
-    mut active: ActiveRecording,
-    desktop: &Arc<Desktop>,
-    events: &mut TakeEvents,
-    deliveries: &mpsc::UnboundedSender<StoppedRecording>,
-) -> JoinHandle<()> {
-    // The cut and the chime come before anything that waits on the desktop, so the take ends,
-    // and says so, at the press.
-    active.cut();
-    // The indicator goes next, so it never offers to stop a take that is already stopping.
-    desktop.hide_indicator().await;
-    // Ending the drawing is the desktop's barrier: once it returns, every drawing finished
-    // before the stop is queued, and no new one starts.
-    if let Err(err) = desktop.end_drawing().await {
-        tracing::warn!(?err, "failed to put the drawing tool away");
-    }
-    while let Ok(drawing) = events.drawings.try_recv() {
-        active.add_drawing(&drawing);
-    }
-    // Clicks reach the daemon as they happen, so every one before the press is queued by now;
-    // only those are taken, so clicks that keep coming never hold up the stop, and the take
-    // leaves out any after its end.
-    for _ in 0..events.clicks.len() {
-        let Ok(click) = events.clicks.try_recv() else {
-            break;
-        };
-        active.add_click(&click);
-    }
-    let saving = active.stop(desktop).await;
-    let task = tokio::spawn({
-        let deliveries = deliveries.clone();
-        async move {
-            let stopped = saving.finish().await;
-            if deliveries.send(stopped).is_err() {
-                tracing::error!(
-                    "the delivery of recordings stopped; this recording is not transcribed"
-                );
-            }
-        }
-    });
-    // Keys go on being handled while the desktop shows the notification.
-    tokio::spawn({
-        let desktop = Arc::clone(desktop);
-        async move {
-            notify(
-                &desktop,
-                "Recording stopped",
-                "Saving it; the folder goes on the clipboard when it is ready.",
-                None,
-            )
-            .await;
-        }
-    });
-    task
 }
 
 /// Transcribes and hands over each stopped recording, in the order they stopped.
@@ -310,8 +409,10 @@ async fn deliver_in_order(
 /// Prints the folder, puts it on the clipboard and says where it is.
 async fn hand_over(desktop: &Desktop, folder: &Path) {
     let path = folder.display().to_string();
-    // The folder's path on stdout lets scripts and tests pick it up.
-    println!("{path}");
+    // The folder's path on stdout lets scripts and tests pick it up; a closed terminal has none.
+    if let Err(err) = writeln!(std::io::stdout(), "{path}") {
+        tracing::debug!(?err, "failed to print the folder");
+    }
     let body = match desktop.copy_to_clipboard(&path).await {
         Ok(()) => format!("{path} is on the clipboard."),
         Err(err) => {

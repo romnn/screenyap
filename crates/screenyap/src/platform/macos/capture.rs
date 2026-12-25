@@ -56,7 +56,9 @@ use crate::clock::MonotonicTime;
 use crate::geometry::{Point, Rect};
 use crate::platform::placement::{Placement, place_on_monitors};
 use crate::platform::timing::Timing;
-use crate::platform::{CaptureRequest, CaptureSummary, FRAMES_PER_SECOND, MAX_LONG_EDGE};
+use crate::platform::{
+    Cancellation, CaptureRequest, CaptureSummary, FRAMES_PER_SECOND, MAX_LONG_EDGE,
+};
 use crate::video::{Frame, VideoMapping, VideoSize};
 
 /// How long the screen and the microphone may take to deliver their first samples.
@@ -164,66 +166,35 @@ impl Capture {
         let stream = match open_stream(&shared.0, source, video, &queue, &recorder) {
             Ok(stream) => stream,
             Err(err) => {
-                cancel(&queue, &recorder).await;
+                discard(&queue, &recorder).await;
                 return Err(err);
             }
         };
         if let Err(err) = start_stream(&stream).await {
-            cancel(&queue, &recorder).await;
+            discard(&queue, &recorder).await;
             return Err(err);
         }
         schedule_tick(&queue, Arc::clone(&recorder));
 
-        // The capture has started once time zero is known and both tracks took a sample.
-        let (mut started, mut heard, mut first_frame) = (
-            recorder.timing.started(),
-            recorder.heard.subscribe(),
-            frames.clone(),
-        );
-        let ready = async {
-            started.wait_for(|started| *started).await?;
-            heard.wait_for(|heard| *heard).await?;
-            first_frame.wait_for(Option::is_some).await?;
-            eyre::Ok(())
-        };
-        let mut ended = progress.clone();
-        let waited = tokio::time::timeout(START_TIMEOUT, async {
-            tokio::select! {
-                started = ready => started,
-                stopped = ended.wait_for(|progress| matches!(progress, Progress::Ended(_))) => {
-                    match stopped.as_deref() {
-                        Ok(Progress::Ended(reason)) => {
-                            Err(eyre::eyre!("the capture stopped: {reason}"))
-                        }
-                        _ => Err(eyre::eyre!("the capture stopped")),
-                    }
-                }
+        let started = wait_for_start(&recorder, &frames, &progress, &request.cancellation).await;
+        // A capture that started after all is kept, and the daemon stops it as any other take.
+        if let Err(failure) = started
+            && discard(&queue, &recorder).await
+        {
+            if let Err(err) = stop_stream(&stream).await {
+                tracing::debug!(?err, "failed to stop the capture that did not start");
             }
-        })
-        .await;
-        let failure = match waited {
-            Ok(Ok(())) => {
-                return Ok(Self {
-                    stream,
-                    queue,
-                    recorder,
-                    display,
-                    mapping,
-                    frames,
-                    progress,
-                });
-            }
-            Ok(Err(err)) => err,
-            Err(_) if recorder.timing.video_started() => {
-                eyre::eyre!("the microphone delivered no audio")
-            }
-            Err(_) => eyre::eyre!("the screen capture delivered no frame"),
-        };
-        if let Err(err) = stop_stream(&stream).await {
-            tracing::debug!(?err, "failed to stop the capture that did not start");
+            return Err(failure);
         }
-        cancel(&queue, &recorder).await;
-        Err(failure)
+        Ok(Self {
+            stream,
+            queue,
+            recorder,
+            display,
+            mapping,
+            frames,
+            progress,
+        })
     }
 
     /// The display the capture records, which the overlay covers.
@@ -331,21 +302,64 @@ fn silenced(sample: &CMSampleBuffer) -> bool {
     }
 }
 
-/// Discards the file of a capture that did not start, once the queue has handled every sample.
-async fn cancel(queue: &DispatchQueue, recorder: &Arc<Recorder>) {
-    let (done, cancelled) = oneshot::channel();
+/// Waits until the capture has started: time zero is known and both tracks took a sample.
+///
+/// # Errors
+///
+/// Returns an error when the capture stopped, delivered nothing in time or is taken back.
+async fn wait_for_start(
+    recorder: &Recorder,
+    frames: &watch::Receiver<Option<Arc<Frame>>>,
+    progress: &watch::Receiver<Progress>,
+    cancellation: &Cancellation,
+) -> eyre::Result<()> {
+    let (mut started, mut heard, mut first_frame) = (
+        recorder.timing.started(),
+        recorder.heard.subscribe(),
+        frames.clone(),
+    );
+    let ready = async {
+        started.wait_for(|started| *started).await?;
+        heard.wait_for(|heard| *heard).await?;
+        first_frame.wait_for(Option::is_some).await?;
+        eyre::Ok(())
+    };
+    let mut ended = progress.clone();
+    tokio::select! {
+        started = ready => started,
+        stopped = ended.wait_for(|progress| matches!(progress, Progress::Ended(_))) => {
+            match stopped.as_deref() {
+                Ok(Progress::Ended(reason)) => Err(eyre::eyre!("the capture stopped: {reason}")),
+                _ => Err(eyre::eyre!("the capture stopped")),
+            }
+        }
+        () = tokio::time::sleep(START_TIMEOUT) => Err(if recorder.timing.video_started() {
+            eyre::eyre!("the microphone delivered no audio")
+        } else {
+            eyre::eyre!("the screen capture delivered no frame")
+        }),
+        () = cancellation.requested() => Err(eyre::eyre!("the start was taken back")),
+    }
+}
+
+/// Discards the file of a capture that has not started, and says whether it did.
+///
+/// The queue that writes the samples decides, so no sample comes between the decision and the
+/// end of the file.
+async fn discard(queue: &DispatchQueue, recorder: &Arc<Recorder>) -> bool {
+    let (done, discarded) = oneshot::channel();
     queue.exec_async({
         let recorder = Arc::clone(recorder);
         move || {
-            recorder.cancel();
-            if done.send(()).is_err() {
+            if done.send(recorder.discard()).is_err() {
                 tracing::debug!("nobody waited for the capture to be discarded");
             }
         }
     });
-    if cancelled.await.is_err() {
-        tracing::debug!("the capture queue dropped the cancellation");
-    }
+    discarded.await.unwrap_or_else(|_| {
+        tracing::debug!("the capture queue dropped the request to discard the capture");
+        true
+    })
 }
 
 /// Runs the recorder's tick on `queue` every frame interval until the file is done.
@@ -730,14 +744,18 @@ impl Recorder {
         unsafe { writer.finishWritingWithCompletionHandler(&handler) };
     }
 
-    /// Discards the file, which the writer removes.
+    /// Discards the file, which the writer removes, unless the capture has started, which it has
+    /// once the writer took audio and video; says whether nothing is recorded.
     #[expect(
         unsafe_code,
         reason = "cancelling a writer is an FFI call objc2 marks unsafe"
     )]
-    fn cancel(&self) {
+    fn discard(&self) -> bool {
+        if *self.heard.borrow() && self.frames.borrow().is_some() {
+            return false;
+        }
         let Some(writing) = self.writing.lock().take() else {
-            return;
+            return true;
         };
         // SAFETY: cancelling is allowed in any state, and nothing appends afterwards.
         unsafe { writing.writer.cancelWriting() };
@@ -747,6 +765,7 @@ impl Recorder {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => tracing::warn!(?err, "failed to remove the video of a failed capture"),
         }
+        true
     }
 }
 

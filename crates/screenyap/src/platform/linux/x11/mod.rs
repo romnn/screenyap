@@ -97,6 +97,8 @@ enum Command {
     GrowTool { tool: Tool },
     /// Lets the user drag out an area of the screen.
     SelectArea { area: oneshot::Sender<Option<Rect>> },
+    /// Ends the selection of an area, if one is going on.
+    CancelSelection,
     /// Takes the clipboard and offers `text` on it, and says whether it owns the clipboard now.
     Copy {
         text: String,
@@ -228,6 +230,11 @@ impl Overlay {
         let (area, reply) = oneshot::channel();
         self.send(Command::SelectArea { area })?;
         reply.await.wrap_err("the drawing overlay stopped")
+    }
+
+    /// Ends a selection [`Overlay::select_area`] waits for, as when the user cancels it.
+    pub fn cancel_selection(&self) -> eyre::Result<()> {
+        self.send(Command::CancelSelection)
     }
 
     /// Puts `text` on the clipboard, which XWayland shares with Wayland apps.
@@ -825,6 +832,31 @@ mod integration_tests {
             .map(|drawing| drawing.after_removal)
             .collect();
         assert_eq!(told, [false, false, true, false, true]);
+        Ok(())
+    }
+
+    /// An area selection that is taken back in the middle of its drag answers with no area and
+    /// leaves the pointer to the apps.
+    #[tokio::test]
+    async fn an_area_selection_can_be_taken_back() -> eyre::Result<()> {
+        let (sender, _drawings) = mpsc::unbounded_channel();
+        let overlay = Overlay::connect(sender, None)?;
+        let user = User::new()?;
+        user.move_to((300, 300))?;
+        let (area, ()) = tokio::try_join!(overlay.select_area(), async {
+            // The press reaches the overlay once the dimmed screen shows.
+            user.button(BUTTON_PRESS_EVENT)?;
+            while user.pointer_is_free()? {
+                user.button(BUTTON_RELEASE_EVENT)?;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                user.button(BUTTON_PRESS_EVENT)?;
+            }
+            user.move_to((400, 400))?;
+            overlay.cancel_selection()
+        })?;
+        assert_eq!(area, None);
+        assert!(user.pointer_is_free()?);
+        user.button(BUTTON_RELEASE_EVENT)?;
         Ok(())
     }
 }

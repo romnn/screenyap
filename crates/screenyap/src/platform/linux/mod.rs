@@ -26,7 +26,7 @@ pub use sound::play;
 
 use crate::drawing::{FinishedDrawing, Tool};
 use crate::keys::{Action, KeyTracker};
-use crate::platform::{CaptureRequest, Click, DesktopEvents, TakeId, WindowInfo};
+use crate::platform::{Cancellation, CaptureRequest, Click, DesktopEvents, TakeId, WindowInfo};
 use x11::Overlay;
 
 /// Runs `future` on `runtime` to its end.
@@ -564,7 +564,10 @@ impl Desktop {
     ///
     /// Wayland keeps the focused window and its position from other clients, so without the
     /// extension the area is chosen by hand.
-    pub async fn window_to_record(&self) -> eyre::Result<Option<WindowInfo>> {
+    pub async fn window_to_record(
+        &self,
+        cancellation: &Cancellation,
+    ) -> eyre::Result<Option<WindowInfo>> {
         if let Some(extension) = self.overlays.drawing_extension() {
             return extension.focused_window().await;
         }
@@ -584,7 +587,19 @@ impl Desktop {
         {
             tracing::debug!(?err, "failed to say how to choose the area");
         }
-        let area = self.overlays.x11.select_area().await?;
+        let choosing = self.overlays.x11.select_area();
+        tokio::pin!(choosing);
+        let area = tokio::select! {
+            // The selection begins before it can be cancelled.
+            biased;
+            area = &mut choosing => area?,
+            () = cancellation.requested() => {
+                self.overlays.x11.cancel_selection()?;
+                // The overlay answers once the screen is as it was before.
+                choosing.await?;
+                None
+            }
+        };
         Ok(area.map(|frame| WindowInfo { frame, title: None }))
     }
 
