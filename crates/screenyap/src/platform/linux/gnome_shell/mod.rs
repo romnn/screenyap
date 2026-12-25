@@ -17,9 +17,10 @@ use crate::geometry::{Point, Rect};
 use crate::platform::{TakeId, WindowInfo};
 
 /// The oldest version of the extension's interface, `PROTOCOL_VERSION` in
-/// `extension/service.js`, that can draw a take: 3 only added `SetHidden` and 5 `GrowTool`, so
-/// until the next login loads the update an extension at 2 draws, and only the hide key and a key
-/// added to a chord in the middle of a drag fail.
+/// `extension/service.js`, that can draw a take: 3 only added `SetHidden`, 5 `GrowTool` and 6
+/// `CurrentMonitor`, so until the next login loads the update an extension at 2 draws, and only
+/// the hide key, a key added to a chord in the middle of a drag and what needs the monitor in use
+/// fail.
 const OLDEST_DRAWING_VERSION: u32 = 2;
 
 /// Why the extension cannot draw a take.
@@ -48,6 +49,7 @@ trait Overlay {
     fn set_tool(&self, tool: &str) -> zbus::Result<()>;
     fn grow_tool(&self, tool: &str) -> zbus::Result<()>;
     fn focused_window(&self) -> zbus::Result<String>;
+    fn current_monitor(&self) -> zbus::Result<String>;
 
     #[zbus(property)]
     fn protocol_version(&self) -> zbus::Result<u32>;
@@ -287,6 +289,16 @@ impl Extension {
         }
         let WindowJson { frame, title } = serde_json::from_str(&json)?;
         Ok(Some(WindowInfo { frame, title }))
+    }
+
+    /// The monitor the pointer is on, in the compositor's logical coordinates; `None` from an
+    /// extension older than protocol 6, which does not say.
+    pub async fn current_monitor(&self) -> eyre::Result<Option<Rect>> {
+        match self.overlay.current_monitor().await {
+            Ok(json) => Ok(Some(serde_json::from_str(&json)?)),
+            Err(err) if is_unknown_method(&err) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
     }
 }
 

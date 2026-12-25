@@ -4,11 +4,13 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import St from 'gi://St';
 
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+
 import {Indicator} from './indicator.js';
 import {Overlay} from './overlay.js';
 
 // Bumped whenever the D-Bus interface changes, so screenyap never drives an older extension.
-const PROTOCOL_VERSION = 5;
+const PROTOCOL_VERSION = 6;
 
 const BUS_NAME = 'io.github.romnn.Screenyap.Overlay';
 const OBJECT_PATH = '/io/github/romnn/Screenyap/Overlay';
@@ -38,6 +40,9 @@ const INTERFACE = `
     </method>
     <method name="FocusedWindow">
       <arg name="window" type="s" direction="out"/>
+    </method>
+    <method name="CurrentMonitor">
+      <arg name="monitor" type="s" direction="out"/>
     </method>
     <method name="CopyToClipboard">
       <arg name="text" type="s" direction="in"/>
@@ -130,6 +135,12 @@ export class Service {
             return '';
         const {x, y, width, height} = window.get_frame_rect();
         return JSON.stringify({frame: {x, y, width, height}, title: window.get_title() ?? null});
+    }
+
+    // The monitor the pointer is on.
+    CurrentMonitor() {
+        const {x, y, width, height} = Main.layoutManager.currentMonitor;
+        return JSON.stringify({x, y, width, height});
     }
 
     CopyToClipboard(text) {

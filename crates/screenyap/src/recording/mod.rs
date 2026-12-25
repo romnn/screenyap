@@ -54,6 +54,8 @@ pub struct ActiveRecording {
     drawings: Vec<PendingDrawing>,
     /// The last drawing, which the next pen stroke may still join.
     open: Option<OpenDrawing>,
+    /// Whether the user drew outside the recorded area.
+    drew_outside: bool,
     clicks: Vec<ClickMoment>,
     /// Marks the stop, if chimes are on.
     chimes: Option<Chimes>,
@@ -253,6 +255,7 @@ impl ActiveRecording {
             capture,
             drawings: Vec::new(),
             open: None,
+            drew_outside: false,
             clicks: Vec::new(),
             chimes,
             recording_pill,
@@ -305,24 +308,27 @@ impl ActiveRecording {
 
     /// Places a finished drawing on the video and starts looking for its still image, as a
     /// drawing of its own or as the next stroke of the drawing before it.
-    pub fn add_drawing(&mut self, drawing: &FinishedDrawing) {
+    ///
+    /// A drawing outside the recorded area is not part of the take; this returns whether it is
+    /// the first one, which the user should hear of.
+    pub fn add_drawing(&mut self, drawing: &FinishedDrawing) -> bool {
         // A gesture whose ink the user removes is over: no later frame shows it whole.
         if drawing.after_removal
             && let Some(open) = self.open.take()
         {
             self.close(open);
         }
-        let mapping = self.capture.mapping();
-        let Some(bounds) = mapping.normalize_rect(&drawing.bounds) else {
-            tracing::debug!("ignored a drawing outside the recorded area");
-            return;
-        };
         let (Some(started), Some(finished)) = (
             self.capture.media_time(drawing.started_at),
             self.capture.media_time(drawing.finished_at),
         ) else {
             tracing::debug!("ignored a drawing made before this recording's time zero");
-            return;
+            return false;
+        };
+        let mapping = self.capture.mapping();
+        let Some(bounds) = mapping.normalize_rect(&drawing.bounds) else {
+            tracing::warn!("a drawing outside the recorded area is not part of the recording");
+            return !std::mem::replace(&mut self.drew_outside, true);
         };
         let samples: Vec<Point> = drawing
             .samples
@@ -373,6 +379,7 @@ impl ActiveRecording {
             Shape::Pen => self.open = Some(open),
             Shape::Rectangle => self.close(open),
         }
+        false
     }
 
     /// Closes `drawing` as the take's next one.

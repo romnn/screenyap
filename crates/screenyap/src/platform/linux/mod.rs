@@ -569,7 +569,14 @@ impl Desktop {
         cancellation: &Cancellation,
     ) -> eyre::Result<Option<WindowInfo>> {
         if let Some(extension) = self.overlays.drawing_extension() {
-            return extension.focused_window().await;
+            if let Some(window) = extension.focused_window().await? {
+                return Ok(Some(window));
+            }
+            // Whoever the user drags the area out on also draws the take, so both agree on where
+            // it is.
+            self.overlays
+                .extension_draws
+                .store(false, Ordering::Release);
         }
         if self.session == Session::X11
             && let Some(window) = self.overlays.x11.focused_window().await?
@@ -605,23 +612,28 @@ impl Desktop {
 
     /// Starts recording the screen and the microphone.
     pub async fn start_capture(&self, request: CaptureRequest) -> eyre::Result<Capture> {
-        match self.session {
+        match (self.session, self.overlays.drawing_extension()) {
             // The extension works in the compositor's logical coordinates, which the portal uses
             // too.
-            Session::Wayland if self.overlays.drawing_extension().is_some() => {
-                Capture::start(request, Screen::Portal { monitors: None }).await
+            (Session::Wayland, Some(extension)) => {
+                let screen = Screen::Portal {
+                    monitors: None,
+                    in_use: extension.current_monitor().await?,
+                };
+                Capture::start(request, screen).await
             }
-            Session::Wayland => {
+            (Session::Wayland, None) => {
                 let monitors = self.overlays.x11.monitors().await?;
                 Capture::start(
                     request,
                     Screen::Portal {
                         monitors: Some(&monitors),
+                        in_use: None,
                     },
                 )
                 .await
             }
-            Session::X11 => {
+            (Session::X11, _) => {
                 let changes = self.overlays.x11.screen_changes();
                 let monitors = self.overlays.x11.monitors().await?;
                 let pointer = self.overlays.x11.pointer().await?;

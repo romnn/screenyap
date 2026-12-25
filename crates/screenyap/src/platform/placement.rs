@@ -22,7 +22,7 @@ pub fn place_on_monitors(
     let overlap = |monitor: &Rect| {
         region
             .and_then(|region| region.intersect(monitor))
-            .map_or(0.0, |shared| shared.width * shared.height)
+            .map_or(0.0, |shared| shared.area())
     };
     let monitor = match region {
         Some(_) => monitors

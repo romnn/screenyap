@@ -28,8 +28,54 @@ pub(super) struct PortalStream {
     pub(super) node: u32,
     /// The monitor's area in the compositor's logical coordinates.
     pub(super) monitor: Rect,
-    /// Whether the monitor shared last time was shared again, without asking.
-    pub(super) restored: bool,
+}
+
+/// A monitor the user shared before, and the token that shares it again without a dialog.
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+pub(super) struct SharedMonitor {
+    /// The monitor's area in the compositor's logical coordinates.
+    pub(super) monitor: Rect,
+    token: String,
+}
+
+/// The monitors the user shared before, the last one first.
+pub(super) fn shared_monitors() -> Vec<SharedMonitor> {
+    let saved = shared_monitors_path().and_then(|path| std::fs::read_to_string(path).ok());
+    saved
+        .and_then(|saved| {
+            serde_json::from_str(&saved)
+                .inspect_err(|err| tracing::debug!(?err, "the shared monitors are unreadable"))
+                .ok()
+        })
+        .unwrap_or_default()
+}
+
+/// Adds to the `shared` monitors that `monitor` was shared now, with the `token` that shares it
+/// again, if the user lets the portal remember it; the token `used` for it works only once and is
+/// forgotten.
+fn remember(
+    shared: &mut Vec<SharedMonitor>,
+    monitor: Rect,
+    token: Option<&str>,
+    used: Option<&str>,
+) {
+    shared.retain(|known| known.monitor != monitor && Some(known.token.as_str()) != used);
+    if let Some(token) = token {
+        let token = token.to_owned();
+        shared.insert(0, SharedMonitor { monitor, token });
+    }
+}
+
+fn save_shared_monitors(shared: &[SharedMonitor]) -> eyre::Result<()> {
+    let Some(path) = shared_monitors_path() else {
+        return Ok(());
+    };
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .wrap_err_with(|| format!("failed to create {}", dir.display()))?;
+    }
+    std::fs::write(&path, serde_json::to_string(shared)?)
+        .wrap_err_with(|| format!("failed to write {}", path.display()))
 }
 
 pub(super) async fn close_portal(portal: PortalSession) {
@@ -38,30 +84,23 @@ pub(super) async fn close_portal(portal: PortalSession) {
     }
 }
 
-/// The restore token's file, which lets the portal skip its dialog after the first recording.
-fn restore_token_path() -> Option<PathBuf> {
+/// The file of the monitors shared before.
+fn shared_monitors_path() -> Option<PathBuf> {
     dirs::state_dir()
         .or_else(dirs::cache_dir)
         .map(|dir| dir.join("screenyap").join("portal-restore-token"))
 }
 
-/// Asks the portal to share one monitor; with `restore`, the monitor shared last time is shared
-/// again without a dialog, if the portal still allows it.
+/// Asks the portal to share one monitor: the one shared before that `again` names, without a
+/// dialog if the portal still allows it, or else one the user picks.
 ///
 /// Every failure after the session exists closes it, so no failed start leaves a screen cast
 /// running, and no start that is taken back leaves the portal's dialog open.
 pub(super) async fn open_portal_stream(
-    restore: bool,
+    again: Option<&SharedMonitor>,
     cancellation: &Cancellation,
 ) -> eyre::Result<PortalStream> {
-    let token_path = restore_token_path();
-    let token = token_path
-        .as_ref()
-        .filter(|_| restore)
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .map(|token| token.trim().to_owned())
-        .filter(|token| !token.is_empty());
-
+    let token = again.map(|shared| shared.token.as_str());
     let portal = Screencast::new()
         .await
         .wrap_err("the ScreenCast portal is not available")?;
@@ -70,7 +109,7 @@ pub(super) async fn open_portal_stream(
         .await
         .wrap_err("failed to open a screen cast session")?;
     let shared = tokio::select! {
-        shared = share(&portal, &session, token.as_deref(), token_path.as_deref()) => shared,
+        shared = share(&portal, &session, token) => shared,
         () = cancellation.requested() => Err(eyre::eyre!("the start was taken back")),
     };
     match shared {
@@ -82,7 +121,6 @@ pub(super) async fn open_portal_stream(
             session: PortalSession { session, remote },
             node,
             monitor,
-            restored: token.is_some(),
         }),
         Err(err) => {
             if let Err(close) = session.close().await {
@@ -105,7 +143,6 @@ async fn share(
     portal: &Screencast,
     session: &ashpd::desktop::Session<Screencast>,
     token: Option<&str>,
-    token_path: Option<&std::path::Path>,
 ) -> eyre::Result<Shared> {
     portal
         .select_sources(
@@ -128,14 +165,6 @@ async fn share(
         .response()
         .wrap_err("the screen cast was cancelled or refused")?;
 
-    // A restore token works once, so the new one replaces it for the next recording; without it
-    // the next recording only shows the portal's dialog again.
-    if let (Some(path), Some(token)) = (token_path, streams.restore_token())
-        && let Err(err) = save_restore_token(path, token)
-    {
-        tracing::warn!(?err, "failed to save the screen cast's restore token");
-    }
-
     let stream = streams
         .streams()
         .first()
@@ -143,26 +172,61 @@ async fn share(
     let (Some((x, y)), Some((width, height))) = (stream.position(), stream.size()) else {
         eyre::bail!("the screen cast did not say which part of the desktop it shows");
     };
+    let monitor = Rect {
+        x: f64::from(x),
+        y: f64::from(y),
+        width: f64::from(width),
+        height: f64::from(height),
+    };
+    let mut shared = shared_monitors();
+    remember(&mut shared, monitor, streams.restore_token(), token);
+    // Without it, the next recording of this monitor only shows the portal's dialog again.
+    if let Err(err) = save_shared_monitors(&shared) {
+        tracing::warn!(?err, "failed to save which monitor was shared");
+    }
     let remote = portal
         .open_pipe_wire_remote(session, OpenPipeWireRemoteOptions::default())
         .await
         .wrap_err("failed to connect to the screen cast's PipeWire stream")?;
     Ok(Shared {
         node: stream.pipe_wire_node_id(),
-        monitor: Rect {
-            x: f64::from(x),
-            y: f64::from(y),
-            width: f64::from(width),
-            height: f64::from(height),
-        },
+        monitor,
         remote,
     })
 }
 
-fn save_restore_token(path: &std::path::Path, token: &str) -> eyre::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)
-            .wrap_err_with(|| format!("failed to create {}", dir.display()))?;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each monitor keeps its newest token, the last one shared comes first, and a token that was
+    /// used is gone, also when it shared another monitor than it was saved for.
+    #[test]
+    fn each_shared_monitor_keeps_its_newest_token() {
+        let monitor = |x| Rect {
+            x,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        };
+        let (left, right) = (monitor(0.0), monitor(1920.0));
+        let mut shared = Vec::new();
+        remember(&mut shared, left, Some("a"), None);
+        remember(&mut shared, right, Some("b"), None);
+        remember(&mut shared, left, Some("c"), Some("a"));
+        let known = |shared: &[SharedMonitor]| {
+            let known = shared
+                .iter()
+                .map(|known| (known.monitor, known.token.clone()));
+            known.collect::<Vec<_>>()
+        };
+        assert_eq!(
+            known(&shared),
+            [(left, "c".to_owned()), (right, "b".to_owned())]
+        );
+
+        // The monitors were swapped, and the user does not let the portal remember the choice.
+        remember(&mut shared, right, None, Some("c"));
+        assert_eq!(known(&shared), []);
     }
-    std::fs::write(path, token).wrap_err_with(|| format!("failed to write {}", path.display()))
 }
