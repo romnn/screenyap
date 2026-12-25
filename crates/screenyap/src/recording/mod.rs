@@ -22,6 +22,7 @@ use crate::video::Frame;
 use stills::FRAMES_DIR;
 
 mod document;
+mod room;
 mod speech_frames;
 mod stills;
 mod strips;
@@ -36,6 +37,10 @@ const SHOW_SETTLE: Duration = Duration::from_millis(80);
 /// How soon after a pen drawing's last stroke a pen stroke must start to join it, as part of one
 /// gesture such as an icon or an arrow.
 const GESTURE_PAUSE: Duration = Duration::from_millis(1500);
+
+/// How often a take looks whether the disk has room for more video, a second of which is a few
+/// megabytes.
+const ROOM_CHECK: Duration = Duration::from_secs(1);
 
 /// A recording folder's name: the local time its take started, to the second.
 const FOLDER_NAME: &str = "%Y-%m-%d_%H-%M-%S";
@@ -64,6 +69,10 @@ pub struct ActiveRecording {
     hidden: bool,
     /// Where in the video each cut is, in order, which bounds the still searches before it.
     cuts: watch::Sender<Vec<Duration>>,
+    /// When to look again whether the disk has room for more video.
+    room_checks: tokio::time::Interval,
+    /// Whether the disk ran out of room, which ends the take.
+    out_of_room: bool,
 }
 
 /// A drawing whose still image may still be searched for and saved.
@@ -258,6 +267,8 @@ impl ActiveRecording {
             recording_pill,
             hidden: false,
             cuts: watch::Sender::new(Vec::new()),
+            room_checks: tokio::time::interval(ROOM_CHECK),
+            out_of_room: false,
         }))
     }
 
@@ -412,10 +423,20 @@ impl ActiveRecording {
         });
     }
 
-    /// Resolves when the capture ends on its own, such as when the user stops the sharing from
-    /// the desktop.
-    pub async fn ended(&self) {
-        self.capture.ended().await;
+    /// Resolves when the take ends on its own: the capture ends, such as when the user stops the
+    /// sharing from the desktop, or the disk has no room for more video.
+    pub async fn ended(&mut self) {
+        while !self.out_of_room {
+            tokio::select! {
+                () = self.capture.ended() => return,
+                _ = self.room_checks.tick() => self.out_of_room = !room::for_video(&self.folder),
+            }
+        }
+    }
+
+    /// Whether the take ended because the disk has no room for more video.
+    pub fn out_of_room(&self) -> bool {
+        self.out_of_room
     }
 
     /// Ends the take's timeline now, so nothing captured from here on reaches the video or the
@@ -444,6 +465,7 @@ impl ActiveRecording {
             clicks,
             recording_pill,
             cuts,
+            out_of_room,
             ..
         } = self;
         // No stroke comes after the stop.
@@ -464,6 +486,7 @@ impl ActiveRecording {
             clicks,
             recording_pill,
             cuts,
+            out_of_room,
         }
     }
 }
@@ -484,6 +507,7 @@ pub struct SavingRecording {
     /// It closes once the capture is finished, which ends the still searches still waiting for a
     /// frame.
     cuts: watch::Sender<Vec<Duration>>,
+    out_of_room: bool,
 }
 
 impl SavingRecording {
@@ -500,6 +524,7 @@ impl SavingRecording {
             clicks,
             recording_pill,
             cuts,
+            out_of_room,
         } = self;
         // The video is finalized while the still searches run, since ending the stream releases
         // the last frames before the cut that the frame rate converter still holds.
@@ -509,7 +534,10 @@ impl SavingRecording {
             // Closing the cuts tells the still searches that the capture is finished.
             // ast-grep-ignore: no-explicit-drop
             drop(cuts);
-            summary
+            match summary {
+                Ok(_) if out_of_room => Err(eyre::eyre!("the disk was nearly full")),
+                summary => summary,
+            }
         };
         let stills = async {
             let mut moments = Vec::with_capacity(drawings.len());
@@ -637,6 +665,11 @@ impl StoppedRecording {
 fn create_folder(output_dir: &Path, name: &str) -> eyre::Result<PathBuf> {
     std::fs::create_dir_all(output_dir)
         .wrap_err_with(|| format!("failed to create {}", output_dir.display()))?;
+    eyre::ensure!(
+        room::for_video(output_dir),
+        "the disk is nearly full; make room in {}",
+        output_dir.display()
+    );
     for attempt in 1_u32.. {
         let folder = if attempt == 1 {
             output_dir.join(name)

@@ -15,6 +15,7 @@
 - **Pressing a recording key again while a recording starts takes the start back,** with the desktop's dialog or the area being chosen, instead of stopping the recording as soon as it runs.
 - **Quitting screenyap finishes and delivers the recording, however it is asked to:** Ctrl-C, `kill`, a closed terminal, or a stop by the system. A second Ctrl-C or `kill` quits at once.
 - **On Linux, a recording whose video encoder fails keeps everything recorded until then, even when that is less than a second.** It says what failed.
+- **A recording that fills the disk ends while there is still room for its drawings and transcript, instead of losing them.** screenyap needs 512 MB free to record, and says so.
 - **A transcription request that gets no answer is given up after two minutes instead of twenty.** The built-in Whisper then transcribes the recording.
 
 ## v0.3.0

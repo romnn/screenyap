@@ -266,7 +266,10 @@ impl Daemon {
                 }
             }
             (Change::Ended, Current::Recording(active)) => {
-                tracing::warn!("the capture ended on its own; finishing the recording");
+                tracing::warn!(
+                    out_of_room = active.out_of_room(),
+                    "the recording ended on its own; finishing it"
+                );
                 self.stop(active).await;
             }
             _ => {}
@@ -310,6 +313,11 @@ impl Daemon {
             };
             active.add_click(&click);
         }
+        let why = if active.out_of_room() {
+            "The disk is nearly full. "
+        } else {
+            ""
+        };
         let saving = active.stop(&self.desktop).await;
         let deliveries = self.deliveries.clone();
         self.saving = Some(tokio::spawn(async move {
@@ -323,13 +331,9 @@ impl Daemon {
         // Keys go on being handled while the desktop shows the notification.
         let desktop = Arc::clone(&self.desktop);
         tokio::spawn(async move {
-            notify(
-                &desktop,
-                "Recording stopped",
-                "Saving it; the folder goes on the clipboard when it is ready.",
-                None,
-            )
-            .await;
+            let body =
+                format!("{why}Saving it; the folder goes on the clipboard when it is ready.");
+            notify(&desktop, "Recording stopped", &body, None).await;
         });
     }
 
