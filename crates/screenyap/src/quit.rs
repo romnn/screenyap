@@ -4,9 +4,19 @@ use color_eyre::eyre;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
-/// Counts the signals that asked screenyap to quit.
+/// Tells when screenyap was asked to quit.
 #[derive(Clone, Debug)]
-pub struct QuitSignals(watch::Receiver<u32>);
+pub struct QuitSignals(watch::Receiver<Asked>);
+
+/// How screenyap was asked to quit so far.
+#[derive(Debug, Default)]
+struct Asked {
+    /// How often Ctrl-C was pressed or the process was told to terminate.
+    times: u32,
+    /// Whether the terminal was closed, which can send its signal several times: a shell passes
+    /// it on, and the kernel sends it again when the shell ends.
+    terminal_closed: bool,
+}
 
 impl QuitSignals {
     /// Listens for Ctrl-C, for `kill` and a service manager's stop, and for a closed terminal,
@@ -24,12 +34,12 @@ impl QuitSignals {
         } else {
             Some(signal(SignalKind::hangup())?)
         };
-        let (asked, signals) = watch::channel(0);
+        let (sender, asked) = watch::channel(Asked::default());
         tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    _ = interrupt.recv() => {}
-                    _ = terminate.recv() => {}
+                    _ = interrupt.recv() => sender.send_modify(|asked| asked.times += 1),
+                    _ = terminate.recv() => sender.send_modify(|asked| asked.times += 1),
                     () = async {
                         match &mut hangup {
                             Some(hangup) => {
@@ -37,19 +47,28 @@ impl QuitSignals {
                             }
                             None => std::future::pending().await,
                         }
-                    } => {}
+                    } => sender.send_modify(|asked| asked.terminal_closed = true),
                 }
-                asked.send_modify(|count| *count += 1);
             }
         });
-        Ok(Self(signals))
+        Ok(Self(asked))
     }
 
-    /// Resolves once `count` signals have asked, also when they did so before this was called.
-    pub async fn arrived(&self, count: u32) {
-        let mut signals = self.0.clone();
-        if signals.wait_for(|asked| *asked >= count).await.is_err() {
-            // The task that counts them is gone with the runtime.
+    /// Resolves once screenyap is asked to quit, also when it was before this was called.
+    pub async fn requested(&self) {
+        self.wait_for(|asked| asked.times > 0 || asked.terminal_closed)
+            .await;
+    }
+
+    /// Resolves once screenyap is asked a second time, by someone who does not want to wait.
+    pub async fn insisted(&self) {
+        self.wait_for(|asked| asked.times > 1).await;
+    }
+
+    async fn wait_for(&self, met: impl FnMut(&Asked) -> bool) {
+        let mut asked = self.0.clone();
+        if asked.wait_for(met).await.is_err() {
+            // The task that listens is gone with the runtime.
             std::future::pending::<()>().await;
         }
     }
@@ -76,19 +95,22 @@ fn ignores_hangup() -> eyre::Result<bool> {
 mod tests {
     use super::*;
 
-    /// Every signal counts, whichever it is and whether or not anything waits for it.
+    /// Any signal asks screenyap to quit, and only a second Ctrl-C or `kill` insists: a closed
+    /// terminal can send its signal twice.
     #[tokio::test]
-    async fn every_signal_counts() -> eyre::Result<()> {
+    async fn only_a_second_ctrl_c_or_kill_insists() -> eyre::Result<()> {
         let quit = QuitSignals::listen()?;
-        for (count, name) in (1..).zip(["HUP", "INT", "TERM", "INT"]) {
-            let sent = tokio::process::Command::new("kill")
+        for (sent, name) in (1..).zip(["HUP", "HUP", "INT", "TERM"]) {
+            let kill = tokio::process::Command::new("kill")
                 .args(["-s", name, &std::process::id().to_string()])
                 .status()
                 .await?;
-            assert!(sent.success());
-            quit.arrived(count).await;
+            assert!(kill.success());
+            quit.requested().await;
+            let insisted =
+                tokio::time::timeout(std::time::Duration::from_millis(300), quit.insisted()).await;
+            assert_eq!(insisted.is_ok(), sent == 4, "after {name}, signal {sent}");
         }
-        quit.arrived(1).await;
         Ok(())
     }
 }

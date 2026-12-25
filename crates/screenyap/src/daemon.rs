@@ -106,7 +106,7 @@ struct Daemon {
 /// Recordings are delivered one after another in the order they stopped, so the clipboard ends
 /// up with the latest one, while keys keep being handled and a new recording can start.
 ///
-/// Asked a second time, the process ends at once, whatever it is doing.
+/// On a second Ctrl-C or `kill`, the process ends at once, whatever it is doing.
 ///
 /// # Errors
 ///
@@ -115,7 +115,7 @@ pub async fn run(options: Options) -> eyre::Result<()> {
     let quit = QuitSignals::listen()?;
     tokio::select! {
         outcome = serve(options, &quit) => outcome,
-        () = quit.arrived(2) => {
+        () = quit.insisted() => {
             tracing::warn!(
                 "quitting at once; the video of a recording that is not finished plays up to its \
                  last second, and `screenyap recover` finishes its folder"
@@ -126,7 +126,7 @@ pub async fn run(options: Options) -> eyre::Result<()> {
     }
 }
 
-/// Runs until the first signal to quit, and then finishes what it is doing.
+/// Runs until it is asked to quit, and then finishes what it is doing.
 async fn serve(options: Options, quit: &QuitSignals) -> eyre::Result<()> {
     let Options {
         keys,
@@ -198,7 +198,7 @@ async fn serve(options: Options, quit: &QuitSignals) -> eyre::Result<()> {
                 notify(&desktop, "screenyap stopped", &format!("The drawing overlay stopped: {reason}"), None).await;
                 break Err(eyre::eyre!("the drawing overlay stopped: {reason}"));
             }
-            () = quit.arrived(1) => break Ok(()),
+            () = quit.requested() => break Ok(()),
         }
     };
 

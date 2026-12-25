@@ -56,7 +56,9 @@ use crate::clock::MonotonicTime;
 use crate::geometry::{Point, Rect};
 use crate::platform::placement::{Placement, place_on_monitors};
 use crate::platform::timing::Timing;
-use crate::platform::{CaptureRequest, CaptureSummary, FRAMES_PER_SECOND, MAX_LONG_EDGE};
+use crate::platform::{
+    Cancellation, CaptureRequest, CaptureSummary, FRAMES_PER_SECOND, MAX_LONG_EDGE,
+};
 use crate::video::{Frame, VideoMapping, VideoSize};
 
 /// How long the screen and the microphone may take to deliver their first samples.
@@ -174,59 +176,23 @@ impl Capture {
         }
         schedule_tick(&queue, Arc::clone(&recorder));
 
-        // The capture has started once time zero is known and both tracks took a sample.
-        let (mut started, mut heard, mut first_frame) = (
-            recorder.timing.started(),
-            recorder.heard.subscribe(),
-            frames.clone(),
-        );
-        let ready = async {
-            started.wait_for(|started| *started).await?;
-            heard.wait_for(|heard| *heard).await?;
-            first_frame.wait_for(Option::is_some).await?;
-            eyre::Ok(())
-        };
-        let mut ended = progress.clone();
-        let waited = tokio::time::timeout(START_TIMEOUT, async {
-            tokio::select! {
-                started = ready => started,
-                stopped = ended.wait_for(|progress| matches!(progress, Progress::Ended(_))) => {
-                    match stopped.as_deref() {
-                        Ok(Progress::Ended(reason)) => {
-                            Err(eyre::eyre!("the capture stopped: {reason}"))
-                        }
-                        _ => Err(eyre::eyre!("the capture stopped")),
-                    }
-                }
-                () = request.cancellation.requested() => {
-                    Err(eyre::eyre!("the start was taken back"))
-                }
+        let started = wait_for_start(&recorder, &frames, &progress, &request.cancellation).await;
+        if let Err(failure) = started {
+            if let Err(err) = stop_stream(&stream).await {
+                tracing::debug!(?err, "failed to stop the capture that did not start");
             }
-        })
-        .await;
-        let failure = match waited {
-            Ok(Ok(())) => {
-                return Ok(Self {
-                    stream,
-                    queue,
-                    recorder,
-                    display,
-                    mapping,
-                    frames,
-                    progress,
-                });
-            }
-            Ok(Err(err)) => err,
-            Err(_) if recorder.timing.video_started() => {
-                eyre::eyre!("the microphone delivered no audio")
-            }
-            Err(_) => eyre::eyre!("the screen capture delivered no frame"),
-        };
-        if let Err(err) = stop_stream(&stream).await {
-            tracing::debug!(?err, "failed to stop the capture that did not start");
+            cancel(&queue, &recorder).await;
+            return Err(failure);
         }
-        cancel(&queue, &recorder).await;
-        Err(failure)
+        Ok(Self {
+            stream,
+            queue,
+            recorder,
+            display,
+            mapping,
+            frames,
+            progress,
+        })
     }
 
     /// The display the capture records, which the overlay covers.
@@ -331,6 +297,46 @@ fn silenced(sample: &CMSampleBuffer) -> bool {
         sample
             .data_buffer()
             .is_some_and(|sound| CMBlockBuffer::fill_data_bytes(0, &sound, 0, 0) == 0)
+    }
+}
+
+/// Waits until the capture has started: time zero is known and both tracks took a sample.
+///
+/// # Errors
+///
+/// Returns an error when the capture stopped, delivered nothing in time or is taken back.
+async fn wait_for_start(
+    recorder: &Recorder,
+    frames: &watch::Receiver<Option<Arc<Frame>>>,
+    progress: &watch::Receiver<Progress>,
+    cancellation: &Cancellation,
+) -> eyre::Result<()> {
+    let (mut started, mut heard, mut first_frame) = (
+        recorder.timing.started(),
+        recorder.heard.subscribe(),
+        frames.clone(),
+    );
+    let ready = async {
+        started.wait_for(|started| *started).await?;
+        heard.wait_for(|heard| *heard).await?;
+        first_frame.wait_for(Option::is_some).await?;
+        eyre::Ok(())
+    };
+    let mut ended = progress.clone();
+    tokio::select! {
+        started = ready => started,
+        stopped = ended.wait_for(|progress| matches!(progress, Progress::Ended(_))) => {
+            match stopped.as_deref() {
+                Ok(Progress::Ended(reason)) => Err(eyre::eyre!("the capture stopped: {reason}")),
+                _ => Err(eyre::eyre!("the capture stopped")),
+            }
+        }
+        () = tokio::time::sleep(START_TIMEOUT) => Err(if recorder.timing.video_started() {
+            eyre::eyre!("the microphone delivered no audio")
+        } else {
+            eyre::eyre!("the screen capture delivered no frame")
+        }),
+        () = cancellation.requested() => Err(eyre::eyre!("the start was taken back")),
     }
 }
 
