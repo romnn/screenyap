@@ -154,11 +154,11 @@ impl Encoder {
     }
 }
 
-/// The queue the screen's frames wait in for the encoder, named `backlog`: 3 s of video, and at
-/// most 512 MB, which is half a second of the largest video.
+/// The queue the screen's frames wait in for the encoder, named `backlog`: 3 s of video or about
+/// 512 MB, whichever comes first.
 ///
-/// The frames wait uncompressed, and an encoder that falls behind for good does so on a busy
-/// machine, which needs its memory.
+/// The frames wait uncompressed, 15 MB each at 2560×1440, and an encoder that falls behind for
+/// good does so on a busy machine, which needs its memory.
 ///
 /// It waits for the encoder until the first frame has left it, which [`shed_oldest_once_started`]
 /// then makes it drop its oldest frames when full.
