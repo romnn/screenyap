@@ -38,9 +38,7 @@ const INTERFACE = `
     <method name="GrowTool">
       <arg name="tool" type="s" direction="in"/>
     </method>
-    <method name="FinishDrawing">
-      <arg name="drawing" type="s" direction="out"/>
-    </method>
+    <method name="FinishDrawing"/>
     <method name="FocusedWindow">
       <arg name="window" type="s" direction="out"/>
     </method>
@@ -132,11 +130,8 @@ export class Service {
         this._overlay?.growTool(tool);
     }
 
-    // Puts the tool away, and returns the drawing that finished as `DrawingFinished` tells it, or
-    // an empty string.
     FinishDrawing() {
-        const drawing = this._overlay?.finishDrawing();
-        return drawing ? JSON.stringify(drawing) : '';
+        this._overlay?.finishDrawing();
     }
 
     FocusedWindow() {

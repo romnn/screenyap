@@ -479,8 +479,7 @@ impl Desktop {
     /// Puts the drawing tool away for good in this take and sends the drawing this finished.
     ///
     /// It is the barrier a stop waits for: once it returns, every drawing finished before it has
-    /// been sent, apart from the extension's signals still on their way, and tool chords no
-    /// longer reach the overlay.
+    /// been sent, and tool chords no longer reach the overlay.
     ///
     /// # Errors
     ///

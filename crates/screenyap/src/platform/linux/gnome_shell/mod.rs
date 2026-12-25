@@ -7,9 +7,9 @@
 
 mod install;
 
-use color_eyre::eyre;
+use color_eyre::eyre::{self, WrapErr as _};
 use futures_util::StreamExt as _;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::clock::MonotonicTime;
 use crate::drawing::{FinishedDrawing, INK, Shape, Tool};
@@ -48,7 +48,7 @@ trait Overlay {
     fn end(&self) -> zbus::Result<()>;
     fn set_tool(&self, tool: &str) -> zbus::Result<()>;
     fn grow_tool(&self, tool: &str) -> zbus::Result<()>;
-    fn finish_drawing(&self) -> zbus::Result<String>;
+    fn finish_drawing(&self) -> zbus::Result<()>;
     fn focused_window(&self) -> zbus::Result<String>;
     fn desktop(&self) -> zbus::Result<String>;
 
@@ -121,6 +121,8 @@ pub struct Extension {
     overlay: OverlayProxy<'static>,
     /// The version of GNOME, if the extension does not support it.
     unsupported: Option<String>,
+    /// Barriers to answer once every drawing that has arrived is sent.
+    barriers: mpsc::UnboundedSender<oneshot::Sender<()>>,
 }
 
 impl Extension {
@@ -152,8 +154,23 @@ impl Extension {
             .build()
             .await?;
         let mut signals = overlay.receive_drawing_finished().await?;
+        let (barriers, mut reached) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
         tokio::spawn(async move {
-            while let Some(signal) = signals.next().await {
+            loop {
+                // D-Bus keeps the order of the extension's signals and replies, so with the
+                // drawings looked at first, a barrier set after a reply is behind every drawing
+                // from before it.
+                let signal = tokio::select! {
+                    biased;
+                    Some(signal) = signals.next() => signal,
+                    Some(reached) = reached.recv() => {
+                        if reached.send(()).is_err() {
+                            tracing::debug!("nobody waited for the drawings to arrive");
+                        }
+                        continue;
+                    }
+                    else => break,
+                };
                 let drawing = signal
                     .args()
                     .map_err(eyre::Report::from)
@@ -186,6 +203,7 @@ impl Extension {
         Ok(Self {
             overlay,
             unsupported,
+            barriers,
         })
     }
 
@@ -289,15 +307,20 @@ impl Extension {
         }
     }
 
-    /// Puts the tool away, with a drag in progress finished where it is, and returns the drawing
-    /// that made; with an extension older than protocol 6 the drag goes on until its button is
-    /// released.
-    pub async fn finish_drawing(&self) -> eyre::Result<Option<FinishedDrawing>> {
+    /// Puts the tool away, with a drag in progress finished where it is, and returns once every
+    /// drawing finished until then is sent; with an extension older than protocol 6 the drag goes
+    /// on until its button is released.
+    pub async fn finish_drawing(&self) -> eyre::Result<()> {
         match self.overlay.finish_drawing().await {
-            Err(err) if is_unknown_method(&err) => self.set_tool(None).await.map(|()| None),
-            Ok(none) if none.is_empty() => Ok(None),
-            drawing => parse_drawing(&drawing?).map(Some),
+            Err(err) if is_unknown_method(&err) => self.set_tool(None).await?,
+            finished => finished?,
         }
+        let (reached, sent) = oneshot::channel();
+        self.barriers
+            .send(reached)
+            .map_err(|_| eyre::eyre!("the extension's drawings are no longer received"))?;
+        sent.await
+            .wrap_err("the extension's drawings are no longer received")
     }
 
     pub async fn focused_window(&self) -> eyre::Result<Option<WindowInfo>> {

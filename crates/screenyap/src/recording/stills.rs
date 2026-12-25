@@ -279,17 +279,18 @@ pub async fn find_frame(
     let mut before = None;
     loop {
         let frame = frames.borrow_and_update().clone();
-        let cut = cuts
-            .borrow_and_update()
-            .iter()
-            .copied()
-            .find(|&cut| cut >= finished);
+        let (last_cut, cut) = {
+            let cuts = cuts.borrow_and_update();
+            let (earlier, later) = cuts.split_at(cuts.partition_point(|&cut| cut < finished));
+            (earlier.last().copied(), later.first().copied())
+        };
         if let Some(frame) = frame {
             if frame.at >= finished + STILL_WINDOW || cut.is_some_and(|cut| frame.at >= cut) {
                 break;
             }
             if frame.at < finished {
-                before = Some(frame);
+                // One from before an earlier cut shows what the screen did before the cut.
+                before = last_cut.is_none_or(|cut| frame.at >= cut).then_some(frame);
             } else if shows_strokes(&frame, &strokes, INK.color) {
                 return Some(frame);
             }
@@ -522,8 +523,8 @@ mod tests {
         Ok(())
     }
 
-    /// Once the capture is finished, the newest frame gets a last look: one that shows the
-    /// drawing is its still, and otherwise the search ends without one.
+    /// Once the capture is finished, the newest frame gets a last look, and is the still when it
+    /// shows the drawing.
     #[tokio::test]
     async fn a_finished_capture_ends_the_search_after_its_last_frame() -> eyre::Result<()> {
         let frames_dir =
@@ -570,6 +571,27 @@ mod tests {
         frames.send_replace(Some(frame_at(Duration::from_millis(1_020))));
         let still = hidden.await?.ok_or_else(|| eyre::eyre!("no still"))?;
         assert_eq!(still.at, ended_on);
+
+        // One from before an earlier cut, which shows what the screen did before it, does not
+        // stand in, nor does one without the ink.
+        let frames = watch::Sender::new(Some(frame_at(ended_on)));
+        let cuts = watch::Sender::new(vec![Duration::from_millis(950)]);
+        let after_a_cut = search(&frames, &cuts, &frames_dir);
+        // ast-grep-ignore: no-explicit-drop
+        drop(cuts);
+        assert!(after_a_cut.await?.is_none());
+
+        let blank = Frame {
+            at: ended_on,
+            pixels: Box::new(vec![0xFF_u8; 64 * 4 * 32]),
+            ..frame_with_line(64, 32)
+        };
+        let frames = watch::Sender::new(Some(Arc::new(blank)));
+        let cuts = watch::Sender::new(Vec::new());
+        let without_ink = search(&frames, &cuts, &frames_dir);
+        // ast-grep-ignore: no-explicit-drop
+        drop(cuts);
+        assert!(without_ink.await?.is_none());
         std::fs::remove_dir_all(&frames_dir)?;
         Ok(())
     }
