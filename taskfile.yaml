@@ -65,14 +65,29 @@ tasks:
     cmds:
       - >-
         xvfb-run --server-args="-screen 0 2880x1620x24" sh -c
-        "picom --backend xrender --no-use-damage & sleep 2; task test:integration -- --cargo-profile release"
+        "picom --backend xrender --no-use-damage & sleep 2; task test:integration -- --cargo-profile release -E 'not test(/wayland::/)'"
+
+  test:integration:sway:
+    desc: "run the end-to-end tests of the overlay on Wayland in a headless Sway (CI)"
+    platforms: [linux]
+    env:
+      WLR_BACKENDS: headless
+      WLR_LIBINPUT_NO_DEVICES: 1
+      WLR_RENDERER: pixman
+    cmds:
+      # In a runtime directory of its own Sway's display is always wayland-1.
+      - >-
+        XDG_RUNTIME_DIR=$(mktemp -d) sh -c
+        "sway --unsupported-gpu --config /dev/null & sway=\$!; sleep 3;
+        WAYLAND_DISPLAY=wayland-1 task test:integration -- --cargo-profile release -E 'test(/wayland::/)';
+        status=\$?; kill \$sway; exit \$status"
 
   install:linux-desktop:
-    desc: "install the virtual X11 desktop the end-to-end tests run on (CI)"
+    desc: "install the virtual desktops the end-to-end tests run on (CI)"
     platforms: [linux]
     cmds:
       - sudo apt-get update
-      - sudo apt-get install --yes --no-install-recommends xvfb xauth picom
+      - sudo apt-get install --yes --no-install-recommends xvfb xauth picom sway
 
   format:
     desc: "format the workspace"

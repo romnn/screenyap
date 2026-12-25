@@ -48,9 +48,9 @@ jobs:
             - name: Feature-combination tests
               run: task test:fc
 
-    # Records and draws on a real X server, which no unit test does.
+    # Records and draws on a real X server and in a real Wayland compositor, which no unit test does.
     desktop:
-        name: desktop (X11)
+        name: desktop (X11, Sway)
         runs-on: ubuntu-24.04
         timeout-minutes: 60
         steps:
@@ -70,5 +70,7 @@ jobs:
                   cache-on-failure: true
             - name: Static GStreamer
               uses: ./.github/actions/gstreamer
-            - name: End-to-end tests
+            - name: End-to-end tests on X11
               run: task test:integration:xvfb
+            - name: End-to-end tests of the overlay in Sway
+              run: task test:integration:sway

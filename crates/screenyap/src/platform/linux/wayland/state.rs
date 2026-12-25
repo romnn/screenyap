@@ -25,7 +25,7 @@ use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
 use tokio::sync::{mpsc, oneshot};
 
-use super::output::{Cover, Output, Picture, Shell};
+use super::monitor::{Cover, Monitor, Picture, Shell};
 use crate::drawing::{FinishedDrawing, Tool};
 use crate::geometry::{Point, Rect};
 use crate::platform::linux::clock::monotonic_now;
@@ -72,10 +72,10 @@ impl Mode {
         }
     }
 
-    /// Has everything that shows on `output` painted again.
-    fn damage_shown(&self, output: &mut Output) {
+    /// Has everything that shows on `monitor` painted again.
+    fn damage_shown(&self, monitor: &mut Monitor) {
         if let Some(picture) = self.picture() {
-            output.damage_shown(&picture);
+            monitor.damage_shown(&picture);
         }
     }
 }
@@ -84,12 +84,12 @@ impl Mode {
 pub(super) struct State {
     pub(super) connection: Connection,
     pub(super) registry: RegistryState,
-    pub(super) output_state: OutputState,
+    pub(super) outputs: OutputState,
     pub(super) seats: SeatState,
     pub(super) shell: Shell,
     pointer: Option<ThemedPointer>,
-    /// The outputs with the overlay's surfaces, none while it is hidden.
-    outputs: Vec<Output>,
+    /// The monitors with the overlay's surfaces, none while it is hidden.
+    monitors: Vec<Monitor>,
     /// A surface without a content or a purpose of its own, there while a tool is in use.
     ///
     /// Compositors look for what is under the pointer again when a surface comes or goes, and
@@ -108,7 +108,7 @@ impl State {
     pub(super) fn new(
         connection: Connection,
         registry: RegistryState,
-        output_state: OutputState,
+        outputs: OutputState,
         seats: SeatState,
         shell: Shell,
         drawings: mpsc::UnboundedSender<FinishedDrawing>,
@@ -116,11 +116,11 @@ impl State {
         Self {
             connection,
             registry,
-            output_state,
+            outputs,
             seats,
             shell,
             pointer: None,
-            outputs: Vec::new(),
+            monitors: Vec::new(),
             nudge: None,
             mode: Mode::Hidden,
             moved: Vec::new(),
@@ -130,14 +130,14 @@ impl State {
 
     /// Every monitor's place on the desktop.
     pub(super) fn monitors(&self) -> Vec<Rect> {
-        self.output_state
+        self.outputs
             .outputs()
             .filter_map(|output| self.place(&output))
             .collect()
     }
 
     fn place(&self, output: &WlOutput) -> Option<Rect> {
-        let info = self.output_state.info(output)?;
+        let info = self.outputs.info(output)?;
         let ((x, y), (width, height)) = (info.logical_position?, info.logical_size?);
         Some(Rect {
             x: f64::from(x),
@@ -147,14 +147,19 @@ impl State {
         })
     }
 
-    /// Changes something invisible on every output, so the compositor has a new picture of them.
+    /// Changes something invisible on every monitor, so the compositor has a new picture of them.
     pub(super) fn stir(&mut self) {
-        if matches!(self.mode, Mode::Hidden) {
-            self.mode = Mode::Starting;
-            self.show();
-        }
-        for output in &self.outputs {
-            output.blank(&self.shell);
+        match self.mode {
+            Mode::Hidden => {
+                self.mode = Mode::Starting;
+                self.show();
+            }
+            Mode::Starting => {
+                for monitor in &self.monitors {
+                    monitor.blank(&self.shell);
+                }
+            }
+            Mode::Drawing { .. } | Mode::Selecting { .. } => {}
         }
     }
 
@@ -172,12 +177,12 @@ impl State {
     pub(super) fn end(&mut self) {
         self.mode = Mode::Hidden;
         self.nudge = None;
-        self.outputs.clear();
+        self.monitors.clear();
     }
 
-    /// Creates the surfaces of every output that has none.
+    /// Creates the surface of every monitor that has none.
     fn show(&mut self) {
-        let outputs: Vec<WlOutput> = self.output_state.outputs().collect();
+        let outputs: Vec<WlOutput> = self.outputs.outputs().collect();
         for output in outputs {
             self.add_output(output);
         }
@@ -185,7 +190,7 @@ impl State {
 
     fn add_output(&mut self, output: WlOutput) {
         if matches!(self.mode, Mode::Hidden)
-            || self.outputs.iter().any(|shown| shown.output == output)
+            || self.monitors.iter().any(|shown| shown.output == output)
         {
             return;
         }
@@ -194,12 +199,12 @@ impl State {
             return;
         };
         let scale = self
-            .output_state
+            .outputs
             .info(&output)
             .map_or(1.0, |info| f64::from(info.scale_factor));
-        let output = Output::new(&self.shell, output, bounds, scale);
-        output.take_pointer(&self.shell, self.takes_pointer());
-        self.outputs.push(output);
+        let monitor = Monitor::new(&self.shell, output, bounds, scale);
+        monitor.take_pointer(&self.shell, self.takes_pointer());
+        self.monitors.push(monitor);
     }
 
     /// Whether the pointer belongs to the overlay now.
@@ -231,12 +236,12 @@ impl State {
     /// Has the overlay take the pointer while a tool is in use, and the apps otherwise.
     fn pass_pointer(&mut self) -> eyre::Result<()> {
         let takes = self.takes_pointer();
-        for output in &self.outputs {
-            output.take_pointer(&self.shell, takes);
+        for monitor in &self.monitors {
+            monitor.take_pointer(&self.shell, takes);
         }
         if takes != self.nudge.is_some() {
-            let output = self.outputs.first().filter(|_| takes);
-            self.nudge = output.map(|output| Cover::new(&self.shell, &output.output));
+            let monitor = self.monitors.first().filter(|_| takes);
+            self.nudge = monitor.map(|monitor| Cover::new(&self.shell, &monitor.output));
         }
         // Sent at once rather than after the painting, because a press right after the chord goes
         // to whatever the compositor has under the pointer then.
@@ -282,12 +287,12 @@ impl State {
                 sketch,
                 dimmed: false,
             };
-            for output in &mut self.outputs {
+            for monitor in &mut self.monitors {
                 if hide {
-                    output.blank(&self.shell);
+                    monitor.blank(&self.shell);
                 } else {
-                    output.damage_shown(&picture);
-                    output.shown();
+                    monitor.damage_shown(&picture);
+                    monitor.shown();
                 }
             }
             self.repaint()?;
@@ -350,28 +355,28 @@ impl State {
         }
     }
 
-    /// Paints what changed on every output.
+    /// Paints what changed on every monitor.
     #[tracing::instrument(level = "debug", skip_all, name = "wayland_repaint")]
     pub(super) fn repaint(&mut self) -> eyre::Result<()> {
         // Motion arrives faster than pictures are shown, and each step painted alone costs as much
         // as all of them together.
         if !self
-            .outputs
+            .monitors
             .iter()
-            .any(|output| output.has_yet_to_show(&self.moved))
+            .any(|monitor| monitor.has_yet_to_show(&self.moved))
         {
             self.follow_pointer();
         }
         if let Mode::Drawing { sketch, .. } | Mode::Selecting { sketch, .. } = &mut self.mode {
             for damaged in sketch.take_damage() {
-                for output in &mut self.outputs {
-                    output.damage(damaged);
+                for monitor in &mut self.monitors {
+                    monitor.damage(damaged);
                 }
             }
         }
         if let Some(picture) = self.mode.picture() {
-            for output in &mut self.outputs {
-                output.repaint(&self.shell, &picture)?;
+            for monitor in &mut self.monitors {
+                monitor.repaint(&self.shell, &picture)?;
             }
         }
         Ok(())
@@ -387,8 +392,8 @@ impl State {
                 PRIMARY_BUTTON => sketch.press(*tool, at, monotonic_now()),
                 SECONDARY_BUTTON => {
                     sketch.clear();
-                    for output in &mut self.outputs {
-                        output.clear();
+                    for monitor in &mut self.monitors {
+                        monitor.clear();
                     }
                 }
                 _ => {}
@@ -436,18 +441,18 @@ impl PointerHandler for State {
         events: &[PointerEvent],
     ) {
         for event in events {
-            // A drag's events stay with the output it began on, also beyond its edges.
-            let Some(output) = self
-                .outputs
+            // A drag's events stay with the monitor it began on, also beyond its edges.
+            let Some(monitor) = self
+                .monitors
                 .iter()
-                .find(|output| output.is_ink(&event.surface))
+                .find(|monitor| monitor.is_ink(&event.surface))
             else {
                 continue;
             };
             let (x, y) = event.position;
             let at = Point {
-                x: output.bounds.x + x,
-                y: output.bounds.y + y,
+                x: monitor.bounds.x + x,
+                y: monitor.bounds.y + y,
             };
             match event.kind {
                 PointerEventKind::Enter { .. } => {
@@ -527,7 +532,7 @@ impl SeatHandler for State {
 
 impl OutputHandler for State {
     fn output_state(&mut self) -> &mut OutputState {
-        &mut self.output_state
+        &mut self.outputs
     }
 
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: WlOutput) {
@@ -537,14 +542,17 @@ impl OutputHandler for State {
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, output: WlOutput) {
         // The compositor configures the surfaces anew when their size changed.
         if let Some(bounds) = self.place(&output)
-            && let Some(shown) = self.outputs.iter_mut().find(|shown| shown.output == output)
+            && let Some(shown) = self
+                .monitors
+                .iter_mut()
+                .find(|shown| shown.output == output)
         {
             shown.bounds = bounds;
         }
     }
 
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, output: WlOutput) {
-        self.outputs.retain(|shown| shown.output != output);
+        self.monitors.retain(|shown| shown.output != output);
         // The release of a drag on it never comes.
         self.end_drag();
     }
@@ -553,8 +561,8 @@ impl OutputHandler for State {
 impl LayerShellHandler for State {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
         // Its output is going away, and `output_destroyed` follows.
-        self.outputs
-            .retain(|output| !output.is_ink(layer.wl_surface()));
+        self.monitors
+            .retain(|monitor| !monitor.is_ink(layer.wl_surface()));
     }
 
     fn configure(
@@ -576,9 +584,9 @@ impl LayerShellHandler for State {
         {
             nudge.configure(&self.shell, (width, height));
         }
-        for output in &mut self.outputs {
-            if output.is_ink(surface) && output.configure(&self.shell, (width, height)) {
-                self.mode.damage_shown(output);
+        for monitor in &mut self.monitors {
+            if monitor.is_ink(surface) && monitor.configure(&self.shell, (width, height)) {
+                self.mode.damage_shown(monitor);
             }
         }
     }
@@ -604,9 +612,9 @@ impl CompositorHandler for State {
     }
 
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &WlSurface, _: u32) {
-        for output in &mut self.outputs {
-            if output.is_ink(surface) {
-                output.shown();
+        for monitor in &mut self.monitors {
+            if monitor.is_ink(surface) {
+                monitor.shown();
             }
         }
     }
@@ -665,10 +673,10 @@ impl smithay_client_toolkit::dispatch2::Dispatch2<WpFractionalScaleV1, State> fo
     ) {
         let Self(surface) = self;
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
-            for output in &mut state.outputs {
-                if output.is_ink(surface) {
-                    output.set_scale(f64::from(scale) / 120.0);
-                    state.mode.damage_shown(output);
+            for monitor in &mut state.monitors {
+                if monitor.is_ink(surface) {
+                    monitor.set_scale(f64::from(scale) / 120.0);
+                    state.mode.damage_shown(monitor);
                 }
             }
         }

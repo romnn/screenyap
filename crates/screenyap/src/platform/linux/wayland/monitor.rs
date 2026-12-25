@@ -1,7 +1,7 @@
-//! One output's surface, which shows the ink there and takes the pointer while a tool is in use.
+//! One monitor's surface, which shows the ink there and takes the pointer while a tool is in use.
 //!
 //! Positions are the compositor's logical coordinates, as in the `ScreenCast` portal, and the
-//! buffers have the output's own pixels.
+//! buffers have the monitor's own pixels.
 
 use color_eyre::eyre;
 use smithay_client_toolkit::compositor::{CompositorState, FrameCallbackData, Region};
@@ -34,7 +34,7 @@ pub(super) struct Shell {
     pub(super) compositor: CompositorState,
     pub(super) layers: LayerShell,
     pub(super) viewporter: WpViewporter,
-    /// Without it an output's scale is a whole number.
+    /// Without it a monitor's scale is a whole number.
     pub(super) fractional_scale: Option<WpFractionalScaleManagerV1>,
     pub(super) shm: Shm,
     /// The input region of a surface that leaves the pointer to the apps.
@@ -43,10 +43,10 @@ pub(super) struct Shell {
     pub(super) blank: Buffer,
 }
 
-/// A surface that covers one output, above every window and panel.
+/// A surface that covers one monitor, above every window and panel.
 pub(super) struct Cover {
     surface: LayerSurface,
-    /// Stretches a buffer over the output, whatever size the buffer has.
+    /// Stretches a buffer over the monitor, whatever size the buffer has.
     viewport: WpViewport,
 }
 
@@ -67,7 +67,7 @@ impl Cover {
             Some(output),
         );
         surface.set_anchor(Anchor::all());
-        // Panels do not push the surface aside, so its coordinates are the output's.
+        // Panels do not push the surface aside, so its coordinates are the monitor's.
         surface.set_exclusive_zone(-1);
         surface.set_keyboard_interactivity(KeyboardInteractivity::None);
         surface.commit();
@@ -137,10 +137,10 @@ impl Picture<'_> {
     }
 }
 
-/// One output with the overlay's surface on it.
-pub(super) struct Output {
+/// One monitor with the overlay's surface on it.
+pub(super) struct Monitor {
     pub(super) output: WlOutput,
-    /// The output's place on the desktop.
+    /// The monitor's place on the desktop.
     pub(super) bounds: Rect,
     /// Buffer pixels per logical pixel.
     scale: f64,
@@ -156,7 +156,7 @@ pub(super) struct Output {
     showing: bool,
 }
 
-impl Output {
+impl Monitor {
     pub(super) fn new(shell: &Shell, output: WlOutput, bounds: Rect, scale: f64) -> Self {
         let ink = Cover::new(shell, &output);
         let surface = ink.surface.wl_surface();
@@ -216,7 +216,7 @@ impl Output {
 
     /// Has everything that shows painted again.
     pub(super) fn damage_shown(&mut self, picture: &Picture<'_>) {
-        self.damage = picture.shown(self.bounds);
+        self.damage.extend(picture.shown(self.bounds));
     }
 
     /// Has everything that was painted removed.
@@ -272,13 +272,12 @@ impl Output {
             .canvases
             .iter_mut()
             .position(|canvas| canvas.buffer.canvas(&mut canvas.pool).is_some());
-        let free = match free {
-            Some(free) => free,
-            None => {
-                let shown = picture.shown(self.bounds);
-                self.canvases.push(Canvas::new(shell, &size, shown)?);
-                self.canvases.len() - 1
-            }
+        let free = if let Some(free) = free {
+            free
+        } else {
+            let shown = picture.shown(self.bounds);
+            self.canvases.push(Canvas::new(shell, &size, shown)?);
+            self.canvases.len() - 1
         };
         let Some(canvas) = self.canvases.get_mut(free) else {
             return Ok(());
@@ -304,7 +303,7 @@ impl Output {
     }
 }
 
-impl Drop for Output {
+impl Drop for Monitor {
     fn drop(&mut self) {
         if let Some(fractional_scale) = &self.fractional_scale {
             fractional_scale.destroy();
@@ -418,4 +417,41 @@ fn to_pixels(length: f64) -> i32 {
     )]
     let pixels = length.round() as i32;
     pixels
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// At a fractional scale an area covers every pixel it touches, and none outside the monitor.
+    #[test]
+    fn an_area_covers_the_pixels_it_touches() {
+        let size = PixelBounds {
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        };
+        let origin = Point { x: 1920.0, y: 0.0 };
+        let covering = |x, y, width, height| {
+            let area = Rect {
+                x,
+                y,
+                width,
+                height,
+            };
+            PixelBounds::covering(area, origin, 1.5, &size)
+        };
+        let bounds = |x, y, width, height| {
+            Some(PixelBounds {
+                x,
+                y,
+                width,
+                height,
+            })
+        };
+        assert_eq!(covering(1921.0, 1.0, 1.0, 2.0), bounds(1, 1, 2, 4));
+        assert_eq!(covering(1900.0, -5.0, 30.0, 10.0), bounds(0, 0, 15, 8));
+        assert_eq!(covering(1000.0, 0.0, 900.0, 100.0), None);
+    }
 }

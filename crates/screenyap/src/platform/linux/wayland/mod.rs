@@ -5,7 +5,7 @@
 //! do.
 //! Positions are the compositor's logical coordinates throughout.
 
-mod output;
+mod monitor;
 mod state;
 
 use color_eyre::eyre::{self, WrapErr as _};
@@ -28,7 +28,7 @@ use wl_clipboard_rs::copy::{MimeType, Options, Source};
 use crate::drawing::{FinishedDrawing, Tool};
 use crate::geometry::Rect;
 use crate::platform::linux::sketch::{Pill, Sketch};
-use output::Shell;
+use monitor::Shell;
 use state::{Silent, State};
 
 /// The protocols that let a client without a focused window set the clipboard; `wl-clipboard-rs`
@@ -289,5 +289,166 @@ fn run(
     loop {
         events.dispatch(None, &mut state)?;
         state.repaint()?;
+    }
+}
+
+/// These run in a desktop whose compositor has the layer shell, which CI starts Sway for.
+#[cfg(test)]
+mod integration_tests {
+    use std::time::Duration;
+
+    use color_eyre::eyre::OptionExt as _;
+    use smithay_client_toolkit::reexports::client::globals::GlobalListContents;
+    use smithay_client_toolkit::reexports::client::protocol::wl_pointer::ButtonState;
+    use smithay_client_toolkit::reexports::client::protocol::wl_registry::{self, WlRegistry};
+    use smithay_client_toolkit::reexports::client::{Dispatch, delegate_noop};
+    use smithay_client_toolkit::reexports::protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1;
+    use smithay_client_toolkit::reexports::protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
+
+    use super::*;
+    use crate::geometry::Point;
+
+    const PRIMARY_BUTTON: u32 = 0x110;
+
+    /// How long the compositor and the overlay get for what a user does not wait for either.
+    const MOMENT: Duration = Duration::from_millis(100);
+
+    /// A user's hand on the mouse.
+    struct User {
+        connection: Connection,
+        pointer: ZwlrVirtualPointerV1,
+        /// The only monitor, whose size the pointer's positions are out of.
+        monitor: Rect,
+    }
+
+    /// Receives what the compositor tells the user's client, which is nothing it needs.
+    struct Deaf;
+
+    delegate_noop!(Deaf: ZwlrVirtualPointerManagerV1);
+    delegate_noop!(Deaf: ZwlrVirtualPointerV1);
+
+    impl Dispatch<WlRegistry, GlobalListContents> for Deaf {
+        fn event(
+            _: &mut Self,
+            _: &WlRegistry,
+            _: wl_registry::Event,
+            _: &GlobalListContents,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl User {
+        fn new(monitor: Rect) -> eyre::Result<Self> {
+            let connection = Connection::connect_to_env()?;
+            let (globals, queue) = registry_queue_init::<Deaf>(&connection)?;
+            let queue = queue.handle();
+            let pointers: ZwlrVirtualPointerManagerV1 = globals.bind(&queue, 1..=1, ())?;
+            let pointer = pointers.create_virtual_pointer(None, &queue, ());
+            Ok(Self {
+                connection,
+                pointer,
+                monitor,
+            })
+        }
+
+        async fn move_to(&self, x: u32, y: u32) -> eyre::Result<()> {
+            let Rect { width, height, .. } = self.monitor;
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "a monitor's size is a small whole number"
+            )]
+            let (width, height) = (width as u32, height as u32);
+            self.pointer.motion_absolute(0, x, y, width, height);
+            self.act().await
+        }
+
+        async fn button(&self, state: ButtonState) -> eyre::Result<()> {
+            self.pointer.button(0, PRIMARY_BUTTON, state);
+            self.act().await
+        }
+
+        async fn act(&self) -> eyre::Result<()> {
+            self.pointer.frame();
+            self.connection.flush()?;
+            tokio::time::sleep(MOMENT).await;
+            Ok(())
+        }
+
+        /// Presses where the pointer is, and releases at (`x`, `y`).
+        async fn drag_to(&self, x: u32, y: u32) -> eyre::Result<()> {
+            self.button(ButtonState::Pressed).await?;
+            self.move_to(x, y).await?;
+            self.button(ButtonState::Released).await
+        }
+    }
+
+    async fn connect() -> eyre::Result<(Overlay, mpsc::UnboundedReceiver<FinishedDrawing>, User)> {
+        let (drawings, finished) = mpsc::unbounded_channel();
+        let overlay =
+            Overlay::connect(drawings)?.ok_or_eyre("the compositor has no layer shell")?;
+        let monitors = overlay.monitors().await?;
+        let user = User::new(*monitors.first().ok_or_eyre("the desktop has no monitor")?)?;
+        Ok((overlay, finished, user))
+    }
+
+    /// The pointer lies still from before the chord to the press, which compositors do not notice
+    /// a new surface for by themselves.
+    #[tokio::test]
+    async fn a_press_draws_although_the_pointer_rests() -> eyre::Result<()> {
+        let (overlay, mut finished, user) = connect().await?;
+        overlay.begin(user.monitor)?;
+        for round in 0..5 {
+            user.move_to(300, 200 + round * 50).await?;
+            assert!(overlay.set_tool(Some(Tool::Pen)).await?.is_none());
+            tokio::time::sleep(MOMENT).await;
+            user.drag_to(500, 200 + round * 50).await?;
+
+            let drawing = tokio::time::timeout(Duration::from_secs(5), finished.recv())
+                .await
+                .wrap_err_with(|| format!("drag {round} did not draw"))?
+                .ok_or_eyre("the overlay stopped")?;
+            let middle = Point {
+                x: 400.0,
+                y: f64::from(200 + round * 50),
+            };
+            let around = Rect::spanning(middle, middle).grown(1.0);
+            assert!(drawing.bounds.intersect(&around).is_some(), "{drawing:?}");
+            assert!(overlay.set_tool(None).await?.is_none());
+
+            // Without a tool the pointer is the apps'.
+            user.drag_to(600, 600).await?;
+            assert!(finished.try_recv().is_err());
+        }
+        overlay.end()
+    }
+
+    /// A click chooses nothing, and the drag after it chooses exactly what it spans.
+    #[tokio::test]
+    async fn an_area_is_what_was_dragged() -> eyre::Result<()> {
+        let (overlay, _finished, user) = connect().await?;
+        user.move_to(300, 200).await?;
+        let choosing = overlay.select_area();
+        let dragging = async {
+            tokio::time::sleep(MOMENT * 3).await;
+            user.drag_to(301, 201).await?;
+            user.move_to(300, 200).await?;
+            user.drag_to(700, 500).await
+        };
+        let choosing = tokio::time::timeout(Duration::from_secs(5), choosing);
+        let (area, dragged) = tokio::join!(choosing, dragging);
+        dragged?;
+        assert_eq!(
+            area.wrap_err("the drag chose no area")??,
+            Some(Rect {
+                x: 300.0,
+                y: 200.0,
+                width: 400.0,
+                height: 300.0,
+            })
+        );
+        Ok(())
     }
 }

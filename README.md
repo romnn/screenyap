@@ -93,6 +93,8 @@ It runs on:
 
 - **Linux with GNOME on Wayland**, where it is developed.
   Before GNOME 46, as on Ubuntu 22.04 and Debian 12, drawings show only over X11 windows there.
+- **KDE Plasma, Sway and Hyprland on Wayland**, tested in headless sessions and not on a real desktop yet.
+  <kbd>Ctrl</kbd>+<kbd>Super</kbd>+<kbd>W</kbd> lets you drag out the area to record there.
 - **Linux X11 sessions** that run a compositing manager, which the drawings need.
 - **macOS 15 or newer**, which is written but has not run on a Mac yet.
 

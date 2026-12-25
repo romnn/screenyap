@@ -1,6 +1,6 @@
 # 46. The X server gives the overlay the presses made with a tool chord
 
-**Status:** accepted · **Date:** 2026-12-23 · **Amends:** how the overlay takes the pointer in X11 sessions in [ADR 11](0011-linux-draws-through-one-x11-overlay.md)
+**Status:** accepted; how often it paints amended by [ADR 55](0055-overlays-paint-at-most-once-per-shown-picture.md) · **Date:** 2026-12-23 · **Amends:** how the overlay takes the pointer in X11 sessions in [ADR 11](0011-linux-draws-through-one-x11-overlay.md)
 
 ## Context
 
