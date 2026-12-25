@@ -69,14 +69,18 @@ impl CropPlan {
 /// The place of `placement` on the same monitor in the compositor's `logical` coordinates.
 pub(super) fn in_logical(placement: Placement, logical: Rect) -> Placement {
     let Placement { monitor, region } = placement;
-    let scale = monitor.width / logical.width;
+    // A logical size is rounded to whole pixels, so the two can differ a little.
+    let (scale_x, scale_y) = (
+        monitor.width / logical.width,
+        monitor.height / logical.height,
+    );
     Placement {
         monitor: logical,
         region: Rect {
-            x: logical.x + (region.x - monitor.x) / scale,
-            y: logical.y + (region.y - monitor.y) / scale,
-            width: region.width / scale,
-            height: region.height / scale,
+            x: logical.x + (region.x - monitor.x) / scale_x,
+            y: logical.y + (region.y - monitor.y) / scale_y,
+            width: region.width / scale_x,
+            height: region.height / scale_y,
         },
     }
 }

@@ -162,8 +162,8 @@ impl Capture {
             None => place(stream.monitor, find(stream.monitor), region).is_ok(),
         };
         if again.is_some() && !right {
-            // The token shared another monitor, after the monitors were rearranged, so the portal
-            // asks which one to share.
+            // The token shared another monitor, after the monitors were rearranged, or the portal
+            // no longer honours it and the user picked another one, so the portal asks again.
             portal::close_portal(stream.session).await;
             stream = portal::open_portal_stream(None, &request.cancellation).await?;
         }
