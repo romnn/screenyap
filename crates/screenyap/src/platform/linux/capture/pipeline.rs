@@ -279,9 +279,11 @@ fn static_pad(element: &gst::Element, name: &str) -> eyre::Result<gst::Pad> {
 
 /// Keeps the first picture from being turned by a quarter when it already has its monitor's shape.
 ///
-/// Hyprland shares the picture of a turned monitor upright, but its portal up to 1.5.0 still says
-/// to turn it.
-/// A turn that comes later is believed: the monitor was turned, and has another shape by then.
+/// Hyprland shares the picture of a turned monitor upright since 0.57, but its portal up to 1.5.0
+/// still says to turn it.
+///
+/// `monitor` is how the monitor stood at the start, so a turn that comes with a later picture is
+/// believed: it changes the picture's size, which ends the recording.
 fn ignore_wrong_turn(pictures: &gst::Pad, monitor: Rect) {
     let probed = gst::PadProbeType::EVENT_DOWNSTREAM | gst::PadProbeType::BUFFER;
     pictures.add_probe(probed, move |pictures, info| {
@@ -296,11 +298,12 @@ fn ignore_wrong_turn(pictures: &gst::Pad, monitor: Rect) {
             .get::<gst::tags::ImageOrientation>()
             .is_some_and(|turn| turn.get().ends_with("90") || turn.get().ends_with("270"));
         let size = pictures.current_caps().and_then(|caps| picture_size(&caps));
-        // A square monitor's shape does not tell, so the portal is believed.
-        let upright = size.is_some_and(|PixelSize { width, height }| {
-            (f64::from(width) - f64::from(height)) * (monitor.width - monitor.height) > 0.0
+        // The shape does not tell for a square monitor, so the portal is believed.
+        let same_shape = size.is_some_and(|PixelSize { width, height }| {
+            (width > height && monitor.width > monitor.height)
+                || (width < height && monitor.width < monitor.height)
         });
-        if quarter && upright {
+        if quarter && same_shape {
             gst::PadProbeReturn::Drop
         } else {
             gst::PadProbeReturn::Ok
@@ -1193,7 +1196,7 @@ mod tests {
         Ok(frames.load(Ordering::Relaxed))
     }
 
-    /// What PipeWire's source sends before a picture that has to be turned.
+    /// What PipeWire's source sends before a picture to say how to turn it.
     fn turned(turn: &str) -> gst::Event {
         let mut tags = gst::TagList::new();
         if let Some(tags) = tags.get_mut() {
@@ -1241,7 +1244,9 @@ mod tests {
                 height,
             };
             let monitor = rect(0.0, 0.0, 160.0, 320.0);
-            let region = rect(40.0, 80.0, 80.0, 200.0);
+            // As narrow as this, the crop for the picture before it is turned leaves nothing of the
+            // turned one.
+            let region = rect(70.0, 80.0, 20.0, 200.0);
             let mapping = size_from_negotiated_caps(&pipeline, monitor, region)?;
 
             pipeline.set_state(gst::State::Playing)?;
@@ -1250,13 +1255,15 @@ mod tests {
             let sink = element(&pipeline, "out")?
                 .downcast::<gst_app::AppSink>()
                 .map_err(|_| eyre::eyre!("not an appsink"))?;
-            let picture = sink.pull_sample()?;
-            let caps = picture.caps().ok_or_else(|| eyre::eyre!("no caps"))?;
-            let picture = caps.structure(0).ok_or_else(|| eyre::eyre!("no size"))?;
-            assert_eq!(
-                (picture.get("width")?, picture.get("height")?),
-                (160_i32, 400_i32)
-            );
+            for _ in 0..5 {
+                let picture = sink.pull_sample()?;
+                let caps = picture.caps().ok_or_else(|| eyre::eyre!("no caps"))?;
+                let picture = caps.structure(0).ok_or_else(|| eyre::eyre!("no size"))?;
+                assert_eq!(
+                    (picture.get("width")?, picture.get("height")?),
+                    (40_i32, 400_i32)
+                );
+            }
             assert_eq!(asked_again.load(Ordering::Relaxed), 0);
             pipeline.set_state(gst::State::Null)?;
         }
@@ -1294,8 +1301,13 @@ mod tests {
     #[test]
     fn a_picture_of_another_size_ends_the_capture() -> eyre::Result<()> {
         gst::init()?;
-        // Sway shares the same pixels as before and says how to turn them, others share turned ones.
-        for (last, turn) in [((36, 64), "rotate-0"), ((64, 36), "rotate-90")] {
+        // Sway shares the same pixels as before and says how to turn them, others share turned ones,
+        // of which Hyprland says so too.
+        for (last, turn) in [
+            ((36, 64), "rotate-0"),
+            ((64, 36), "rotate-90"),
+            ((36, 64), "rotate-90"),
+        ] {
             let pipeline = gst::parse::launch(&format!(
                 "appsrc name=src format=time ! {UPRIGHT} ! videocrop name=crop ! videoscale \
                  ! capsfilter name=size ! appsink name=out sync=false"
