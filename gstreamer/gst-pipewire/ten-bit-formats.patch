@@ -1,0 +1,25 @@
+A monitor rendered in 10-bit color is recorded, whose picture Sway's portal offers in these formats alone.
+
+--- a/gst/gstpipewireformat.c
++++ b/gst/gstpipewireformat.c
+@@ -123,6 +123,10 @@
+   SPA_VIDEO_FORMAT_I422_12LE,
+   SPA_VIDEO_FORMAT_Y444_12BE,
+   SPA_VIDEO_FORMAT_Y444_12LE,
++  [GST_VIDEO_FORMAT_BGR10A2_LE] = SPA_VIDEO_FORMAT_ARGB_210LE,
++  [GST_VIDEO_FORMAT_RGB10A2_LE] = SPA_VIDEO_FORMAT_ABGR_210LE,
++  [GST_VIDEO_FORMAT_BGR10x2_LE] = SPA_VIDEO_FORMAT_xRGB_210LE,
++  [GST_VIDEO_FORMAT_RGB10x2_LE] = SPA_VIDEO_FORMAT_xBGR_210LE,
+ };
+ 
+ #if __BYTE_ORDER == __BIG_ENDIAN
+@@ -377,7 +381,8 @@
+       }
+ 
+       idx = gst_video_format_from_string (v);
+-      if (idx != GST_VIDEO_FORMAT_UNKNOWN && idx < (int)SPA_N_ELEMENTS (video_format_map))
++      if (idx < (int)SPA_N_ELEMENTS (video_format_map)
++          && video_format_map[idx] != SPA_VIDEO_FORMAT_UNKNOWN)
+         spa_pod_builder_id (&d->b, video_format_map[idx]);
+     }
+     if (i > 0) {

@@ -42,7 +42,7 @@ COPY gst-pipewire gstreamer/subprojects/gst-pipewire
 # system's headers of libpipewire: with newer ones it would read fields that library does not write.
 RUN cd gstreamer/subprojects/gst-pipewire && mkdir src \
     && cp -r /src/pipewire/src/gst /src/pipewire/spa/include/spa src \
-    && cat frame-times.patch lost-stream.patch | patch -d src -p1
+    && cat frame-times.patch lost-stream.patch ten-bit-formats.patch | patch -d src -p1
 
 # GStreamer links to this library wherever it finds it, for Solaris, and then nothing links to
 # GStreamer on newer systems, whose compilers come without it.
@@ -71,6 +71,7 @@ RUN /opt/meson/bin/meson setup build gstreamer --prefix=/gstreamer --libdir=lib 
         -Dgst-plugins-good:isomp4=enabled \
         -Dgst-plugins-good:pulse=enabled \
         -Dgst-plugins-good:videocrop=enabled \
+        -Dgst-plugins-good:videofilter=enabled \
         -Dgst-plugins-good:wavparse=enabled \
         -Dgst-plugins-bad:nvcodec=enabled \
         -Dgst-plugins-ugly:x264=enabled \

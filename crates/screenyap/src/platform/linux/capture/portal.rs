@@ -12,6 +12,7 @@ use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
 
 use crate::geometry::Rect;
 use crate::platform::Cancellation;
+use crate::platform::linux::wayland;
 
 /// The portal session and the PipeWire connection it opened, kept until the video is final.
 #[derive(Debug)]
@@ -98,10 +99,13 @@ fn shared_monitors_path() -> Option<PathBuf> {
 /// Asks the portal to share one monitor: the one shared before that `again` names, without a
 /// dialog if the portal still allows it, or else one the user picks.
 ///
+/// `overlay` is the layer shell's, where it draws, which knows the monitors by name.
+///
 /// Every failure after the session exists closes it, so no failed start leaves a screen cast
 /// running, and no start that is taken back leaves the portal's dialog open.
 pub(super) async fn open_portal_stream(
     again: Option<&SharedMonitor>,
+    overlay: Option<&wayland::Overlay>,
     cancellation: &Cancellation,
 ) -> eyre::Result<PortalStream> {
     let token = again.map(|shared| shared.token.as_str());
@@ -113,7 +117,7 @@ pub(super) async fn open_portal_stream(
         .await
         .wrap_err("failed to open a screen cast session")?;
     let shared = tokio::select! {
-        shared = share(&portal, &session, token) => shared,
+        shared = share(&portal, &session, token, overlay) => shared,
         () = cancellation.requested() => Err(eyre::eyre!("the start was taken back")),
     };
     match shared {
@@ -147,6 +151,7 @@ async fn share(
     portal: &Screencast,
     session: &ashpd::desktop::Session<Screencast>,
     token: Option<&str>,
+    overlay: Option<&wayland::Overlay>,
 ) -> eyre::Result<Shared> {
     portal
         .select_sources(
@@ -173,14 +178,21 @@ async fn share(
         .streams()
         .first()
         .ok_or_eyre("the screen cast has no stream")?;
-    let (Some((x, y)), Some((width, height))) = (stream.position(), stream.size()) else {
-        eyre::bail!("the screen cast did not say which part of the desktop it shows");
+    // Hyprland's portal puts every monitor at the desktop's corner, with its size in the picture's
+    // pixels, but also names it.
+    let named = match (overlay, stream.mapping_id()) {
+        (Some(overlay), Some(name)) => overlay.monitor_named(name).await?,
+        _ => None,
     };
-    let monitor = Rect {
-        x: f64::from(x),
-        y: f64::from(y),
-        width: f64::from(width),
-        height: f64::from(height),
+    let monitor = match (named, stream.position(), stream.size()) {
+        (Some(monitor), ..) => monitor,
+        (None, Some((x, y)), Some((width, height))) => Rect {
+            x: f64::from(x),
+            y: f64::from(y),
+            width: f64::from(width),
+            height: f64::from(height),
+        },
+        _ => eyre::bail!("the screen cast did not say which part of the desktop it shows"),
     };
     let mut shared = shared_monitors();
     remember(&mut shared, monitor, streams.restore_token(), token);

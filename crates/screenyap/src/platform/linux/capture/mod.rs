@@ -74,9 +74,9 @@ pub enum Screen<'a> {
         wanted: Option<Rect>,
         /// Whether whoever draws the take uses the compositor's logical coordinates.
         draws_logical: bool,
-        /// The overlay that has a still screen change while its stream starts, where there is one
-        /// that can.
-        stirred_by: Option<&'a wayland::Overlay>,
+        /// The layer shell's overlay, where it draws, which knows the monitors by name and has a
+        /// still screen change while its stream starts.
+        overlay: Option<&'a wayland::Overlay>,
     },
     /// The X server's screen, in which the overlay's coordinates are the screen's pixels.
     ///
@@ -126,8 +126,8 @@ impl Capture {
                 monitors,
                 wanted,
                 draws_logical,
-                stirred_by,
-            } => Self::start_portal(request, monitors, wanted, draws_logical, stirred_by).await,
+                overlay,
+            } => Self::start_portal(request, monitors, wanted, draws_logical, overlay).await,
             Screen::X11 {
                 monitors,
                 pointer,
@@ -147,7 +147,7 @@ impl Capture {
         monitors: Option<&[Rect]>,
         wanted: Option<Rect>,
         draws_logical: bool,
-        stirred_by: Option<&wayland::Overlay>,
+        overlay: Option<&wayland::Overlay>,
     ) -> eyre::Result<Self> {
         let region = request.region.map(Region::rect);
         // Which of the `monitors` a monitor in the portal's coordinates is.
@@ -162,7 +162,7 @@ impl Capture {
                 .find(|known| find(known.monitor) == Some(wanted)),
             None => known.first(),
         };
-        let mut stream = portal::open_portal_stream(again, &request.cancellation).await?;
+        let mut stream = portal::open_portal_stream(again, overlay, &request.cancellation).await?;
         let right = match wanted {
             Some(wanted) => find(stream.monitor) == Some(wanted),
             None => place(stream.monitor, find(stream.monitor), region).is_ok(),
@@ -171,7 +171,7 @@ impl Capture {
             // The token shared another monitor, after the monitors were rearranged, or the portal
             // no longer honours it and the user picked another one, so the portal asks again.
             portal::close_portal(stream.session).await;
-            stream = portal::open_portal_stream(None, &request.cancellation).await?;
+            stream = portal::open_portal_stream(None, overlay, &request.cancellation).await?;
         }
         // For the whole screen, whichever monitor the user picked is the right one.
         let placed = place(stream.monitor, find(stream.monitor), region);
@@ -185,7 +185,7 @@ impl Capture {
         };
         let source = pipeline::screen_source(stream.session.remote.as_raw_fd(), stream.node);
         let launching = Self::launch(&source, &request, monitor, region, None);
-        let launched = match stirred_by {
+        let launched = match overlay {
             Some(overlay) => overlay.stir_while(launching).await,
             None => launching.await,
         };

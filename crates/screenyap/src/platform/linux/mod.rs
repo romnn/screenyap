@@ -608,7 +608,7 @@ impl Desktop {
             monitors: x_monitors.as_deref(),
             wanted: wanted.map(|placement| placement.monitor),
             draws_logical: !matches!(self.overlays.drawer(), Drawer::X11(_)),
-            stirred_by: match &*self.overlays {
+            overlay: match &*self.overlays {
                 Overlays::Layers(overlay) => Some(overlay),
                 _ => None,
             },
