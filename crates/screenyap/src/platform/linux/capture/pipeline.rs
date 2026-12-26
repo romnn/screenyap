@@ -114,7 +114,7 @@ pub(super) fn screen_source(fd: i32, node: u32) -> String {
 /// far longer for.
 const UPRIGHT: &str = "videoconvert n-threads=4 dither=none \
     ! video/x-raw,format={BGRx,RGBx,xRGB,xBGR,BGRA,RGBA,ARGB,ABGR,BGR,RGB} \
-    ! videoflip video-direction=auto";
+    ! videoflip name=turn video-direction=auto";
 
 /// The H.264 encoders a capture can use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -277,6 +277,46 @@ fn static_pad(element: &gst::Element, name: &str) -> eyre::Result<gst::Pad> {
         .ok_or_else(|| eyre::eyre!("{} has no {name} pad", element.name()))
 }
 
+/// Keeps the first picture from being turned by a quarter when it already has its monitor's shape.
+///
+/// Hyprland shares the picture of a turned monitor upright, but its portal up to 1.5.0 still says
+/// to turn it.
+/// A turn that comes later is believed: the monitor was turned, and has another shape by then.
+fn ignore_wrong_turn(pictures: &gst::Pad, monitor: Rect) {
+    let probed = gst::PadProbeType::EVENT_DOWNSTREAM | gst::PadProbeType::BUFFER;
+    pictures.add_probe(probed, move |pictures, info| {
+        if info.buffer().is_some() {
+            return gst::PadProbeReturn::Remove;
+        }
+        let Some(gst::EventView::Tag(tag)) = info.event().map(|event| event.view()) else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let quarter = tag
+            .tag()
+            .get::<gst::tags::ImageOrientation>()
+            .is_some_and(|turn| turn.get().ends_with("90") || turn.get().ends_with("270"));
+        let size = pictures.current_caps().and_then(|caps| picture_size(&caps));
+        // A square monitor's shape does not tell, so the portal is believed.
+        let upright = size.is_some_and(|PixelSize { width, height }| {
+            (f64::from(width) - f64::from(height)) * (monitor.width - monitor.height) > 0.0
+        });
+        if quarter && upright {
+            gst::PadProbeReturn::Drop
+        } else {
+            gst::PadProbeReturn::Ok
+        }
+    });
+}
+
+/// The size of the pictures that `caps` describe.
+fn picture_size(caps: &gst::CapsRef) -> Option<PixelSize> {
+    let picture = caps.structure(0)?;
+    Some(PixelSize {
+        width: u32::try_from(picture.get::<i32>("width").ok()?).ok()?,
+        height: u32::try_from(picture.get::<i32>("height").ok()?).ok()?,
+    })
+}
+
 /// Sets the crop and the video size once the picture's pixel size is known, and reports the
 /// mapping from desktop coordinates to video pixels through the returned channel.
 ///
@@ -290,6 +330,9 @@ pub(super) fn size_from_negotiated_caps(
     monitor: Rect,
     region: Rect,
 ) -> eyre::Result<oneshot::Receiver<VideoMapping>> {
+    if let Some(turn) = pipeline.by_name("turn") {
+        ignore_wrong_turn(&static_pad(&turn, "sink")?, monitor);
+    }
     let crop = element(pipeline, "crop")?;
     let size = element(pipeline, "size")?;
     let pictures = static_pad(&crop, "sink")?;
@@ -325,18 +368,8 @@ pub(super) fn size_from_negotiated_caps(
         let Some(gst::EventView::Caps(caps)) = info.event().map(|event| event.view()) else {
             return gst::PadProbeReturn::Ok;
         };
-        let Some(structure) = caps.caps().structure(0) else {
+        let Some(pixels) = picture_size(caps.caps()) else {
             return gst::PadProbeReturn::Ok;
-        };
-        let (Ok(width), Ok(height)) = (
-            structure.get::<i32>("width"),
-            structure.get::<i32>("height"),
-        ) else {
-            return gst::PadProbeReturn::Ok;
-        };
-        let pixels = PixelSize {
-            width: u32::try_from(width).unwrap_or(0),
-            height: u32::try_from(height).unwrap_or(0),
         };
         let (settled, last) = {
             let start = start.lock();
@@ -1160,64 +1193,73 @@ mod tests {
         Ok(frames.load(Ordering::Relaxed))
     }
 
-    /// A picture that comes with how it has to be turned, as those of a rotated monitor do in Sway,
-    /// is cropped as the user sees it.
+    /// What PipeWire's source sends before a picture that has to be turned.
+    fn turned(turn: &str) -> gst::Event {
+        let mut tags = gst::TagList::new();
+        if let Some(tags) = tags.get_mut() {
+            tags.add::<gst::tags::ImageOrientation>(&turn, gst::TagMergeMode::Replace);
+        }
+        gst::event::Tag::new(tags)
+    }
+
+    /// A turned monitor's picture is cropped as the user sees it, whether it still has to be turned,
+    /// as in Sway, or lies right and only claims so, as in Hyprland.
     /// The source is not asked to negotiate again, since PipeWire's would leave the stream.
     #[tokio::test]
     async fn a_picture_is_turned_before_it_is_cropped() -> eyre::Result<()> {
         gst::init()?;
-        let pipeline = gst::parse::launch(&format!(
-            "videotestsrc name=src num-buffers=5 ! video/x-raw,format=BGRx,width=640,height=320 \
-             ! {UPRIGHT} ! videocrop name=crop ! videoscale \
-             ! capsfilter name=size ! appsink name=out sync=false"
-        ))?
-        .downcast::<gst::Pipeline>()
-        .map_err(|_| eyre::eyre!("not a pipeline"))?;
-        let source = static_pad(&element(&pipeline, "src")?, "src")?;
-        source.add_probe(gst::PadProbeType::BUFFER, |pad, _| {
-            let mut tags = gst::TagList::new();
-            if let Some(tags) = tags.get_mut() {
-                tags.add::<gst::tags::ImageOrientation>(&"rotate-90", gst::TagMergeMode::Replace);
-            }
-            pad.push_event(gst::event::Tag::new(tags));
-            gst::PadProbeReturn::Remove
-        });
-        let asked_again = Arc::new(AtomicU32::new(0));
-        source.add_probe(gst::PadProbeType::EVENT_UPSTREAM, {
-            let asked_again = Arc::clone(&asked_again);
-            move |_, info| {
-                if let Some(gst::EventView::Reconfigure(_)) = info.event().map(|event| event.view())
-                {
-                    asked_again.fetch_add(1, Ordering::Relaxed);
+        for (width, height) in [(640, 320), (320, 640)] {
+            let pipeline = gst::parse::launch(&format!(
+                "videotestsrc name=src num-buffers=5 \
+                 ! video/x-raw,format=BGRx,width={width},height={height} \
+                 ! {UPRIGHT} ! videocrop name=crop ! videoscale \
+                 ! capsfilter name=size ! appsink name=out sync=false"
+            ))?
+            .downcast::<gst::Pipeline>()
+            .map_err(|_| eyre::eyre!("not a pipeline"))?;
+            let source = static_pad(&element(&pipeline, "src")?, "src")?;
+            source.add_probe(gst::PadProbeType::BUFFER, |pad, _| {
+                pad.push_event(turned("rotate-90"));
+                gst::PadProbeReturn::Remove
+            });
+            let asked_again = Arc::new(AtomicU32::new(0));
+            source.add_probe(gst::PadProbeType::EVENT_UPSTREAM, {
+                let asked_again = Arc::clone(&asked_again);
+                move |_, info| {
+                    if let Some(gst::EventView::Reconfigure(_)) =
+                        info.event().map(|event| event.view())
+                    {
+                        asked_again.fetch_add(1, Ordering::Relaxed);
+                    }
+                    gst::PadProbeReturn::Ok
                 }
-                gst::PadProbeReturn::Ok
-            }
-        });
-        let rect = |x, y, width, height| Rect {
-            x,
-            y,
-            width,
-            height,
-        };
-        let monitor = rect(0.0, 0.0, 160.0, 320.0);
-        let region = rect(40.0, 80.0, 80.0, 200.0);
-        let mapping = size_from_negotiated_caps(&pipeline, monitor, region)?;
+            });
+            let rect = |x, y, width, height| Rect {
+                x,
+                y,
+                width,
+                height,
+            };
+            let monitor = rect(0.0, 0.0, 160.0, 320.0);
+            let region = rect(40.0, 80.0, 80.0, 200.0);
+            let mapping = size_from_negotiated_caps(&pipeline, monitor, region)?;
 
-        pipeline.set_state(gst::State::Playing)?;
-        let mapping = mapping.await?;
-        assert_eq!(mapping.source, region);
-        let sink = element(&pipeline, "out")?
-            .downcast::<gst_app::AppSink>()
-            .map_err(|_| eyre::eyre!("not an appsink"))?;
-        let picture = sink.pull_sample()?;
-        let caps = picture.caps().ok_or_else(|| eyre::eyre!("no caps"))?;
-        let picture = caps.structure(0).ok_or_else(|| eyre::eyre!("no size"))?;
-        assert_eq!(
-            (picture.get("width")?, picture.get("height")?),
-            (160_i32, 400_i32)
-        );
-        assert_eq!(asked_again.load(Ordering::Relaxed), 0);
-        pipeline.set_state(gst::State::Null)?;
+            pipeline.set_state(gst::State::Playing)?;
+            let mapping = mapping.await?;
+            assert_eq!(mapping.source, region);
+            let sink = element(&pipeline, "out")?
+                .downcast::<gst_app::AppSink>()
+                .map_err(|_| eyre::eyre!("not an appsink"))?;
+            let picture = sink.pull_sample()?;
+            let caps = picture.caps().ok_or_else(|| eyre::eyre!("no caps"))?;
+            let picture = caps.structure(0).ok_or_else(|| eyre::eyre!("no size"))?;
+            assert_eq!(
+                (picture.get("width")?, picture.get("height")?),
+                (160_i32, 400_i32)
+            );
+            assert_eq!(asked_again.load(Ordering::Relaxed), 0);
+            pipeline.set_state(gst::State::Null)?;
+        }
         Ok(())
     }
 
@@ -1252,46 +1294,54 @@ mod tests {
     #[test]
     fn a_picture_of_another_size_ends_the_capture() -> eyre::Result<()> {
         gst::init()?;
-        let pipeline = gst::parse::launch(
-            "appsrc name=src format=time ! videocrop name=crop ! videoscale \
-             ! capsfilter name=size ! appsink name=out sync=false",
-        )?
-        .downcast::<gst::Pipeline>()
-        .map_err(|_| eyre::eyre!("not a pipeline"))?;
-        let source = app_source(&pipeline)?;
-        let sink = element(&pipeline, "out")?
-            .downcast::<gst_app::AppSink>()
-            .map_err(|_| eyre::eyre!("not an appsink"))?;
-        let monitor = Rect {
-            x: 0.0,
-            y: 0.0,
-            width: 64.0,
-            height: 36.0,
-        };
-        let _mapping = size_from_negotiated_caps(&pipeline, monitor, monitor)?;
-        pipeline.set_state(gst::State::Playing)?;
+        // Sway shares the same pixels as before and says how to turn them, others share turned ones.
+        for (last, turn) in [((36, 64), "rotate-0"), ((64, 36), "rotate-90")] {
+            let pipeline = gst::parse::launch(&format!(
+                "appsrc name=src format=time ! {UPRIGHT} ! videocrop name=crop ! videoscale \
+                 ! capsfilter name=size ! appsink name=out sync=false"
+            ))?
+            .downcast::<gst::Pipeline>()
+            .map_err(|_| eyre::eyre!("not a pipeline"))?;
+            let source = app_source(&pipeline)?;
+            let sink = element(&pipeline, "out")?
+                .downcast::<gst_app::AppSink>()
+                .map_err(|_| eyre::eyre!("not an appsink"))?;
+            let monitor = Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 64.0,
+                height: 36.0,
+            };
+            let _mapping = size_from_negotiated_caps(&pipeline, monitor, monitor)?;
+            pipeline.set_state(gst::State::Playing)?;
 
-        for (width, height) in [(64_u8, 36_u8), (64, 36), (36, 64)] {
-            let caps = gst::Caps::builder("video/x-raw")
-                .field("format", "BGRx")
-                .field("width", i32::from(width))
-                .field("height", i32::from(height))
-                .field("framerate", gst::Fraction::new(60, 1))
-                .build();
-            source.set_caps(Some(&caps));
-            let bytes = usize::from(width) * usize::from(height) * 4;
-            source.push_buffer(gst::Buffer::from_mut_slice(vec![0_u8; bytes]))?;
-        }
+            for ((width, height), turn) in [
+                ((64_u8, 36_u8), "rotate-0"),
+                ((64, 36), "rotate-0"),
+                (last, turn),
+            ] {
+                let caps = gst::Caps::builder("video/x-raw")
+                    .field("format", "BGRx")
+                    .field("width", i32::from(width))
+                    .field("height", i32::from(height))
+                    .field("framerate", gst::Fraction::new(60, 1))
+                    .build();
+                source.set_caps(Some(&caps));
+                let bytes = usize::from(width) * usize::from(height) * 4;
+                source.send_event(turned(turn));
+                source.push_buffer(gst::Buffer::from_mut_slice(vec![0_u8; bytes]))?;
+            }
 
-        let mut sizes = Vec::new();
-        while let Some(picture) = sink.try_pull_sample(gst::ClockTime::from_seconds(5)) {
-            let caps = picture.caps().ok_or_else(|| eyre::eyre!("no caps"))?;
-            let picture = caps.structure(0).ok_or_else(|| eyre::eyre!("no size"))?;
-            sizes.push((picture.get::<i32>("width")?, picture.get::<i32>("height")?));
+            let mut sizes = Vec::new();
+            while let Some(picture) = sink.try_pull_sample(gst::ClockTime::from_seconds(5)) {
+                let caps = picture.caps().ok_or_else(|| eyre::eyre!("no caps"))?;
+                let picture = caps.structure(0).ok_or_else(|| eyre::eyre!("no size"))?;
+                sizes.push((picture.get::<i32>("width")?, picture.get::<i32>("height")?));
+            }
+            assert_eq!(sizes, [(64, 36), (64, 36)]);
+            assert!(sink.is_eos());
+            pipeline.set_state(gst::State::Null)?;
         }
-        assert_eq!(sizes, [(64, 36), (64, 36)]);
-        assert!(sink.is_eos());
-        pipeline.set_state(gst::State::Null)?;
         Ok(())
     }
 
