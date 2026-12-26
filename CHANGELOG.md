@@ -11,6 +11,8 @@
 - **A pen stroke drawn after clearing or erasing one no longer counts as part of it.** The two shared one moment, which had no picture.
 - **On GNOME, a screen recording shows the monitor you are working on instead of the one shared first.** Each monitor asks once to be shared; log out and back in to load the extension's update.
 - **On GNOME, the window key lets you drag out an area when no window has focus,** as it does elsewhere.
+- **A stroke still being drawn when the recording stops is part of it, instead of being lost.** On GNOME, log out and back in to load the extension's update.
+- **On Linux, a notification service that hangs no longer keeps every later recording from being finished.** screenyap goes on after 10 seconds without an answer.
 - **A drawing outside the recording is announced instead of being dropped without a word.**
 - **On GNOME versions before 46, screenyap says that its extension does not support them, instead of asking to log out and back in.**
 - **On Linux, a recording whose video encoder is slower than the screen holds about 0.5 GB of waiting frames.** At 2560×1440 it was 2.6 GB.

@@ -71,6 +71,8 @@ pub struct ActiveRecording {
     hidden: bool,
     /// Where in the video each cut is, in order, which bounds the still searches before it.
     cuts: watch::Sender<Vec<Duration>>,
+    /// Where in the video the take ends, once it is stopping.
+    end: Option<Duration>,
     /// When to look again whether the disk has room for more video.
     room_checks: tokio::time::Interval,
     /// Whether the disk ran out of room, which ends the take.
@@ -278,6 +280,7 @@ impl ActiveRecording {
             recording_pill,
             hidden: false,
             cuts: watch::Sender::new(Vec::new()),
+            end: None,
             room_checks: tokio::time::interval(ROOM_CHECK),
             out_of_room: false,
         }))
@@ -331,7 +334,8 @@ impl ActiveRecording {
     pub fn add_drawing(&mut self, drawing: &FinishedDrawing) -> Added {
         let (Some(started), Some(finished)) = (
             self.capture.media_time(drawing.started_at),
-            self.capture.media_time(drawing.finished_at),
+            // Stopping finishes the drawing in progress, which is after the take's end.
+            self.capture.media_time(drawing.finished_at).or(self.end),
         ) else {
             tracing::debug!("ignored a drawing made before this recording's time zero");
             return Added::Quietly;
@@ -457,10 +461,10 @@ impl ActiveRecording {
     }
 
     /// Ends the take's timeline now, so nothing captured from here on reaches the video or the
-    /// audio while drawings finished before it still count, and plays the stop chime, which the
-    /// cut keeps out of the recording.
-    pub fn cut(&self) {
-        self.capture.pause();
+    /// audio while drawings begun before it still count, and plays the stop chime, which the cut
+    /// keeps out of the recording.
+    pub fn cut(&mut self) {
+        self.end = self.capture.pause();
         if let Some(chimes) = &self.chimes {
             chimes.stopped();
         }
@@ -469,7 +473,7 @@ impl ActiveRecording {
     /// Puts the take away after [`ActiveRecording::cut`]: the overlay goes, and what is left to
     /// save is returned.
     ///
-    /// The caller adds every drawing finished before the cut first.
+    /// The caller adds every drawing begun before the cut first.
     pub async fn stop(self, desktop: &Desktop) -> SavingRecording {
         let Self {
             folder,

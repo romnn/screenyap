@@ -61,6 +61,14 @@ export class Overlay {
         }
     }
 
+    // Puts the tool away at once, with a drag in progress finished where it is, since the layer
+    // never sees its release.
+    finishDrawing() {
+        this._tool = null;
+        this._finishDrag();
+        this._setReactive(false);
+    }
+
     // Goes on with `tool` once a key was added to the last tool's: a stroke in progress becomes
     // this tool's from where it started, and an erase ends, since what it took is gone.
     growTool(tool) {
@@ -88,12 +96,8 @@ export class Overlay {
     // Hides the drawings and the pill without forgetting them, with the tool put away, or
     // shows them again.
     setHidden(hidden) {
-        if (hidden) {
-            // Hiding ends a drag in progress, whose release the layer then never sees.
-            this._tool = null;
-            this._finishDrag();
-            this._setReactive(false);
-        }
+        if (hidden)
+            this.finishDrawing();
         this._pill.setPaused(hidden);
         this._layer.visible = !hidden;
     }

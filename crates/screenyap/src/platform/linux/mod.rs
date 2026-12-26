@@ -80,6 +80,11 @@ pub struct Desktop {
     clicks: mpsc::UnboundedSender<Click>,
 }
 
+/// How long the notification service and GNOME Shell get to answer a call.
+///
+/// Without a limit one that hangs would hold up a stop, and every later recording's document.
+const ANSWER_LIMIT: Duration = Duration::from_secs(10);
+
 /// How often the recording pill checks whether its time turned over.
 const PILL_TICK: Duration = Duration::from_millis(250);
 
@@ -285,7 +290,10 @@ impl Desktop {
         let drawings = events.drawings.clone();
         let clicks = events.clicks.clone();
         gstreamer::init()?;
-        let connection = zbus::Connection::session().await?;
+        let connection = zbus::connection::Builder::session()
+            .method_timeout(ANSWER_LIMIT)
+            .build()
+            .await?;
         let notifier = notify::Notifier::start(&connection).await?;
         let overlays = if std::env::var_os("WAYLAND_DISPLAY").is_none() {
             // Only in an X11 session does the X server hand over the presses made with a chord.
@@ -479,8 +487,7 @@ impl Desktop {
     /// Puts the drawing tool away for good in this take and sends the drawing this finished.
     ///
     /// It is the barrier a stop waits for: once it returns, every drawing finished before it has
-    /// been sent, apart from the extension's signals still on their way, and tool chords no
-    /// longer reach the overlay.
+    /// been sent, and tool chords no longer reach the overlay.
     ///
     /// # Errors
     ///

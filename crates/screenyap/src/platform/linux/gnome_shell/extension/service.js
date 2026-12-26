@@ -38,6 +38,7 @@ const INTERFACE = `
     <method name="GrowTool">
       <arg name="tool" type="s" direction="in"/>
     </method>
+    <method name="FinishDrawing"/>
     <method name="FocusedWindow">
       <arg name="window" type="s" direction="out"/>
     </method>
@@ -127,6 +128,10 @@ export class Service {
 
     GrowTool(tool) {
         this._overlay?.growTool(tool);
+    }
+
+    FinishDrawing() {
+        this._overlay?.finishDrawing();
     }
 
     FocusedWindow() {
