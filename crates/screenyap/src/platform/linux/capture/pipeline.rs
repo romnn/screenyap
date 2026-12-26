@@ -96,18 +96,25 @@ pub(super) fn shut_down(pipeline: &gst::Pipeline) {
 ///
 /// It asks for four buffers at least, the most KDE Plasma offers, where its default is eight.
 /// If two were enough, Sway would give two instead of sixteen, and a busy machine misses frames.
-///
-/// The portal of wlroots shares the picture of a rotated monitor as it lies in the buffer and says
-/// how to turn it, which `videoflip` then does; others share it turned.
-/// It also shares one rendered in 10-bit color as it is, which `videoflip` does not take, so that
-/// is converted first; any other passes `videoconvert` untouched.
 pub(super) fn screen_source(fd: i32, node: u32) -> String {
     format!(
         "pipewiresrc name=src fd={fd} path={node} do-timestamp=true always-copy=true min-buffers=4 \
          keepalive-time={KEEPALIVE_MS} \
-         ! videoconvert n-threads=4 dither=none ! videoflip video-direction=auto"
+         ! {UPRIGHT}"
     )
 }
+
+/// Turns a picture as the user sees it, in 8-bit color.
+///
+/// The portal of wlroots shares a monitor's picture as it lies in the buffer: that of a rotated
+/// monitor with how to turn it, and one rendered in 10-bit color in that format.
+/// Other portals share it turned and in 8-bit color, which passes both elements untouched.
+///
+/// Left to choose, `videoconvert` would keep the 10 bits, in a format that every later step takes
+/// far longer for.
+const UPRIGHT: &str = "videoconvert n-threads=4 dither=none \
+    ! video/x-raw,format={BGRx,RGBx,xRGB,xBGR,BGRA,RGBA,ARGB,ABGR,BGR,RGB} \
+    ! videoflip video-direction=auto";
 
 /// The H.264 encoders a capture can use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1159,11 +1166,11 @@ mod tests {
     #[tokio::test]
     async fn a_picture_is_turned_before_it_is_cropped() -> eyre::Result<()> {
         gst::init()?;
-        let pipeline = gst::parse::launch(
+        let pipeline = gst::parse::launch(&format!(
             "videotestsrc name=src num-buffers=5 ! video/x-raw,format=BGRx,width=640,height=320 \
-             ! videoflip video-direction=auto ! videocrop name=crop ! videoscale \
-             ! capsfilter name=size ! appsink name=out sync=false",
-        )?
+             ! {UPRIGHT} ! videocrop name=crop ! videoscale \
+             ! capsfilter name=size ! appsink name=out sync=false"
+        ))?
         .downcast::<gst::Pipeline>()
         .map_err(|_| eyre::eyre!("not a pipeline"))?;
         let source = static_pad(&element(&pipeline, "src")?, "src")?;
@@ -1211,6 +1218,32 @@ mod tests {
         );
         assert_eq!(asked_again.load(Ordering::Relaxed), 0);
         pipeline.set_state(gst::State::Null)?;
+        Ok(())
+    }
+
+    /// A picture in 10-bit color becomes one in 8-bit color, which every later step is fast with.
+    #[test]
+    fn a_picture_in_10_bit_color_is_converted_to_8() -> eyre::Result<()> {
+        gst::init()?;
+        for format in ["BGR10x2_LE", "RGB10x2_LE", "BGR10A2_LE", "RGB10A2_LE"] {
+            let pipeline = gst::parse::launch(&format!(
+                "videotestsrc num-buffers=1 ! video/x-raw,format={format},width=64,height=36 \
+                 ! {UPRIGHT} ! videocrop ! appsink name=out sync=false"
+            ))?
+            .downcast::<gst::Pipeline>()
+            .map_err(|_| eyre::eyre!("not a pipeline"))?;
+            let sink = element(&pipeline, "out")?
+                .downcast::<gst_app::AppSink>()
+                .map_err(|_| eyre::eyre!("not an appsink"))?;
+            pipeline.set_state(gst::State::Playing)?;
+            let picture = sink.pull_sample()?;
+            let caps = picture.caps().ok_or_else(|| eyre::eyre!("no caps"))?;
+            let picture = caps.structure(0).ok_or_else(|| eyre::eyre!("no format"))?;
+            let converted = picture.get::<&str>("format")?;
+            let in_8_bits = ["BGRx", "RGBx", "BGRA", "RGBA"];
+            assert!(in_8_bits.contains(&converted), "{format}: {converted}");
+            pipeline.set_state(gst::State::Null)?;
+        }
         Ok(())
     }
 
