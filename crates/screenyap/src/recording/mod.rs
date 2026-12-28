@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use color_eyre::eyre::{self, WrapErr as _};
+use color_eyre::eyre;
 use futures_util::FutureExt as _;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -631,7 +631,7 @@ pub struct StoppedRecording {
     cuts: Vec<Duration>,
 }
 
-/// A finished recording.
+/// A finished recording, wherever it ended up.
 #[derive(Debug)]
 pub struct Delivered {
     pub folder: PathBuf,
@@ -640,6 +640,11 @@ pub struct Delivered {
 }
 
 impl StoppedRecording {
+    /// Where the take is until it is delivered.
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
     /// Transcribes the audio, saves each drawing's frame strip meanwhile, writes the AREC
     /// document, and moves the finished folder to `output_dir`.
     ///
@@ -697,12 +702,7 @@ impl StoppedRecording {
                 capture_failure,
             }
         };
-        document::publish(&folder, &claim, created, evidence, transcriber)
-            .await
-            .wrap_err_with(|| {
-                let folder = folder.display();
-                format!(r#"finish it in a terminal: screenyap recover "{folder}""#)
-            })?;
+        document::publish(&folder, &claim, created, evidence, transcriber).await?;
         Ok(match folder::deliver(&folder, &claim, output_dir).await {
             Ok(folder) => Delivered {
                 folder,

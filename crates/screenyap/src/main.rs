@@ -100,6 +100,14 @@ fn main() -> eyre::Result<()> {
 }
 
 fn run(options: Options) -> eyre::Result<()> {
+    // The configuration says where a recording goes, so finishing one needs the same.
+    let recover_command = match &options.config {
+        Some(config) => {
+            let config = std::path::absolute(config)?;
+            format!(r#"screenyap --config "{}" recover"#, config.display())
+        }
+        None => "screenyap recover".to_owned(),
+    };
     let config_path = options
         .config
         .or_else(config::default_path)
@@ -148,6 +156,7 @@ fn run(options: Options) -> eyre::Result<()> {
         keys: KeyTracker::new(config.bindings()?),
         transcriber: Transcriber::new(&config.transcription, api_key)?,
         output_dir: config.output_dir(),
+        recover_command,
         sounds: config.sounds(),
     };
     platform::block_on(&runtime, daemon::run(options))

@@ -66,13 +66,10 @@ fn workplace() -> eyre::Result<PathBuf> {
         .ok_or_eyre("no home directory to record in")
 }
 
-/// Whether `folder` is at the workplace, however its path is written.
-pub(super) fn is_at_workplace(folder: &Path) -> eyre::Result<bool> {
-    let folder = folder
-        .canonicalize()
-        .wrap_err_with(|| format!("failed to find {}", folder.display()))?;
-    let workplace = workplace()?.canonicalize().ok();
-    Ok(workplace.is_some_and(|workplace| folder.parent() == Some(&workplace)))
+/// Whether `folder`, a resolved path, is at the workplace.
+pub(super) fn is_at_workplace(folder: &Path) -> bool {
+    let workplace = workplace().and_then(|workplace| Ok(workplace.canonicalize()?));
+    workplace.is_ok_and(|workplace| folder.parent() == Some(&workplace))
 }
 
 /// The takes at the workplace that nobody is working on: those whose daemon died, that could not be
@@ -131,25 +128,36 @@ pub(super) async fn deliver(
     tokio::task::spawn_blocking(move || move_into(&from, &to))
         .await?
         .wrap_err_with(|| {
-            let (from, to) = (folder.display(), output_dir.display());
-            format!("{from} is finished, but it could not be moved to {to}")
+            format!(
+                "the finished recording could not be moved to {}",
+                output_dir.display()
+            )
         })
 }
 
 fn move_into(folder: &Path, output_dir: &Path) -> eyre::Result<PathBuf> {
-    // Resolved, since a path such as `.` does not say the folder's name.
-    let folder = folder.canonicalize()?;
     let name = folder
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_eyre("the folder has no name")?;
-    std::fs::create_dir_all(output_dir)?;
-    match rename(&folder, output_dir, name) {
+    let output_dir = std::path::absolute(output_dir)?;
+    create_synced(&output_dir)?;
+    match rename(folder, &output_dir, name) {
         Err(err) if err.kind() == ErrorKind::CrossesDevices => {
-            Ok(move_to_other_disk(&folder, output_dir, name)?)
+            Ok(move_to_other_disk(folder, &output_dir, name)?)
         }
         renamed => Ok(renamed?),
     }
+}
+
+/// Creates the folder `dir` and every missing one above it, and waits until the disk has them.
+fn create_synced(dir: &Path) -> std::io::Result<()> {
+    let Some(parent) = dir.parent().filter(|_| !dir.is_dir()) else {
+        return Ok(());
+    };
+    create_synced(parent)?;
+    std::fs::create_dir(dir)?;
+    sync(parent)
 }
 
 /// Moves `folder` into `dir` on the same disk.
@@ -170,7 +178,8 @@ fn move_to_other_disk(folder: &Path, dir: &Path, name: &str) -> std::io::Result<
     copy_synced(folder, copy.path())?;
     // From here on, the cleanup of the hidden name finds nothing there.
     let delivered = rename(copy.path(), dir, name)?;
-    if let Err(err) = sync(dir).and_then(|()| std::fs::remove_dir_all(folder)) {
+    sync(dir)?;
+    if let Err(err) = std::fs::remove_dir_all(folder) {
         tracing::warn!(?err, folder = %folder.display(), "failed to remove the original");
     }
     Ok(delivered)
@@ -197,8 +206,8 @@ fn sync(path: &Path) -> std::io::Result<()> {
     File::open(path)?.sync_all()
 }
 
-/// Does `make` with `dir`'s first free path for `name`: the name itself, or else with a numbered
-/// suffix.
+/// Does `make`, which creates a folder, with the first free path for `name` in the folder `dir`:
+/// the name itself, or else with a numbered suffix.
 fn with_free_name(
     dir: &Path,
     name: &str,
@@ -212,7 +221,9 @@ fn with_free_name(
             Err(err)
                 if matches!(
                     err.kind(),
-                    ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty
+                    ErrorKind::AlreadyExists
+                        | ErrorKind::DirectoryNotEmpty
+                        | ErrorKind::NotADirectory
                 ) =>
             {
                 attempt += 1;
@@ -261,16 +272,22 @@ mod tests {
         Ok(())
     }
 
-    /// Takes with the same name, such as from two computers that share the folder, both stay.
+    /// Takes with the same name, such as from two computers that share the folder, all stay, also
+    /// one that is a link to where it was put away.
     #[test]
     fn a_delivered_take_never_replaces_another() -> eyre::Result<()> {
         let dir = tempfile::tempdir()?;
-        let output_dir = dir.path().join("recordings");
+        let output_dir = dir.path().join("synced").join("recordings");
         let first = move_into(&take(dir.path(), "first")?, &output_dir)?;
         let second = move_into(&take(dir.path(), "second")?, &output_dir)?;
         assert_eq!(first, output_dir.join(NAME));
         assert_eq!(second, output_dir.join(format!("{NAME}-2")));
         assert!(holds(&first, "first")? && holds(&second, "second")?);
+
+        std::os::unix::fs::symlink(&first, output_dir.join(format!("{NAME}-3")))?;
+        let third = move_into(&take(dir.path(), "third")?, &output_dir)?;
+        assert_eq!(third, output_dir.join(format!("{NAME}-4")));
+        assert!(holds(&first, "first")? && holds(&third, "third")?);
         Ok(())
     }
 

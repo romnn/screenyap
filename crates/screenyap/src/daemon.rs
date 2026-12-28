@@ -25,6 +25,8 @@ pub struct Options {
     pub keys: KeyTracker,
     pub transcriber: Transcriber,
     pub output_dir: PathBuf,
+    /// The command that finishes a take, up to the folder it takes.
+    pub recover_command: String,
     /// Whether a chime marks a recording's start and stop.
     pub sounds: bool,
 }
@@ -123,6 +125,7 @@ pub async fn run(options: Options) -> eyre::Result<()> {
         keys,
         transcriber,
         output_dir,
+        recover_command,
         sounds,
     } = options;
     let _instance = lock_instance()?;
@@ -142,12 +145,20 @@ pub async fn run(options: Options) -> eyre::Result<()> {
         )
         .await?,
     );
+    // Looked for before the first take, whose folder it could take for one of them.
+    let left_behind = recording::left_behind();
+    tokio::spawn(report_left_behind(
+        Arc::clone(&desktop),
+        left_behind,
+        recover_command.clone(),
+    ));
     let (deliveries, queue) = mpsc::unbounded_channel();
     let delivery = tokio::spawn(deliver_in_order(
         queue,
         Arc::clone(&desktop),
         transcriber,
         output_dir,
+        recover_command,
     ));
     let mut daemon = Daemon {
         desktop: Arc::clone(&desktop),
@@ -158,9 +169,6 @@ pub async fn run(options: Options) -> eyre::Result<()> {
         saving: None,
         takes: 0,
     };
-    // Looked for before the first take, whose folder it could take for one of them.
-    let left_behind = recording::left_behind();
-    tokio::spawn(report_left_behind(Arc::clone(&desktop), left_behind));
     tracing::info!("screenyap is ready");
 
     let outcome = loop {
@@ -407,20 +415,32 @@ async fn deliver_in_order(
     desktop: Arc<Desktop>,
     transcriber: Transcriber,
     output_dir: PathBuf,
+    recover_command: String,
 ) {
     while let Some(stopped) = queue.recv().await {
+        let retry = in_a_terminal(&recover_command, stopped.folder());
         match stopped.deliver(&transcriber, &output_dir).await {
-            Ok(delivered) => hand_over(&desktop, delivered).await,
+            Ok(delivered) => hand_over(&desktop, delivered, &retry).await,
             Err(err) => {
                 tracing::error!(?err, "failed to finish the recording");
-                notify(&desktop, "Recording failed", &format!("{err:#}"), None).await;
+                let body = format!("{err:#}. {retry}");
+                notify(&desktop, "Recording failed", &body, None).await;
             }
         }
     }
 }
 
+/// Tells the user how to finish the take in `folder`.
+fn in_a_terminal(recover_command: &str, folder: &Path) -> String {
+    let folder = folder.display();
+    format!(r#"Finish it in a terminal: {recover_command} "{folder}""#)
+}
+
 /// Prints the folder, puts it on the clipboard and says where it is.
-async fn hand_over(desktop: &Desktop, Delivered { folder, not_moved }: Delivered) {
+///
+/// `retry` says how to move a recording that could not be moved.
+async fn hand_over(desktop: &Desktop, delivered: Delivered, retry: &str) {
+    let Delivered { folder, not_moved } = delivered;
     let path = folder.display().to_string();
     // The folder's path on stdout lets scripts and tests pick it up; a closed terminal has none.
     if let Err(err) = writeln!(std::io::stdout(), "{path}") {
@@ -437,7 +457,7 @@ async fn hand_over(desktop: &Desktop, Delivered { folder, not_moved }: Delivered
         None => body,
         Some(err) => {
             tracing::warn!(?err, "failed to move the recording");
-            format!("{body} {err:#}")
+            format!("{body} But {err:#}. {retry}")
         }
     };
     notify(desktop, "Recording ready", &body, Some(&folder)).await;
@@ -445,11 +465,10 @@ async fn hand_over(desktop: &Desktop, Delivered { folder, not_moved }: Delivered
 }
 
 /// Says which takes were never finished, and how to finish them.
-async fn report_left_behind(desktop: Arc<Desktop>, folders: Vec<PathBuf>) {
+async fn report_left_behind(desktop: Arc<Desktop>, folders: Vec<PathBuf>, recover_command: String) {
     for folder in folders {
-        let path = folder.display();
-        tracing::warn!(folder = %path, "a recording was never finished");
-        let body = format!(r#"Finish it in a terminal: screenyap recover "{path}""#);
+        tracing::warn!(folder = %folder.display(), "a recording was never finished");
+        let body = in_a_terminal(&recover_command, &folder);
         notify(
             &desktop,
             "A recording is not finished",

@@ -98,8 +98,12 @@ pub async fn recover(
     transcriber: &Transcriber,
     output_dir: &Path,
 ) -> eyre::Result<PathBuf> {
+    // A path such as `.` says neither where the folder is nor when the take started.
+    let folder = &folder
+        .canonicalize()
+        .wrap_err_with(|| format!("failed to find {}", folder.display()))?;
     let claim = Claim::take(folder)?;
-    let at_workplace = folder::is_at_workplace(folder)?;
+    let at_workplace = folder::is_at_workplace(folder);
     let document = folder.join(arec::DOCUMENT_FILE);
     if !document.exists() {
         let created = started(folder)?;
@@ -120,7 +124,7 @@ pub async fn recover(
     if at_workplace {
         folder::deliver(folder, &claim, output_dir).await
     } else {
-        Ok(folder.to_owned())
+        Ok(folder.clone())
     }
 }
 

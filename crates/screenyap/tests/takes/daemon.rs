@@ -2,7 +2,7 @@
 
 use std::io::{BufRead as _, BufReader, Read, Write as _};
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
@@ -75,9 +75,8 @@ pub struct Daemon {
 impl Daemon {
     pub fn start() -> eyre::Result<Self> {
         let home = tempfile::tempdir()?;
-        let config = home.path().join("config.toml");
         std::fs::write(
-            &config,
+            home.path().join("config.toml"),
             formatdoc! {r#"
                 output_dir = "{recordings}"
                 sounds = false
@@ -86,14 +85,9 @@ impl Daemon {
                 endpoint = "http://127.0.0.1:{port}/v1"
             "#, recordings = home.path().join("recordings").display(), port = transcriber()?},
         )?;
-        let mut process = Command::new(env!("CARGO_BIN_EXE_screenyap"))
-            .arg("--config")
-            .arg(config)
+        let mut process = screenyap(home.path())
             .env("RUST_LOG", "screenyap=debug")
             .env("NO_COLOR", "1")
-            // Takes are made there, and it says which monitor an earlier take shared.
-            .env("XDG_STATE_HOME", home.path())
-            .env("XDG_DATA_HOME", home.path())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
@@ -125,12 +119,9 @@ impl Daemon {
         let (folder, _) = folder
             .split_once(" kind=")
             .ok_or_eyre("the folder does not end")?;
-        let recovered = Command::new(env!("CARGO_BIN_EXE_screenyap"))
-            .arg("--config")
-            .arg(self.home.path().join("config.toml"))
+        let recovered = screenyap(self.home.path())
             .arg("recover")
             .arg(folder)
-            .env("XDG_STATE_HOME", self.home.path())
             .stderr(Stdio::inherit())
             .output()?;
         assert!(
@@ -149,6 +140,19 @@ impl Daemon {
         let folder = self.folders.wait_for(&recordings)?;
         Ok(folder.into())
     }
+}
+
+/// screenyap with the configuration in `home`, where it also keeps its own files, such as the takes
+/// it makes and which monitor was shared.
+fn screenyap(home: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_screenyap"));
+    command
+        .arg("--config")
+        .arg(home.join("config.toml"))
+        .env("HOME", home)
+        .env("XDG_STATE_HOME", home)
+        .env("XDG_DATA_HOME", home);
+    command
 }
 
 impl Drop for Daemon {

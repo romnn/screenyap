@@ -16,8 +16,8 @@ Until the take ended, that device had a video without its document.
   It is not a cache, which may be emptied.
 - Once its document is written, the whole folder moves to `output_dir` with a rename, so it appears there in one step.
   On another disk, it is copied to a hidden name in `output_dir`, synced to the disk, and then renamed; the original goes last.
-- A name that is taken in `output_dir` gets a numbered suffix, and nothing there is replaced.
-- A finished take that cannot be moved stays where it is, and the clipboard and the notification name that folder and the reason.
+- A name that is taken in `output_dir` gets a numbered suffix; at most an empty folder is replaced.
+- A finished take that cannot be moved stays where it is, and the clipboard and the notification name that folder, the reason and the command that moves it.
 - `screenyap recover` finishes a take in screenyap's own folder and moves it, also when only the move is missing.
   A folder anywhere else stays where it is.
 - When the daemon starts, a notification names each take that was left behind and the command that finishes it.
