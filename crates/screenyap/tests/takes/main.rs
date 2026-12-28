@@ -1,0 +1,106 @@
+//! Records whole takes with the real binary, as a user does: with a keyboard, a mouse and a look
+//! at the folder afterwards.
+//!
+//! They run in a desktop of their own, such as the one `scripts/sway-desktop.sh` starts, and need
+//! `ffmpeg` and `arec-validate` there.
+#![cfg(target_os = "linux")]
+
+mod daemon;
+mod sway;
+mod take;
+
+/// A place as fractions of the monitor, or of what is recorded, from the top left corner as the
+/// user sees it.
+#[derive(Clone, Copy, Debug)]
+struct Point {
+    x: f64,
+    y: f64,
+}
+
+const fn at(x: f64, y: f64) -> Point {
+    Point { x, y }
+}
+
+/// A size in pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Size {
+    width: u32,
+    height: u32,
+}
+
+mod integration_tests {
+    use std::time::Duration;
+
+    use color_eyre::eyre;
+
+    use super::daemon::Daemon;
+    use super::sway::{Key, User};
+    use super::take::{Drawn, Take};
+    use super::{Point, Size, at};
+
+    /// Where the drawings are, from one corner to the opposite one.
+    ///
+    /// None is where it would be in a picture that is turned or mirrored.
+    const PEN: [Point; 2] = [at(0.2, 0.3), at(0.5, 0.4)];
+    const RECTANGLES: [[Point; 2]; 2] =
+        [[at(0.6, 0.55), at(0.8, 0.75)], [at(0.2, 0.6), at(0.4, 0.8)]];
+
+    /// How long the user waits after the last drawing, so that a slow desktop has shown it.
+    const PAUSE: Duration = Duration::from_secs(1);
+
+    const RECORD_WINDOW: [Key; 3] = [Key::Ctrl, Key::Super, Key::W];
+
+    #[test]
+    fn a_screen_recording_holds_what_was_drawn() -> eyre::Result<()> {
+        let mut user = User::sit_down()?;
+        let mut daemon = Daemon::start()?;
+        user.double_tap(Key::Alt)?;
+        daemon.log.wait_for("recording started")?;
+
+        user.draw(&mut daemon, &[Key::Ctrl], PEN)?;
+        for rectangle in RECTANGLES {
+            // Shift goes first, so the chord is never the pen's.
+            user.draw(&mut daemon, &[Key::Shift, Key::Ctrl], rectangle)?;
+        }
+        user.click(at(0.5, 0.1))?;
+        std::thread::sleep(PAUSE);
+
+        user.double_tap(Key::Alt)?;
+        let take = Take::open(daemon.delivered()?)?;
+        assert_eq!(user.clicks_in_the_app(), 1);
+        let [first, second] = RECTANGLES.map(Drawn::Rectangle);
+        take.shows(User::monitor()?, &[Drawn::Pen(PEN), first, second])
+    }
+
+    #[test]
+    fn an_area_recording_holds_the_area_dragged_out() -> eyre::Result<()> {
+        // Half as wide and half as high as the monitor, and not in its middle.
+        const AREA: [Point; 2] = [at(0.125, 0.25), at(0.625, 0.75)];
+        let [corner, _] = AREA;
+        let on_the_monitor =
+            |in_area: Point| at(corner.x + in_area.x / 2.0, corner.y + in_area.y / 2.0);
+
+        let mut user = User::sit_down()?;
+        let mut daemon = Daemon::start()?;
+        user.move_to(corner)?;
+        user.press_together(&RECORD_WINDOW)?;
+        daemon.log.wait_for("the overlay has the pointer")?;
+        // A click with an unsteady hand chooses nothing.
+        user.drag([corner, at(corner.x + 0.002, corner.y + 0.002)])?;
+        user.move_to(corner)?;
+        user.drag(AREA)?;
+        daemon.log.wait_for("recording started")?;
+
+        user.draw(&mut daemon, &[Key::Ctrl], PEN.map(on_the_monitor))?;
+        std::thread::sleep(PAUSE);
+
+        user.press_together(&RECORD_WINDOW)?;
+        let take = Take::open(daemon.delivered()?)?;
+        let Size { width, height } = User::monitor()?;
+        let half = Size {
+            width: width / 2,
+            height: height / 2,
+        };
+        take.shows(half, &[Drawn::Pen(PEN)])
+    }
+}
