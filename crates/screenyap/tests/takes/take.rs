@@ -94,7 +94,8 @@ impl Take {
         run(ffmpeg()
             .args(["-xerror", "-i"])
             .arg(video)
-            .args(["-f", "null", "-"]))?;
+            // Otherwise frames closer to each other than usual count as an error.
+            .args(["-fps_mode", "vfr", "-f", "null", "-"]))?;
         let (mut drawings, mut clicks) = (Vec::new(), Vec::new());
         for moment in serde_json::from_str::<Vec<Moment>>(moments)? {
             match moment {
