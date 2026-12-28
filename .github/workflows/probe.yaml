@@ -1,0 +1,41 @@
+name: probe
+on:
+    push:
+        branches: [test/mac-takes]
+
+permissions:
+    contents: read
+
+env:
+    MISE_GITHUB_TOKEN: ${{ github.token }}
+    MISE_AUTO_INSTALL: "0"
+    MISE_HTTP_RETRIES: "12"
+
+jobs:
+    desktop-macos:
+        name: desktop (${{ matrix.os }})
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 40
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [macos-15, macos-latest]
+        steps:
+            - uses: actions/checkout@v7
+            - uses: jdx/mise-action@v5
+              with:
+                  auto_update: true
+                  install: false
+                  cache: true
+                  env: false
+            - run: mise install task aqua:nextest-rs/nextest/cargo-nextest
+            - name: Install what the tests need
+              run: task install:macos-desktop
+            - uses: dtolnay/rust-toolchain@stable
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  cache-on-failure: true
+            - name: Whole takes
+              run: task test:integration:macos
+              env:
+                  SCREENYAP_TEST_KEYBOARD: 1

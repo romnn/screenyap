@@ -77,6 +77,13 @@ tasks:
           scripts/sway-desktop.sh '{{.ITEM}}'
           task test:integration -- --cargo-profile release --no-default-features -E 'binary(takes)'
 
+  test:integration:macos:
+    desc: "record whole takes on this Mac's desktop (CI)"
+    platforms: [darwin]
+    cmds:
+      # The built-in Whisper would download its models.
+      - task test:integration -- --cargo-profile release --no-default-features -E 'binary(takes)'
+
   install:linux-desktop:
     desc: "install what the end-to-end tests need (CI)"
     platforms: [linux]
@@ -85,7 +92,18 @@ tasks:
       - >-
         sudo apt-get install --yes --no-install-recommends xvfb xauth picom
         sway wev xdg-desktop-portal-wlr pipewire-pulse wireplumber pulseaudio-utils ffmpeg
-      # The validator of AREC 1.4
+      - task: install:arec-validate
+
+  install:macos-desktop:
+    desc: "install what the end-to-end tests need (CI)"
+    platforms: [darwin]
+    cmds:
+      - brew install ffmpeg
+      - task: install:arec-validate
+
+  install:arec-validate:
+    desc: "install the validator of AREC 1.4 (CI)"
+    cmds:
       - npm install --global github:arecformat/arec#f0683449d986d696cab67a60b5487cd637261e9d
 
   format:
