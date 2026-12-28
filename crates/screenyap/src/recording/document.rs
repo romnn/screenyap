@@ -4,7 +4,7 @@
 //! take through or the folder is recovered afterwards, so both go through [`publish`].
 
 use std::fs::{File, TryLockError};
-use std::io::Write as _;
+use std::io::{Read, Seek, SeekFrom, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::time::Duration;
@@ -231,6 +231,41 @@ fn last_packet_end(format: &mut dyn FormatReader) -> Duration {
     end
 }
 
+/// Whether an MP4 file, or a movie in the format it is based on, has fragments after its header.
+///
+/// The header then states no length for all of them: on Linux, whose files stay in fragments, none
+/// that symphonia reads, and in a file cut off on macOS that of what came before them.
+fn has_fragments(video: &mut (impl Read + Seek)) -> bool {
+    let mut start = 0;
+    while let Some((name, next)) = part(video, start) {
+        if name == *b"moof" {
+            return true;
+        }
+        start = next;
+    }
+    false
+}
+
+/// The name of the part of the file at `start`, and where the next one starts; `None` for the last
+/// part, and for what a cut or damaged file ends with.
+fn part(video: &mut (impl Read + Seek), start: u64) -> Option<([u8; 4], u64)> {
+    let (mut length, mut name) = ([0; 4], [0; 4]);
+    video.seek(SeekFrom::Start(start)).ok()?;
+    video.read_exact(&mut length).ok()?;
+    video.read_exact(&mut name).ok()?;
+    let length = match u32::from_be_bytes(length) {
+        // The length needs more room, and follows the name.
+        1 => {
+            let mut length = [0; 8];
+            video.read_exact(&mut length).ok()?;
+            u64::from_be_bytes(length)
+        }
+        length => length.into(),
+    };
+    // A length counts the bytes read here; the last part may give none.
+    (length >= 8).then_some((name, start.checked_add(length)?))
+}
+
 /// What the video file says about the take.
 struct VideoFile {
     width: u32,
@@ -240,10 +275,13 @@ struct VideoFile {
 
 /// Reads the video's size and length.
 ///
-/// The length is the container's when it states one, as a finished file does, and otherwise
-/// where the packets that can be read end, for a fragmented file cut off before its end.
+/// The length is the one the file's header states or, when it states none or fragments follow it,
+/// where the packets that can be read end.
 fn probe(video: &Path) -> eyre::Result<VideoFile> {
-    let file = File::open(video).wrap_err_with(|| format!("failed to open {}", video.display()))?;
+    let failed = || format!("failed to read {}", video.display());
+    let mut file = File::open(video).wrap_err_with(failed)?;
+    let in_fragments = has_fragments(&mut file);
+    file.rewind().wrap_err_with(failed)?;
     let stream = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
     let mut hint = Hint::new();
     hint.with_extension("mp4");
@@ -268,17 +306,19 @@ fn probe(video: &Path) -> eyre::Result<VideoFile> {
     let stated = format
         .media_info()
         .time_base
-        // An MP4 states an unknown length as all ones.
+        // An unknown length is all ones, or zero.
         .zip(
             format
                 .media_info()
                 .duration
-                .filter(|duration| duration.get() != u64::MAX),
+                .filter(|duration| ![0, u64::MAX].contains(&duration.get())),
         )
         .and_then(|(base, duration)| base.calc_duration(duration))
-        .map(|time| Duration::from_secs_f64(time.as_secs_f64()))
-        .filter(|duration| !duration.is_zero());
-    let duration = stated.unwrap_or_else(|| last_packet_end(format.as_mut()));
+        .map(|time| Duration::from_secs_f64(time.as_secs_f64()));
+    let duration = match stated {
+        Some(stated) if !in_fragments => stated,
+        _ => last_packet_end(format.as_mut()),
+    };
     Ok(VideoFile {
         width: width.into(),
         height: height.into(),
@@ -289,9 +329,10 @@ fn probe(video: &Path) -> eyre::Result<VideoFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transcribe::audio::Speech;
 
     /// A video cut off inside its last fragment, as a crash leaves one, is as long as the
-    /// packets that can be read reach, since its header states no length.
+    /// packets that can be read reach.
     #[test]
     fn a_video_cut_off_mid_fragment_lasts_as_far_as_it_can_be_read() -> eyre::Result<()> {
         let fixture = std::fs::read(
@@ -300,13 +341,35 @@ mod tests {
         // Byte 20,000 is inside the third and last fragment, which starts at 2 s, and inside its
         // packet shown at 2.583 s, where the whole packets before it end.
         let cut = tempfile::Builder::new().suffix(".mp4").tempfile()?;
-        std::fs::write(cut.path(), fixture.get(..20_000).ok_or_eyre("the fixture is short")?)?;
+        std::fs::write(
+            cut.path(),
+            fixture.get(..20_000).ok_or_eyre("the fixture is short")?,
+        )?;
         let length = probe(cut.path())?.duration;
         // At least the whole fragments, and nothing of the cut-off packet or beyond.
         assert!(
             length >= Duration::from_secs(2) && length <= Duration::from_secs_f64(31.0 / 12.0),
             "the cut-off video is {length:?} long"
         );
+        Ok(())
+    }
+
+    /// The header of this movie, whose `AVAssetWriter` was killed, states 1.097 s, and its packets
+    /// reach 5.014 s.
+    #[test]
+    fn a_movie_cut_off_on_macos_lasts_to_its_last_fragment() -> eyre::Result<()> {
+        let video = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/recording/fixtures/killed-on-macos.mp4");
+        let length = probe(&video)?.duration;
+        assert!(
+            length.abs_diff(Duration::from_millis(5014)) < Duration::from_millis(20),
+            "the cut-off movie is {length:?} long"
+        );
+        let speech: usize = crate::transcribe::audio::decode(&video)?
+            .iter()
+            .map(|speech| speech.samples.len())
+            .sum();
+        assert!(Speech::duration_of(speech) >= Duration::from_secs(5));
         Ok(())
     }
 

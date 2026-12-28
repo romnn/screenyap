@@ -1,4 +1,4 @@
-//! Recording one display with ScreenCaptureKit into an MP4 through `AVAssetWriter`.
+//! Recording one display with ScreenCaptureKit into a movie through `AVAssetWriter`.
 //!
 //! One serial queue owns the stream's samples, the writer and a frame timer.
 //! Each complete screen image is written at its capture time on a millisecond grid, or a
@@ -25,8 +25,8 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AllocAnyThread, DefinedClass as _, define_class, msg_send};
 use objc2_av_foundation::{
     AVAssetWriter, AVAssetWriterInput, AVAssetWriterInputPixelBufferAdaptor, AVAssetWriterStatus,
-    AVFileTypeMPEG4, AVMediaTypeAudio, AVMediaTypeVideo, AVVideoCodecKey, AVVideoCodecTypeH264,
-    AVVideoHeightKey, AVVideoWidthKey,
+    AVFileTypeQuickTimeMovie, AVMediaTypeAudio, AVMediaTypeVideo, AVVideoCodecKey,
+    AVVideoCodecTypeH264, AVVideoHeightKey, AVVideoWidthKey,
 };
 use objc2_avf_audio::{AVFormatIDKey, AVNumberOfChannelsKey, AVSampleRateKey};
 use objc2_core_audio_types::kAudioFormatMPEG4AAC;
@@ -1039,7 +1039,7 @@ impl Writing {
         // SAFETY: AVFoundation sets these constants when it loads and never changes them.
         let names = unsafe {
             (
-                AVFileTypeMPEG4,
+                AVFileTypeQuickTimeMovie,
                 AVMediaTypeVideo,
                 AVMediaTypeAudio,
                 AVVideoCodecKey,
@@ -1052,7 +1052,7 @@ impl Writing {
             )
         };
         let (
-            Some(mpeg4),
+            Some(quicktime),
             Some(video_type),
             Some(audio_type),
             Some(codec_key),
@@ -1067,9 +1067,10 @@ impl Writing {
             eyre::bail!("AVFoundation is missing a constant screenyap needs");
         };
         let url = NSURL::from_file_path(path).ok_or_eyre("the video's path is not a file URL")?;
+        // Writing an MPEG-4 file in fragments, the writer soon fails (ADR 58).
         // SAFETY: the URL names a file, and the type is one AVFoundation defines.
         let writer = unsafe {
-            AVAssetWriter::initWithURL_fileType_error(AVAssetWriter::alloc(), &url, mpeg4)
+            AVAssetWriter::initWithURL_fileType_error(AVAssetWriter::alloc(), &url, quicktime)
         }
         .map_err(|err| eyre::eyre!("failed to create the video: {}", describe(Some(&err))))?;
 
@@ -1311,11 +1312,17 @@ fn request(
 }
 
 /// What an error says, or that there was none.
+///
+/// Its text is often only "The operation could not be completed", so the codes of the error and of
+/// what caused it follow.
 fn describe(error: Option<&NSError>) -> String {
-    error.map_or_else(
-        || "no reason given".to_owned(),
-        |error| error.localizedDescription().to_string(),
-    )
+    let Some(error) = error else {
+        return "no reason given".to_owned();
+    };
+    let code = |error: &NSError| format!("{} {}", error.domain(), error.code());
+    let mut codes = vec![code(error)];
+    codes.extend(error.underlyingErrors().iter().map(|cause| code(&cause)));
+    format!("{} ({})", error.localizedDescription(), codes.join(", "))
 }
 
 define_class!(
