@@ -3,7 +3,7 @@
 ## Unreleased
 
 - **On macOS, a recording no longer ends by itself after a few seconds.** `recording.mp4` is a QuickTime movie there now.
-- **On macOS, `screenyap recover` keeps all of a recording that was cut off.** It took the first second for the whole.
+- **On macOS, `screenyap recover` no longer takes the first second of a recording that was cut off for the whole.**
 - **On KDE Plasma, recordings start.**
 - **The Linux binary also runs on Ubuntu 22.04, Debian 12 and other systems with glibc 2.35 or newer.** It needed glibc 2.39.
 - **Under Wayland, a recording that starts on a busy machine no longer shows only a few pictures a second for its whole length.**

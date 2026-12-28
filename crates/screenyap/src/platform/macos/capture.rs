@@ -1,4 +1,4 @@
-//! Recording one display with ScreenCaptureKit into an MP4 through `AVAssetWriter`.
+//! Recording one display with ScreenCaptureKit into a movie through `AVAssetWriter`.
 //!
 //! One serial queue owns the stream's samples, the writer and a frame timer.
 //! Each complete screen image is written at its capture time on a millisecond grid, or a
@@ -1067,7 +1067,7 @@ impl Writing {
             eyre::bail!("AVFoundation is missing a constant screenyap needs");
         };
         let url = NSURL::from_file_path(path).ok_or_eyre("the video's path is not a file URL")?;
-        // Writing an MPEG-4 file in fragments, the writer fails within seconds.
+        // Writing an MPEG-4 file in fragments, the writer soon fails (ADR 58).
         // SAFETY: the URL names a file, and the type is one AVFoundation defines.
         let writer = unsafe {
             AVAssetWriter::initWithURL_fileType_error(AVAssetWriter::alloc(), &url, quicktime)

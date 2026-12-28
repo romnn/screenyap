@@ -4,7 +4,7 @@
 //! take through or the folder is recovered afterwards, so both go through [`publish`].
 
 use std::fs::{File, TryLockError};
-use std::io::Write as _;
+use std::io::{Read, Seek, SeekFrom, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::time::Duration;
@@ -231,6 +231,41 @@ fn last_packet_end(format: &mut dyn FormatReader) -> Duration {
     end
 }
 
+/// Whether an MP4 file, or a movie in the format it is based on, has fragments after its header.
+///
+/// The header then states no length for all of them: on Linux, whose files stay in fragments, none
+/// that symphonia reads, and in a file cut off on macOS that of what came before them.
+fn has_fragments(video: &mut (impl Read + Seek)) -> std::io::Result<bool> {
+    let mut start = 0;
+    loop {
+        // Each part of the file begins with its length and its name.
+        video.seek(SeekFrom::Start(start))?;
+        let (mut length, mut name) = ([0; 4], [0; 4]);
+        let read = video
+            .read_exact(&mut length)
+            .and_then(|()| video.read_exact(&mut name));
+        match read {
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+            read => read?,
+        }
+        if name == *b"moof" {
+            return Ok(true);
+        }
+        let length = match u32::from_be_bytes(length) {
+            // The last part, which reaches to the end of the file.
+            0 => return Ok(false),
+            // The length needs more room, and follows the name.
+            1 => {
+                let mut length = [0; 8];
+                video.read_exact(&mut length)?;
+                u64::from_be_bytes(length)
+            }
+            length => length.into(),
+        };
+        start = start.saturating_add(length);
+    }
+}
+
 /// What the video file says about the take.
 struct VideoFile {
     width: u32,
@@ -240,10 +275,13 @@ struct VideoFile {
 
 /// Reads the video's size and length.
 ///
-/// The length is where the packets that can be read end, as the one a file states is wrong when the
-/// take was cut off: on Linux it is then unknown, and on macOS that of the first fragment.
+/// The length is the one the file's header states or, when fragments follow the header, where the
+/// packets that can be read end.
 fn probe(video: &Path) -> eyre::Result<VideoFile> {
-    let file = File::open(video).wrap_err_with(|| format!("failed to open {}", video.display()))?;
+    let failed = || format!("failed to read {}", video.display());
+    let mut file = File::open(video).wrap_err_with(failed)?;
+    let in_fragments = has_fragments(&mut file).wrap_err_with(failed)?;
+    file.rewind().wrap_err_with(failed)?;
     let stream = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
     let mut hint = Hint::new();
     hint.with_extension("mp4");
@@ -265,10 +303,20 @@ fn probe(video: &Path) -> eyre::Result<VideoFile> {
             _ => None,
         })
         .ok_or_eyre("the recording has no video track with a size")?;
+    let stated = format
+        .media_info()
+        .time_base
+        .zip(format.media_info().duration)
+        .and_then(|(base, duration)| base.calc_duration(duration))
+        .map(|time| Duration::from_secs_f64(time.as_secs_f64()));
+    let duration = match stated {
+        Some(stated) if !in_fragments => stated,
+        _ => last_packet_end(format.as_mut()),
+    };
     Ok(VideoFile {
         width: width.into(),
         height: height.into(),
-        duration: last_packet_end(format.as_mut()),
+        duration,
     })
 }
 
@@ -300,16 +348,16 @@ mod tests {
         Ok(())
     }
 
-    /// A folder's name gives its take's start, with or without the suffix of a second take.
-    /// `AVAssetWriter` was killed after five seconds, and its file states only the first one.
+    /// A movie whose `AVAssetWriter` was killed after five seconds is that long, though its header
+    /// states the 1.097 s of its first fragment.
     #[test]
-    fn a_video_cut_off_on_a_mac_lasts_to_its_last_fragment() -> eyre::Result<()> {
+    fn a_movie_cut_off_on_macos_lasts_to_its_last_fragment() -> eyre::Result<()> {
         let video = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src/recording/fixtures/killed-on-a-mac.mp4");
+            .join("src/recording/fixtures/killed-on-macos.mp4");
         let length = probe(&video)?.duration;
         assert!(
-            length >= Duration::from_secs(5),
-            "the cut-off video is {length:?} long"
+            length.abs_diff(Duration::from_millis(5014)) < Duration::from_millis(20),
+            "the cut-off movie is {length:?} long"
         );
         let speech: usize = crate::transcribe::audio::decode(&video)?
             .iter()
@@ -319,6 +367,7 @@ mod tests {
         Ok(())
     }
 
+    /// A folder's name gives its take's start, with or without the suffix of a second take.
     #[test]
     fn the_take_started_at_the_time_its_folder_is_named_after() -> eyre::Result<()> {
         let parent = std::env::temp_dir().join(format!("screenyap-started-{}", std::process::id()));
