@@ -92,7 +92,7 @@ impl Desktop {
         clippy::unused_self,
         reason = "other desktops ask"
     )]
-    pub fn share_monitor(&self) -> eyre::Result<()> {
+    pub fn share_monitor(&self, _app: &mut Log) -> eyre::Result<()> {
         Ok(())
     }
 

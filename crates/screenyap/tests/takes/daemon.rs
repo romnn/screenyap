@@ -14,7 +14,7 @@ use indoc::formatdoc;
 pub const SPOKEN: &str = "this button is too small";
 
 /// Long enough for a loaded machine, since nothing here should ever take it.
-const PATIENCE: Duration = Duration::from_secs(30);
+pub const PATIENCE: Duration = Duration::from_secs(30);
 
 /// What a program writes, line by line, which goes to the test's own output too.
 pub struct Log {

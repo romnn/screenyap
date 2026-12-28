@@ -5,8 +5,9 @@ use std::time::{Duration, Instant};
 use color_eyre::eyre;
 use indoc::formatdoc;
 
+use super::super::daemon::{Log, PATIENCE};
 use super::super::{Point, Size, at};
-use super::Compositor;
+use super::{Compositor, ENTERED, LEFT};
 
 pub struct Shell {
     runtime: tokio::runtime::Runtime,
@@ -20,6 +21,7 @@ impl Shell {
             bus: runtime.block_on(zbus::Connection::session())?,
             runtime,
         };
+        // The first move of a new mouse loses one of its coordinates.
         shell.eval(
             "const {InputDeviceType, get_default_backend} = imports.gi.Clutter;
             global.testMouse ??= get_default_backend().get_default_seat()
@@ -27,7 +29,38 @@ impl Shell {
             Main.overview.hide();
             null",
         )?;
+        shell.move_to(at(0.0, 0.0))?;
         Ok(shell)
+    }
+
+    /// Where the button is that shares the monitor, once the portal's dialog is open.
+    fn share_button(&self) -> eyre::Result<Point> {
+        let button = self.wait_for(
+            "const dialog = global.display.list_all_windows()
+                .find(window => window.get_wm_class() === 'xdg-desktop-portal-gnome');
+            const {x, y, width} = dialog?.get_frame_rect() ?? {};
+            width ? {
+                x: (x + width - 46) / global.stage.width,
+                y: (y + 23) / global.stage.height,
+            } : null",
+        )?;
+        Ok(serde_json::from_str(&button)?)
+    }
+
+    /// Runs `script` until it finds something.
+    fn wait_for(&self, script: &str) -> eyre::Result<String> {
+        let asked = Instant::now();
+        loop {
+            let found = self.eval(script)?;
+            if found != "null" {
+                return Ok(found);
+            }
+            assert!(
+                asked.elapsed() < PATIENCE,
+                "GNOME Shell never finds {script}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     /// Runs `script` in GNOME Shell, and returns its last value as JSON.
@@ -66,14 +99,7 @@ impl Compositor for Shell {
 
     /// The window keeps no focus, since the window key would record it instead of an area.
     fn fill_monitor(&self) -> eyre::Result<()> {
-        let opened = Instant::now();
-        while self.eval("global.display.list_all_windows().length")? == "0" {
-            assert!(
-                opened.elapsed() < Duration::from_secs(30),
-                "the app has no window"
-            );
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        self.wait_for("global.display.list_all_windows().length || null")?;
         self.eval(
             "global.display.list_all_windows().forEach(window => window.make_fullscreen());
             global.display.unset_input_focus(global.get_current_time());
@@ -82,16 +108,21 @@ impl Compositor for Shell {
         Ok(())
     }
 
-    fn share_monitor(&self) -> eyre::Result<()> {
-        std::thread::sleep(Duration::from_secs(4));
-        eprintln!("{}", self.eval("global.get_window_actors().map(a => a.meta_window).map(w => [w.get_title(), w.get_wm_class(), w.get_frame_rect().x, w.get_frame_rect().y, w.get_frame_rect().width, w.get_frame_rect().height])")?);
-        let _ = at(0.0, 0.0);
-        eyre::bail!("todo")
+    /// Presses the button in the dialog's top right corner, since the only monitor is chosen already.
+    fn share_monitor(&self, app: &mut Log) -> eyre::Result<()> {
+        // Until the dialog shows, a press there would be the app's.
+        self.move_to(self.share_button()?)?;
+        app.wait_for(LEFT)?;
+        self.move_to(self.share_button()?)?;
+        self.button(true)?;
+        self.button(false)?;
+        app.wait_for(ENTERED)?;
+        Ok(())
     }
 
     fn monitor(&self) -> eyre::Result<Size> {
         let size = self.eval(
-            "const {width, height, geometry_scale} = Main.layoutManager.primaryMonitor;
+            "const {width, height} = Main.layoutManager.primaryMonitor;
             [width, height]",
         )?;
         let (width, height) = serde_json::from_str(&size)?;

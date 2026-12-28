@@ -54,8 +54,8 @@ impl User {
     }
 
     /// Waits until a recording has started, with the monitor shared if the desktop asks.
-    pub fn see_it_start(&self, daemon: &mut Daemon) -> eyre::Result<()> {
-        self.desktop.share_monitor()?;
+    pub fn see_it_start(&mut self, daemon: &mut Daemon) -> eyre::Result<()> {
+        self.desktop.share_monitor(&mut self.app.log)?;
         daemon.log.wait_for("recording started")?;
         Ok(())
     }

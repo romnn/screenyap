@@ -21,6 +21,7 @@ pub const READY: &str = ENTERED;
 pub const PRESSED: &str = "(left), state: 1 (pressed)";
 pub const RELEASED: &str = "(left), state: 0 (released)";
 const ENTERED: &str = "wl_pointer] enter:";
+const LEFT: &str = "wl_pointer] leave:";
 
 /// Whether a document lists the clicks that reached the apps, which nobody can tell under Wayland.
 pub const LISTS_CLICKS: bool = false;
@@ -34,8 +35,9 @@ trait Compositor {
     /// Lets the app's window fill the monitor.
     fn fill_monitor(&self) -> eyre::Result<()>;
 
-    /// Answers the portal's question which monitor to share, if there is one.
-    fn share_monitor(&self) -> eyre::Result<()>;
+    /// Answers the portal's question which monitor to share, if there is one, and waits until the
+    /// app has the mouse again.
+    fn share_monitor(&self, app: &mut Log) -> eyre::Result<()>;
 
     /// The monitor's width and height in pixels, as the user sees it.
     fn monitor(&self) -> eyre::Result<Size>;
@@ -85,8 +87,8 @@ impl Desktop {
         self.compositor.fill_monitor()
     }
 
-    pub fn share_monitor(&self) -> eyre::Result<()> {
-        self.compositor.share_monitor()
+    pub fn share_monitor(&self, app: &mut Log) -> eyre::Result<()> {
+        self.compositor.share_monitor(app)
     }
 
     pub fn monitor(&self) -> eyre::Result<Size> {

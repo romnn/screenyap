@@ -12,6 +12,7 @@ use smithay_client_toolkit::reexports::client::{
 use smithay_client_toolkit::reexports::protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1;
 use smithay_client_toolkit::reexports::protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
 
+use super::super::daemon::Log;
 use super::super::{Point, Size};
 use super::Compositor;
 
@@ -72,7 +73,7 @@ impl Compositor for Sway {
     }
 
     /// Does nothing: the portal shares the only monitor without asking.
-    fn share_monitor(&self) -> eyre::Result<()> {
+    fn share_monitor(&self, _app: &mut Log) -> eyre::Result<()> {
         Ok(())
     }
 
