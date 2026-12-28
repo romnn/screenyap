@@ -20,8 +20,13 @@ finish() {
 	status=$?
 	set +e
 	[ $status = 0 ] || tail -n 30 "$logs"/*
-	# At once, since a GNOME Shell that hangs answers nothing else.
-	jobs -p | xargs kill -KILL
+	jobs -p | xargs kill
+	# A GNOME Shell that hangs does not end by itself.
+	for _ in $(seq 50); do
+		[ -n "$(jobs -pr)" ] || break
+		sleep 0.1
+	done
+	jobs -pr | xargs --no-run-if-empty kill -KILL
 	wait
 	exit $status
 }
@@ -58,9 +63,11 @@ start_sway() {
 
 # Prints what some JavaScript is in GNOME Shell, once that is a text.
 ask_gnome() {
+	local reply text="^\(true, '\"(.+)\"'\)$"
 	for _ in $(seq 300); do
-		if [[ $(gdbus call --timeout 3 --session --dest org.gnome.Shell \
-			--object-path /org/gnome/Shell --method org.gnome.Shell.Eval "$1" 2>&1) =~ \"(.+)\" ]]; then
+		if reply=$(gdbus call --timeout 3 --session --dest org.gnome.Shell \
+			--object-path /org/gnome/Shell --method org.gnome.Shell.Eval "$1" 2>/dev/null) &&
+			[[ $reply =~ $text ]]; then
 			echo "${BASH_REMATCH[1]}"
 			return
 		fi
