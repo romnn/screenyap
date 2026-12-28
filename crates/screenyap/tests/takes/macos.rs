@@ -1,0 +1,113 @@
+//! The keyboard and the mouse on macOS, and an app to click in.
+
+use std::process::Command;
+
+use color_eyre::eyre::{self, OptionExt as _};
+use objc2_core_foundation::CGPoint;
+use objc2_core_graphics::{
+    CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode, CGEvent, CGEventFlags,
+    CGEventTapLocation, CGEventType, CGMainDisplayID, CGMouseButton,
+};
+
+use super::user::Key;
+use super::{Point, Size, at};
+
+/// What the app writes once its window shows, and for each press of a button and its release.
+pub const READY: &str = "shown";
+pub const PRESSED: &str = "pressed";
+pub const RELEASED: &str = "released";
+
+/// What the app writes once it has the mouse again after a drawing: nothing, as screenyap leaves the
+/// mouse to the apps when it reads the chord's release, which comes before the next event.
+pub const GIVEN_BACK: Option<&str> = None;
+
+/// Whether a document lists the clicks that reached the apps.
+pub const LISTS_CLICKS: bool = true;
+
+pub struct Input {
+    /// The modifiers held down, which every event says.
+    held: CGEventFlags,
+    /// Where the mouse is, and whether its button is down.
+    at: Point,
+    pressed: bool,
+}
+
+impl Input {
+    #[expect(clippy::unnecessary_wraps, reason = "connecting can fail elsewhere")]
+    pub fn connect() -> eyre::Result<Self> {
+        Ok(Self {
+            held: CGEventFlags::empty(),
+            at: at(0.0, 0.0),
+            pressed: false,
+        })
+    }
+
+    pub fn key(&mut self, key: Key, down: bool) -> eyre::Result<()> {
+        // A keyboard's own events also say which side a modifier is on, in the lowest bits.
+        let (code, flags) = match key {
+            Key::Alt => (0x3A, CGEventFlags::MaskAlternate.0 | 0x20),
+            Key::Ctrl => (0x3B, CGEventFlags::MaskControl.0 | 0x01),
+            Key::Shift => (0x38, CGEventFlags::MaskShift.0 | 0x02),
+            Key::Super => (0x37, CGEventFlags::MaskCommand.0 | 0x08),
+            Key::W => (0x0D, 0),
+        };
+        self.held = CGEventFlags(if down {
+            self.held.0 | flags
+        } else {
+            self.held.0 & !flags
+        });
+        let event = CGEvent::new_keyboard_event(None, code, down).ok_or_eyre("no key event")?;
+        self.post(&event);
+        Ok(())
+    }
+
+    pub fn move_to(&mut self, at: Point) -> eyre::Result<()> {
+        self.at = at;
+        self.mouse(if self.pressed {
+            CGEventType::LeftMouseDragged
+        } else {
+            CGEventType::MouseMoved
+        })
+    }
+
+    pub fn button(&mut self, down: bool) -> eyre::Result<()> {
+        self.pressed = down;
+        self.mouse(if down {
+            CGEventType::LeftMouseDown
+        } else {
+            CGEventType::LeftMouseUp
+        })
+    }
+
+    fn mouse(&self, kind: CGEventType) -> eyre::Result<()> {
+        let screen = CGDisplayBounds(CGMainDisplayID()).size;
+        let place = CGPoint::new(self.at.x * screen.width, self.at.y * screen.height);
+        let event = CGEvent::new_mouse_event(None, kind, place, CGMouseButton::Left)
+            .ok_or_eyre("no mouse event")?;
+        self.post(&event);
+        Ok(())
+    }
+
+    fn post(&self, event: &CGEvent) {
+        CGEvent::set_flags(Some(event), self.held);
+        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(event));
+    }
+}
+
+pub fn app() -> Command {
+    let mut app = Command::new("swift");
+    app.arg(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/takes/window.swift"
+    ));
+    app
+}
+
+/// The monitor's width and height in pixels.
+pub fn monitor() -> eyre::Result<Size> {
+    let mode = CGDisplayCopyDisplayMode(CGMainDisplayID()).ok_or_eyre("the display has no mode")?;
+    Ok(Size {
+        width: CGDisplayMode::pixel_width(Some(&mode)).try_into()?,
+        height: CGDisplayMode::pixel_height(Some(&mode)).try_into()?,
+    })
+}

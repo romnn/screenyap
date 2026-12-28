@@ -1,17 +1,27 @@
 //! Records whole takes with the real binary, as a user does: with a keyboard, a mouse and a look
 //! at the folder afterwards.
 //!
-//! They run in a desktop of their own, such as the one `scripts/sway-desktop.sh` starts, and need
-//! `ffmpeg` and `arec-validate` there.
-#![cfg(target_os = "linux")]
+//! They run in the desktop that `scripts/sway-desktop.sh` starts, or on macOS, and need `ffmpeg` and
+//! `arec-validate` there.
 
 mod daemon;
-mod sway;
 mod take;
+mod user;
+
+cfg_select! {
+    target_os = "linux" => {
+        mod sway;
+        use sway as platform;
+    }
+    target_os = "macos" => {
+        mod macos;
+        use macos as platform;
+    }
+}
 
 /// A place as fractions of the monitor, or of what is recorded, from the top left corner as the
 /// user sees it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Deserialize)]
 struct Point {
     x: f64,
     y: f64,
@@ -29,14 +39,14 @@ struct Size {
 }
 
 mod integration_tests {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use color_eyre::eyre;
 
     use super::daemon::Daemon;
-    use super::sway::{Key, User};
-    use super::take::{Drawn, Take};
-    use super::{Point, Size, at};
+    use super::take::{Drawn, Take, holds_until_cut_off};
+    use super::user::{Key, User};
+    use super::{Point, Size, at, platform};
 
     /// Where the drawings are, from one corner to the opposite one.
     ///
@@ -44,6 +54,8 @@ mod integration_tests {
     const PEN: [Point; 2] = [at(0.2, 0.3), at(0.5, 0.4)];
     const RECTANGLES: [[Point; 2]; 2] =
         [[at(0.6, 0.55), at(0.8, 0.75)], [at(0.2, 0.6), at(0.4, 0.8)]];
+
+    const CLICK: Point = at(0.5, 0.1);
 
     /// How long the user waits after the last drawing, so that a slow desktop has shown it.
     const PAUSE: Duration = Duration::from_secs(1);
@@ -62,14 +74,39 @@ mod integration_tests {
             // Shift goes first, so the chord is never the pen's.
             user.draw(&mut daemon, &[Key::Shift, Key::Ctrl], rectangle)?;
         }
-        user.click(at(0.5, 0.1))?;
+        user.click(CLICK)?;
         std::thread::sleep(PAUSE);
 
         user.double_tap(Key::Alt)?;
         let take = Take::open(daemon.delivered()?)?;
         assert_eq!(user.clicks_in_the_app(), 1);
         let [first, second] = RECTANGLES.map(Drawn::Rectangle);
-        take.shows(User::monitor()?, &[Drawn::Pen(PEN), first, second])
+        take.shows(platform::monitor()?, &[Drawn::Pen(PEN), first, second])?;
+        let listed: &[Point] = if platform::LISTS_CLICKS {
+            &[CLICK]
+        } else {
+            &[]
+        };
+        take.lists_clicks(listed);
+        Ok(())
+    }
+
+    #[test]
+    fn a_recording_cut_off_in_the_middle_keeps_what_was_recorded() -> eyre::Result<()> {
+        /// What may be missing at the end: a fragment, and on Linux the 3 s that wait for the
+        /// microphone (ADR 38).
+        const LOST: Duration = Duration::from_secs(5);
+
+        let mut user = User::sit_down()?;
+        let mut daemon = Daemon::start()?;
+        user.double_tap(Key::Alt)?;
+        daemon.log.wait_for("recording started")?;
+        let started = Instant::now();
+        user.draw(&mut daemon, &[Key::Ctrl], PEN)?;
+        std::thread::sleep(LOST + PAUSE);
+        let recorded = started.elapsed();
+        let folder = daemon.killed_and_recovered()?;
+        holds_until_cut_off(&folder, recorded.saturating_sub(LOST), &Drawn::Pen(PEN))
     }
 
     #[test]
@@ -96,7 +133,9 @@ mod integration_tests {
 
         user.press_together(&RECORD_WINDOW)?;
         let take = Take::open(daemon.delivered()?)?;
-        let Size { width, height } = User::monitor()?;
+        assert_eq!(user.clicks_in_the_app(), 0);
+        take.lists_clicks(&[]);
+        let Size { width, height } = platform::monitor()?;
         let half = Size {
             width: width / 2,
             height: height / 2,
