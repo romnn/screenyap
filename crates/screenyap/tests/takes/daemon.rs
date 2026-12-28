@@ -106,6 +106,25 @@ impl Daemon {
         Ok(daemon)
     }
 
+    /// Kills screenyap in the middle of a take, and returns the take's folder once `screenyap
+    /// recover` has finished it.
+    pub fn killed_and_recovered(&mut self) -> eyre::Result<PathBuf> {
+        self.process.kill()?;
+        self.process.wait()?;
+        let folder = std::fs::read_dir(self.home.path().join("recordings"))?
+            .next()
+            .ok_or_eyre("the take has no folder")??
+            .path();
+        let recovered = Command::new(env!("CARGO_BIN_EXE_screenyap"))
+            .arg("--config")
+            .arg(self.home.path().join("config.toml"))
+            .arg("recover")
+            .arg(&folder)
+            .status()?;
+        assert!(recovered.success(), "screenyap recover failed: {recovered}");
+        Ok(folder)
+    }
+
     /// The folder of the take that was just stopped, once it is finished.
     pub fn delivered(&mut self) -> eyre::Result<PathBuf> {
         let recordings = self.home.path().join("recordings").display().to_string();

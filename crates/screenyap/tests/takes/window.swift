@@ -1,4 +1,5 @@
-// A window that covers the screen with light and dark squares, and writes what the mouse does to it.
+// An app in front of all others whose window covers the screen with light and dark squares, and
+// which writes what the mouse does to it.
 import AppKit
 
 setvbuf(stdout, nil, _IOLBF, 0)
@@ -13,7 +14,6 @@ final class Squares: NSView {
                 NSRect(x: Double(column) * side, y: Double(row) * side, width: side, height: side).fill()
             }
         }
-        print("shown")
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -22,10 +22,17 @@ final class Squares: NSView {
 }
 
 let app = NSApplication.shared
-// Without focus, as the window key then asks for an area.
-app.setActivationPolicy(.accessory)
+app.setActivationPolicy(.regular)
 let window = NSWindow(
     contentRect: NSScreen.main!.frame, styleMask: .borderless, backing: .buffered, defer: false)
 window.contentView = Squares()
 window.orderFrontRegardless()
+
+// The app in front has no focused window, since a window without a title takes no focus, so
+// screenyap's window key asks for an area.
+NotificationCenter.default.addObserver(
+    forName: NSApplication.didBecomeActiveNotification, object: nil, queue: nil
+) { _ in print("shown") }
+app.hideOtherApplications(nil)
+app.activate(ignoringOtherApps: true)
 app.run()

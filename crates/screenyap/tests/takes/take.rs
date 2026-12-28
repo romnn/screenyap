@@ -1,7 +1,8 @@
 //! What a finished recording folder holds, checked without any of screenyap's own code.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
 
@@ -79,11 +80,7 @@ impl Take {
     /// Opens a folder whose document has to be valid and complete, and whose video has to decode
     /// to its end.
     pub fn open(folder: PathBuf) -> eyre::Result<Self> {
-        let document = folder.join("recording.arec");
-        run(Command::new("arec-validate").arg("--strict").arg(&document))?;
-        let document = std::fs::read_to_string(document)?;
-        assert!(document.contains("- Status: Complete\n"), "{document}");
-        assert!(document.contains(SPOKEN), "{document}");
+        let document = document(&folder, "Complete")?;
         let (_, moments) = document
             .split_once("```json\n")
             .ok_or_eyre("the document lists no moments")?;
@@ -203,6 +200,45 @@ impl Take {
         Frame::read(ffmpeg().arg("-i").arg(self.folder.join(name)))
             .wrap_err_with(|| format!("{name} is no picture"))
     }
+}
+
+/// The folder of a take that was cut off has a valid document and a video of at least `length`,
+/// which shows the drawing at its end.
+pub fn holds_until_cut_off(folder: PathBuf, length: Duration, drawn: &Drawn) -> eyre::Result<()> {
+    let document = document(&folder, "Partial")?;
+    let (_, stated) = document
+        .split_once("- Duration: ")
+        .ok_or_eyre("the document states no length")?;
+    let (stated, _) = stated.split_once(" ms").ok_or_eyre("no milliseconds")?;
+    let stated = stated.parse()?;
+    assert!(
+        Duration::from_millis(stated) >= length,
+        "{stated} ms are left of at least {length:?}"
+    );
+    let take = Take {
+        folder,
+        drawings: Vec::new(),
+        clicks: Vec::new(),
+    };
+    let end = take.video_at(stated - 100)?;
+    let (inked, _) = drawn.points();
+    for point in inked {
+        assert!(end.has_ink(point), "no ink at {point:?} at the end");
+    }
+    Ok(())
+}
+
+/// The folder's document, which has to be valid, have this status and hold what was said.
+fn document(folder: &Path, status: &str) -> eyre::Result<String> {
+    let document = folder.join("recording.arec");
+    run(Command::new("arec-validate").arg("--strict").arg(&document))?;
+    let document = std::fs::read_to_string(document)?;
+    assert!(
+        document.contains(&format!("- Status: {status}\n")),
+        "{document}"
+    );
+    assert!(document.contains(SPOKEN), "{document}");
+    Ok(document)
 }
 
 /// A picture, with three bytes for each pixel.
