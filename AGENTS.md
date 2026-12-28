@@ -26,7 +26,7 @@ Everything runs through [Task](https://taskfile.dev) (`taskfile.yaml`); run a `t
 | `task check` | type-check the host target |
 | `task test` | unit tests (nextest, `default` profile) |
 | `task test:integration` | end-to-end tests that record a real desktop session |
-| `task test:integration:sway` | end-to-end tests of the Wayland overlay in a headless Sway |
+| `task test:integration:sway` | end-to-end tests that record whole takes in a headless Sway |
 | `task lint:fc` | the lint gate: clippy on Linux and macOS targets, then ast-grep |
 | `task format` | `cargo fmt --all` |
 | `task typos` | spellcheck |
