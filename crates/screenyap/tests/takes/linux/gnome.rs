@@ -1,4 +1,8 @@
-//! The mouse in GNOME Shell, through the JavaScript that `--unsafe-mode` lets it run.
+//! The mouse in GNOME Shell, and who gets its presses, through the JavaScript that `--unsafe-mode`
+//! lets it run.
+//!
+//! GNOME Shell alone decides who gets a press, and runs a script between two events, so what a
+//! script finds is so when it answers.
 
 use std::time::{Duration, Instant};
 
@@ -6,13 +10,37 @@ use color_eyre::eyre;
 use indoc::{formatdoc, indoc};
 use tokio::runtime::Runtime;
 
-use super::super::daemon::{Log, PATIENCE};
-use super::super::{Point, Size, at};
-use super::Compositor;
+use super::super::daemon::PATIENCE;
+use super::super::user::Holder;
+use super::super::{Point, Size};
 
 /// The windows of the app and of the portal's dialog, by their class.
 const APP: &str = "wev";
 const DIALOG: &str = "xdg-desktop-portal-gnome";
+
+/// Finds who gets the next press: `pressed` is its window, if it is one, and `overlay` whether it
+/// is screenyap's overlay.
+///
+/// An actor that has grabbed the mouse gets the press wherever the pointer is.
+/// Otherwise the actor under the pointer gets it, but only once GNOME Shell has found it there,
+/// which it does for a new actor only when the mouse moves or the windows change.
+/// screenyap draws in an actor of its extension, which is the only one to grab the mouse while the
+/// overview is closed, and lets an area be dragged out on the only window without a class.
+///
+/// An actor that keeps its grab but takes no presses loses them for everybody until GNOME Shell
+/// frees the grab, some seconds later, so that is an error at once and nothing to wait out.
+const HOLDER: &str = indoc! {"
+    const grab = global.stage.get_grab_actor();
+    if (grab && !grab.reactive)
+        throw new Error('an actor that takes no presses keeps the mouse');
+    const under = global.stage.get_actor_at_pos(
+        imports.gi.Clutter.PickMode.REACTIVE, ...global.get_pointer().slice(0, 2));
+    let actor = grab ?? (under?.has_pointer ? under : null);
+    while (actor && !actor.meta_window)
+        actor = actor.get_parent();
+    const pressed = actor?.meta_window;
+    const overlay = Boolean(grab) || pressed?.get_wm_class() === null;
+"};
 
 pub struct Shell {
     runtime: Runtime,
@@ -36,45 +64,119 @@ impl Shell {
                 .create_virtual_device(InputDeviceType.POINTER_DEVICE);
             null
         "})?;
-        // The first move of a new mouse loses one of its coordinates.
-        shell.move_to(at(0.9, 0.9))?;
         Ok(shell)
     }
 
-    /// The class of the window that would get the next press, if a window would.
-    fn next_press(&self) -> eyre::Result<Option<String>> {
-        let class = self.eval(indoc! {"
-            const [x, y] = global.get_pointer();
-            let actor = global.stage.get_actor_at_pos(imports.gi.Clutter.PickMode.REACTIVE, x, y);
-            while (actor && !actor.meta_window)
-                actor = actor.get_parent();
-            actor?.meta_window.get_wm_class() ?? null
+    pub fn move_to(&self, Point { x, y }: Point) -> eyre::Result<()> {
+        self.eval(&formatdoc! {"
+            global.testMouse.notify_absolute_motion(
+                global.get_current_time() * 1000, {x} * global.stage.width, {y} * global.stage.height);
+            null
         "})?;
-        Ok(serde_json::from_str(&class)?)
+        Ok(())
     }
 
-    fn wait_for_press_on(&self, class: &str) -> eyre::Result<()> {
-        wait_until(|| Ok(self.next_press()?.as_deref() == Some(class)))
+    pub fn button(&self, down: bool) -> eyre::Result<()> {
+        let state = u8::from(down);
+        self.eval(&format!(
+            "global.testMouse.notify_button(global.get_current_time() * 1000, 1, {state}); null"
+        ))?;
+        Ok(())
     }
 
-    /// Moves the mouse to the button that shares the monitor, if the portal's dialog is open.
-    fn point_at_share_button(&self) -> eyre::Result<()> {
-        /// The button's middle, from the dialog's right and top edge.
-        const INSET: (u32, u32) = (46, 23);
-        let (right, top) = INSET;
-        let button = self.eval(&formatdoc! {"
-            const dialog = global.display.list_all_windows()
-                .find(window => window.get_wm_class() === '{DIALOG}');
-            const frame = dialog?.get_frame_rect();
-            frame ? {{
-                x: (frame.x + frame.width - {right}) / global.stage.width,
-                y: (frame.y + {top}) / global.stage.height,
-            }} : null
+    /// The monitor's width and height in pixels.
+    pub fn monitor(&self) -> eyre::Result<Size> {
+        let size = self.eval(indoc! {"
+            const {width, height} = Main.layoutManager.primaryMonitor;
+            ({width, height})
         "})?;
-        match serde_json::from_str(&button)? {
-            Some(button) => self.move_to(button),
-            None => Ok(()),
+        Ok(serde_json::from_str(&size)?)
+    }
+
+    /// Waits until the window of the app, the process `pid`, fills the monitor and has the mouse,
+    /// and no window has the focus.
+    ///
+    /// The app of an earlier test has the same class, and its window may not be gone yet.
+    /// GNOME starts with its overview, which has the mouse, and gives a new window the focus.
+    /// The window key would record a window that has the focus, instead of asking for an area.
+    pub fn wait_for_app(&self, pid: u32) -> eyre::Result<()> {
+        // All of it is so at once before anything is pressed, and whatever is not so yet is asked
+        // for again, also the first move of a new mouse, which loses one of its coordinates.
+        self.wait_until(
+            "the app fills the monitor and has the mouse, and no window the focus",
+            &formatdoc! {"
+                {HOLDER}
+                const app = global.display.list_all_windows().find(window => window.get_pid() === {pid});
+                const middle = {{x: Math.floor(global.stage.width / 2), y: Math.floor(global.stage.height / 2)}};
+                const [x, y] = global.get_pointer();
+                const ready = app !== undefined && pressed === app && app.is_fullscreen()
+                    && !Main.overview.visible && !global.display.focus_window
+                    && x === middle.x && y === middle.y;
+                if (!ready) {{
+                    const now = global.get_current_time();
+                    Main.overview.hide();
+                    app?.make_fullscreen();
+                    global.display.unset_input_focus(now);
+                    global.testMouse.notify_absolute_motion(now * 1000, middle.x, middle.y);
+                }}
+                ready
+            "},
+        )
+    }
+
+    /// Shares the monitor in the dialog that the portal opens before a recording, where the only
+    /// monitor is chosen already, and waits until the dialog has left the mouse to the app.
+    pub fn share_monitor(&self) -> eyre::Result<()> {
+        /// The middle of the button that shares, from the dialog's right and top edge.
+        const FROM_RIGHT: u32 = 46;
+        const FROM_TOP: u32 = 23;
+        self.wait_until(
+            "the portal's dialog gets a press on its button",
+            &formatdoc! {"
+                {HOLDER}
+                const dialog = global.display.list_all_windows()
+                    .find(window => window.get_wm_class() === '{DIALOG}');
+                const frame = dialog?.get_frame_rect();
+                const button = frame && {{x: frame.x + frame.width - {FROM_RIGHT}, y: frame.y + {FROM_TOP}}};
+                const [x, y] = global.get_pointer();
+                const ready = dialog !== undefined && pressed === dialog
+                    && x === button.x && y === button.y;
+                if (dialog && !ready)
+                    global.testMouse.notify_absolute_motion(
+                        global.get_current_time() * 1000, button.x, button.y);
+                ready
+            "},
+        )?;
+        self.button(true)?;
+        self.button(false)?;
+        self.wait_for_mouse(Holder::App)
+    }
+
+    /// Waits until GNOME Shell gives the next press to `holder`.
+    pub fn wait_for_mouse(&self, holder: Holder) -> eyre::Result<()> {
+        match holder {
+            Holder::App => self.wait_until(
+                "the app gets the next press",
+                &format!("{HOLDER}pressed?.get_wm_class() === '{APP}'"),
+            ),
+            Holder::Overlay => self.wait_until(
+                "screenyap's overlay gets the next press",
+                &format!("{HOLDER}overlay"),
+            ),
         }
+    }
+
+    /// Asks GNOME Shell again and again until `script` is true, which `waiting_for` puts in words.
+    fn wait_until(&self, waiting_for: &str, script: &str) -> eyre::Result<()> {
+        let asked = Instant::now();
+        while self.eval(script)? != "true" {
+            assert!(
+                asked.elapsed() < PATIENCE,
+                "GNOME Shell never said that {waiting_for}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
     }
 
     /// Runs `script` in GNOME Shell, and returns its last value as JSON.
@@ -88,87 +190,7 @@ impl Shell {
             &script,
         ))?;
         let (ran, value): (bool, String) = reply.body().deserialize()?;
-        assert!(ran, "GNOME Shell failed to run {script}: {value}");
+        assert!(ran, "GNOME Shell says {value}, to {script}");
         Ok(value)
     }
-}
-
-impl Compositor for Shell {
-    fn move_to(&self, Point { x, y }: Point) -> eyre::Result<()> {
-        self.eval(&formatdoc! {"
-            global.testMouse.notify_absolute_motion(
-                global.get_current_time() * 1000, {x} * global.stage.width, {y} * global.stage.height);
-            null
-        "})?;
-        Ok(())
-    }
-
-    fn button(&self, down: bool) -> eyre::Result<()> {
-        let state = u8::from(down);
-        self.eval(&format!(
-            "global.testMouse.notify_button(global.get_current_time() * 1000, 1, {state}); null"
-        ))?;
-        Ok(())
-    }
-
-    fn monitor(&self) -> eyre::Result<Size> {
-        let size = self.eval(indoc! {"
-            const {width, height} = Main.layoutManager.primaryMonitor;
-            ({width, height})
-        "})?;
-        Ok(serde_json::from_str(&size)?)
-    }
-
-    fn wait_for_app(&self, app: &mut Log) -> eyre::Result<()> {
-        // From here on, the window of an app that was closed before is gone.
-        app.wait_for("xdg_surface] configure")?;
-        let window = formatdoc! {"
-            global.get_window_actors()
-                .find(actor => actor.mapped && actor.meta_window.get_wm_class() === '{APP}')
-                ?.meta_window
-        "};
-        // GNOME starts with its overview, which has the mouse and closes with an animation.
-        wait_until(|| {
-            self.eval("Main.overview.hide(); null")?;
-            self.eval(&format!("{window}?.make_fullscreen(); null"))?;
-            let ready = format!("({window}?.is_fullscreen() ?? false) && !Main.overview.visible");
-            Ok(self.eval(&ready)? == "true")
-        })?;
-        // The window key would record a window that has the focus, instead of asking for an area.
-        self.eval("global.display.unset_input_focus(global.get_current_time()); null")?;
-        self.move_to(at(0.5, 0.5))?;
-        self.wait_for_press_on(APP)
-    }
-
-    /// Shares the monitor in the portal's dialog, where the only one is chosen already.
-    fn wait_for_recording(&self, daemon: &mut Log) -> eyre::Result<()> {
-        wait_until(|| {
-            self.point_at_share_button()?;
-            Ok(self.next_press()?.as_deref() == Some(DIALOG))
-        })?;
-        self.button(true)?;
-        self.button(false)?;
-        self.wait_for_press_on(APP)?;
-        daemon.wait_for("recording started")?;
-        Ok(())
-    }
-
-    fn wait_for_overlay(&self, _daemon: &mut Log) -> eyre::Result<()> {
-        wait_until(|| Ok(self.next_press()?.as_deref() != Some(APP)))
-    }
-
-    fn wait_for_drawing(&self, daemon: &mut Log, _app: &mut Log) -> eyre::Result<()> {
-        daemon.wait_for("drawing finished")?;
-        self.wait_for_press_on(APP)
-    }
-}
-
-/// Asks again and again until something is so.
-fn wait_until(is_so: impl Fn() -> eyre::Result<bool>) -> eyre::Result<()> {
-    let asked = Instant::now();
-    while !is_so()? {
-        assert!(asked.elapsed() < PATIENCE, "GNOME Shell never got there");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    Ok(())
 }

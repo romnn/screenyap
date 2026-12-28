@@ -10,7 +10,7 @@ use objc2_core_graphics::{
 };
 
 use super::daemon::Log;
-use super::user::Key;
+use super::user::{App, Holder, Key};
 use super::{Point, Size, at};
 
 /// What the app writes for each press of a button and its release.
@@ -39,29 +39,30 @@ impl Desktop {
     }
 
     /// Waits until the app is in front and has the mouse.
-    pub fn wait_for_app(&mut self, app: &mut Log) -> eyre::Result<()> {
-        app.wait_for("shown")?;
+    pub fn wait_for_app(&mut self, app: &mut App) -> eyre::Result<()> {
+        app.log.wait_for("shown")?;
         self.move_to(at(0.5, 0.5))
     }
 
+    /// Waits until a recording has started, before which macOS asks nothing here.
     #[expect(clippy::unused_self, reason = "other desktops ask before")]
     pub fn wait_for_recording(&self, daemon: &mut Log) -> eyre::Result<()> {
         daemon.wait_for("recording started")?;
         Ok(())
     }
 
-    /// Waits until the overlay gets the next press, which screenyap decides.
-    #[expect(clippy::unused_self, reason = "other desktops decide this")]
-    pub fn wait_for_overlay(&self, daemon: &mut Log) -> eyre::Result<()> {
-        daemon.wait_for("the overlay has the pointer")?;
-        Ok(())
-    }
-
-    /// Waits until a drawing is finished; the app gets every later press, since screenyap leaves
-    /// the mouse to the apps when it reads the chord's release.
-    #[expect(clippy::unused_self, reason = "other desktops decide who gets a press")]
-    pub fn wait_for_drawing(&self, daemon: &mut Log, _app: &mut Log) -> eyre::Result<()> {
-        daemon.wait_for("drawing finished")?;
+    /// Waits until `holder` gets the next press, which screenyap's event tap decides alone, before
+    /// any app sees the press.
+    #[expect(clippy::unused_self, reason = "other desktops are asked")]
+    pub fn wait_for_mouse(&self, holder: Holder, daemon: &mut Log) -> eyre::Result<()> {
+        match holder {
+            Holder::Overlay => {
+                daemon.wait_for("the overlay has the pointer")?;
+            }
+            // The tap reads the release of a chord before any later event, and leaves all of
+            // those to the apps.
+            Holder::App => {}
+        }
         Ok(())
     }
 

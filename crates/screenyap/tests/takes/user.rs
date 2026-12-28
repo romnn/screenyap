@@ -22,6 +22,15 @@ pub enum Key {
     W,
 }
 
+/// Who gets the next press of the mouse.
+#[derive(Clone, Copy, Debug)]
+pub enum Holder {
+    /// The app the user clicks in.
+    App,
+    /// screenyap's overlay, on which the user draws and drags out an area.
+    Overlay,
+}
+
 /// A user at the desktop, with an app that fills the only monitor.
 ///
 /// Positions are fractions of the monitor, from its top left corner as the user sees it.
@@ -42,7 +51,7 @@ impl User {
             desktop: Desktop::connect()?,
             app: App::open()?,
         };
-        user.desktop.wait_for_app(&mut user.app.log)?;
+        user.desktop.wait_for_app(&mut user.app)?;
         Ok(user)
     }
 
@@ -58,7 +67,8 @@ impl User {
 
     /// Waits until the overlay gets the next press.
     pub fn wait_for_overlay(&mut self, daemon: &mut Daemon) -> eyre::Result<()> {
-        self.desktop.wait_for_overlay(&mut daemon.log)
+        self.desktop
+            .wait_for_mouse(Holder::Overlay, &mut daemon.log)
     }
 
     pub fn double_tap(&mut self, key: Key) -> eyre::Result<()> {
@@ -83,9 +93,11 @@ impl User {
         self.hold(chord)?;
         self.wait_for_overlay(daemon)?;
         self.drag([from, to])?;
+        // The drawing ends with the drag, so screenyap says so before it says anything about the
+        // chord's release.
+        daemon.log.wait_for("drawing finished")?;
         self.let_go(chord)?;
-        self.desktop
-            .wait_for_drawing(&mut daemon.log, &mut self.app.log)
+        self.desktop.wait_for_mouse(Holder::App, &mut daemon.log)
     }
 
     /// Drags from the first point, where the mouse is, to the second.
@@ -141,9 +153,9 @@ impl User {
 
 /// A window with a pattern of light and dark squares, whose program writes what the mouse does to
 /// it.
-struct App {
-    process: Child,
-    log: Log,
+pub struct App {
+    pub process: Child,
+    pub log: Log,
 }
 
 impl App {

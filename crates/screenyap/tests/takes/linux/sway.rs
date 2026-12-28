@@ -14,7 +14,6 @@ use smithay_client_toolkit::reexports::protocols_wlr::virtual_pointer::v1::clien
 
 use super::super::daemon::Log;
 use super::super::{Point, Size, at};
-use super::Compositor;
 
 const PRIMARY_BUTTON: u32 = 0x110;
 
@@ -43,10 +42,8 @@ impl Sway {
         self.connection.flush()?;
         Ok(())
     }
-}
 
-impl Compositor for Sway {
-    fn move_to(&self, Point { x, y }: Point) -> eyre::Result<()> {
+    pub fn move_to(&self, Point { x, y }: Point) -> eyre::Result<()> {
         /// What a position is given out of.
         const WHOLE: u32 = 10_000;
         #[expect(
@@ -60,7 +57,7 @@ impl Compositor for Sway {
         self.act()
     }
 
-    fn button(&self, down: bool) -> eyre::Result<()> {
+    pub fn button(&self, down: bool) -> eyre::Result<()> {
         let state = if down {
             ButtonState::Pressed
         } else {
@@ -70,57 +67,41 @@ impl Compositor for Sway {
         self.act()
     }
 
-    fn monitor(&self) -> eyre::Result<Size> {
-        #[derive(serde::Deserialize)]
-        struct Output {
-            scale: f64,
-            rect: Rect,
-        }
-        #[derive(serde::Deserialize)]
-        struct Rect {
-            width: f64,
-            height: f64,
-        }
-
-        let outputs = Command::new("swaymsg")
-            .args(["-t", "get_outputs"])
-            .output()?;
-        let [Output { scale, rect }] = serde_json::from_slice(&outputs.stdout)?;
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "a monitor's size is a small whole number"
-        )]
-        let pixels = |length: f64| (length * scale).round() as u32;
-        Ok(Size {
-            width: pixels(rect.width),
-            height: pixels(rect.height),
-        })
-    }
-
-    /// Sway gives its only window the whole monitor.
-    fn wait_for_app(&self, app: &mut Log) -> eyre::Result<()> {
+    /// Waits until the app, which Sway gives the whole monitor, has the mouse for the first time.
+    pub fn wait_for_app(&self, app: &mut Log) -> eyre::Result<()> {
         self.move_to(at(0.5, 0.5))?;
         app.wait_for(ENTERED)?;
         Ok(())
     }
+}
 
-    /// The portal shares the only monitor without asking.
-    fn wait_for_recording(&self, daemon: &mut Log) -> eyre::Result<()> {
-        daemon.wait_for("recording started")?;
-        Ok(())
+/// The monitor's width and height in pixels, as the user sees it.
+pub fn monitor() -> eyre::Result<Size> {
+    #[derive(serde::Deserialize)]
+    struct Output {
+        scale: f64,
+        rect: Rect,
+    }
+    #[derive(serde::Deserialize)]
+    struct Rect {
+        width: f64,
+        height: f64,
     }
 
-    fn wait_for_overlay(&self, daemon: &mut Log) -> eyre::Result<()> {
-        daemon.wait_for("the overlay has the pointer")?;
-        Ok(())
-    }
-
-    fn wait_for_drawing(&self, daemon: &mut Log, app: &mut Log) -> eyre::Result<()> {
-        daemon.wait_for("drawing finished")?;
-        app.wait_for(ENTERED)?;
-        Ok(())
-    }
+    let outputs = Command::new("swaymsg")
+        .args(["-t", "get_outputs"])
+        .output()?;
+    let [Output { scale, rect }] = serde_json::from_slice(&outputs.stdout)?;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a monitor's size is a small whole number"
+    )]
+    let pixels = |length: f64| (length * scale).round() as u32;
+    Ok(Size {
+        width: pixels(rect.width),
+        height: pixels(rect.height),
+    })
 }
 
 /// Receives what the compositor tells the mouse, which is nothing it needs.

@@ -1,4 +1,4 @@
-//! The keyboard on Linux, and the app to click in.
+//! The keyboard on Linux, the app to click in, and the desktops the tests run in.
 
 mod gnome;
 mod sway;
@@ -12,7 +12,7 @@ use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, EventType, InputEvent, KeyCode};
 
 use super::daemon::Log;
-use super::user::Key;
+use super::user::{App, Holder, Key};
 use super::{Point, Size};
 
 /// What the app writes for each press of a button and its release.
@@ -23,38 +23,22 @@ pub const RELEASED: &str = "(left), state: 0 (released)";
 /// Wayland.
 pub const LISTS_CLICKS: bool = false;
 
-/// What each desktop does in its own way.
-trait Compositor {
-    fn move_to(&self, at: Point) -> eyre::Result<()>;
-
-    fn button(&self, down: bool) -> eyre::Result<()>;
-
-    /// The monitor's width and height in pixels, as the user sees it.
-    fn monitor(&self) -> eyre::Result<Size>;
-
-    /// Waits until the app fills the monitor and has the mouse.
-    fn wait_for_app(&self, app: &mut Log) -> eyre::Result<()>;
-
-    /// Waits until a recording has started, and answers the desktop's questions before.
-    fn wait_for_recording(&self, daemon: &mut Log) -> eyre::Result<()>;
-
-    /// Waits until the overlay gets the next press.
-    fn wait_for_overlay(&self, daemon: &mut Log) -> eyre::Result<()>;
-
-    /// Waits until a drawing is finished and the app gets the next press.
-    fn wait_for_drawing(&self, daemon: &mut Log, app: &mut Log) -> eyre::Result<()>;
+/// The desktop the tests run in, each with a mouse of its own kind.
+enum Compositor {
+    Sway(sway::Sway),
+    Gnome(gnome::Shell),
 }
 
 pub struct Desktop {
     keyboard: VirtualDevice,
-    compositor: Box<dyn Compositor>,
+    compositor: Compositor,
 }
 
 impl Desktop {
     pub fn connect() -> eyre::Result<Self> {
-        let compositor: Box<dyn Compositor> = match std::env::var("XDG_CURRENT_DESKTOP")?.as_str() {
-            "sway" => Box::new(sway::Sway::connect()?),
-            "GNOME" => Box::new(gnome::Shell::connect()?),
+        let compositor = match std::env::var("XDG_CURRENT_DESKTOP")?.as_str() {
+            "sway" => Compositor::Sway(sway::Sway::connect()?),
+            "GNOME" => Compositor::Gnome(gnome::Shell::connect()?),
             other => eyre::bail!("the tests know no mouse for {other}"),
         };
         Ok(Self {
@@ -78,31 +62,62 @@ impl Desktop {
     }
 
     pub fn move_to(&mut self, at: Point) -> eyre::Result<()> {
-        self.compositor.move_to(at)
+        match &self.compositor {
+            Compositor::Sway(sway) => sway.move_to(at),
+            Compositor::Gnome(shell) => shell.move_to(at),
+        }
     }
 
     pub fn button(&mut self, down: bool) -> eyre::Result<()> {
-        self.compositor.button(down)
+        match &self.compositor {
+            Compositor::Sway(sway) => sway.button(down),
+            Compositor::Gnome(shell) => shell.button(down),
+        }
     }
 
+    /// The monitor's width and height in pixels, as the user sees it.
     pub fn monitor(&self) -> eyre::Result<Size> {
-        self.compositor.monitor()
+        match &self.compositor {
+            Compositor::Sway(_) => sway::monitor(),
+            Compositor::Gnome(shell) => shell.monitor(),
+        }
     }
 
-    pub fn wait_for_app(&mut self, app: &mut Log) -> eyre::Result<()> {
-        self.compositor.wait_for_app(app)
+    /// Waits until the app fills the monitor and has the mouse.
+    pub fn wait_for_app(&mut self, app: &mut App) -> eyre::Result<()> {
+        match &self.compositor {
+            Compositor::Sway(sway) => sway.wait_for_app(&mut app.log),
+            Compositor::Gnome(shell) => shell.wait_for_app(app.process.id()),
+        }
     }
 
+    /// Waits until a recording has started, and answers the desktop's question before.
     pub fn wait_for_recording(&mut self, daemon: &mut Log) -> eyre::Result<()> {
-        self.compositor.wait_for_recording(daemon)
+        // Sway's portal shares the only monitor without asking.
+        if let Compositor::Gnome(shell) = &self.compositor {
+            shell.share_monitor()?;
+        }
+        daemon.wait_for("recording started")?;
+        Ok(())
     }
 
-    pub fn wait_for_overlay(&mut self, daemon: &mut Log) -> eyre::Result<()> {
-        self.compositor.wait_for_overlay(daemon)
-    }
-
-    pub fn wait_for_drawing(&mut self, daemon: &mut Log, app: &mut Log) -> eyre::Result<()> {
-        self.compositor.wait_for_drawing(daemon, app)
+    /// Waits until `holder` gets the next press, which only the compositor decides.
+    pub fn wait_for_mouse(&mut self, holder: Holder, daemon: &mut Log) -> eyre::Result<()> {
+        match &self.compositor {
+            // Sway tells only the overlay, which writes down when Sway gives it the pointer and
+            // when Sway takes it away.
+            // Each of the two is waited for right after the keys that cause it, and a wait reads
+            // on from where the one before ended, so the line it finds is this handover's.
+            Compositor::Sway(_) => {
+                daemon.wait_for(match holder {
+                    Holder::Overlay => "the overlay has the pointer",
+                    Holder::App => "the overlay lost the pointer",
+                })?;
+            }
+            // GNOME Shell can be asked, and screenyap's extension in it writes nothing.
+            Compositor::Gnome(shell) => shell.wait_for_mouse(holder)?,
+        }
+        Ok(())
     }
 }
 
