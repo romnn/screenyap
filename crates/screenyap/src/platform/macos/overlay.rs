@@ -355,12 +355,25 @@ impl Overlay {
                 *to = at;
                 self.draw_outline(origin);
             }
-            (Mode::Selecting { from, to, area, .. }, Pointer::Select) => {
+            (
+                Mode::Selecting {
+                    from,
+                    to,
+                    area,
+                    outline,
+                    ..
+                },
+                Pointer::Select,
+            ) => {
                 // Only the dimmed display can be chosen, wherever the drag ended.
                 *area = from
+                    .take()
                     .and_then(|from| Rect::spanning(from, *to).intersect(&self.display.bounds))
                     .filter(|area| area.width >= MIN_AREA_SIDE && area.height >= MIN_AREA_SIDE);
-                return true;
+                // A click is not an area: the selection waits for a drag, and only a right-click
+                // cancels it.
+                outline.setPath(None);
+                return area.is_some();
             }
             (Mode::Selecting { .. }, Pointer::CancelSelection) => return true,
             _ => {}

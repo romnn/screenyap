@@ -211,7 +211,10 @@ impl Desktop {
         .await?;
         eyre::ensure!(shown, "the area selection could not be shown");
         let area = tokio::select! {
-            area = &mut area => area.ok().flatten(),
+            area = &mut area => {
+                self.routing.lock().end_selection();
+                area.ok().flatten()
+            }
             () = cancellation.requested() => {
                 self.routing.lock().cancel_selection();
                 // The overlay answers once its panel is gone, or never when AppKit has stopped.

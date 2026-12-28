@@ -79,13 +79,18 @@ impl Routing {
         }
     }
 
-    /// Starts an area selection on `display`, whose panel shows it: the next left press there
-    /// drags out the area, and a right-click cancels.
+    /// Starts an area selection on `display`, whose panel shows it: until the selection ends, a
+    /// left press there drags out the area, and a right-click cancels.
     pub fn select(&mut self, display: Rect) {
         self.selecting = Some(display);
     }
 
-    /// Ends an area selection, whose drag in progress the apps never see the end of.
+    /// Ends an area selection whose area is chosen, so the next press is the apps' again.
+    pub fn end_selection(&mut self) {
+        self.selecting = None;
+    }
+
+    /// Cancels an area selection, whose drag in progress the apps never see the end of.
     pub fn cancel_selection(&mut self) {
         self.selecting = None;
         if self.left == Some(Owner::Selection) {
@@ -437,7 +442,6 @@ impl Tap {
                 time: clock::now(),
             }),
             Some(Owner::Selection) => {
-                routing.selecting = None;
                 paint(Pointer::SelectTo { at });
                 paint(Pointer::Select);
             }
