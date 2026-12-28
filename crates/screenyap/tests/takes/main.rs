@@ -1,7 +1,7 @@
 //! Records whole takes with the real binary, as a user does: with a keyboard, a mouse and a look
 //! at the folder afterwards.
 //!
-//! They run in the desktop that `scripts/sway-desktop.sh` starts, or on macOS, and need `ffmpeg` and
+//! They run in the desktops that `scripts/headless-desktop.sh` starts, or on macOS, and need `ffmpeg` and
 //! `arec-validate` there.
 
 mod daemon;
@@ -100,7 +100,7 @@ mod integration_tests {
         let mut user = User::sit_down()?;
         let mut daemon = Daemon::start()?;
         user.double_tap(Key::Alt)?;
-        daemon.log.wait_for("recording started")?;
+        user.see_it_start(&mut daemon)?;
         let started = Instant::now();
         user.draw(&mut daemon, &[Key::Ctrl], PEN)?;
         std::thread::sleep(LOST + PAUSE);
