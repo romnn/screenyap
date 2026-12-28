@@ -45,10 +45,17 @@ impl Drawn {
     }
 }
 
+/// What the document says happened.
+#[derive(serde::Deserialize)]
+#[serde(tag = "source", rename_all = "lowercase")]
+enum Moment {
+    Draw(Drawing),
+    Click(Point),
+}
+
 /// A drawing in the document.
 #[derive(Debug, serde::Deserialize)]
-struct Moment {
-    source: String,
+struct Drawing {
     tool: String,
     started_ms: u64,
     /// The time of the video's frame that shows it.
@@ -64,7 +71,8 @@ struct Moment {
 /// A finished recording folder.
 pub struct Take {
     folder: PathBuf,
-    moments: Vec<Moment>,
+    drawings: Vec<Drawing>,
+    clicks: Vec<Point>,
 }
 
 impl Take {
@@ -87,19 +95,27 @@ impl Take {
             .args(["-xerror", "-i"])
             .arg(video)
             .args(["-f", "null", "-"]))?;
+        let (mut drawings, mut clicks) = (Vec::new(), Vec::new());
+        for moment in serde_json::from_str::<Vec<Moment>>(moments)? {
+            match moment {
+                Moment::Draw(drawing) => drawings.push(drawing),
+                Moment::Click(at) => clicks.push(at),
+            }
+        }
         Ok(Self {
-            moments: serde_json::from_str(moments)?,
             folder,
+            drawings,
+            clicks,
         })
     }
 
     /// The document lists these drawings and no others, and the video, which has this size, and
     /// the pictures show each where and when it was made, over the app.
     pub fn shows(&self, size: Size, drawings: &[Drawn]) -> eyre::Result<()> {
-        assert_eq!(self.moments.len(), drawings.len(), "{:?}", self.moments);
-        for (moment, drawn) in self.moments.iter().zip(drawings) {
+        assert_eq!(self.drawings.len(), drawings.len(), "{:?}", self.drawings);
+        for (moment, drawn) in self.drawings.iter().zip(drawings) {
             let (tool, [from, to]) = drawn.tool();
-            assert_eq!((&*moment.source, &*moment.tool), ("draw", tool));
+            assert_eq!(moment.tool, tool);
             let [left, top, width, height] = moment.bbox;
             for (found, made) in [
                 (left, from.x),
@@ -155,6 +171,23 @@ impl Take {
             }
         }
         Ok(())
+    }
+
+    /// The document lists clicks at these places and no others.
+    pub fn lists_clicks(&self, made: &[Point]) {
+        let near = |found: &Point, made: &Point| {
+            (found.x - made.x).abs() < 0.005 && (found.y - made.y).abs() < 0.005
+        };
+        assert!(
+            self.clicks.len() == made.len()
+                && self
+                    .clicks
+                    .iter()
+                    .zip(made)
+                    .all(|(found, made)| near(found, made)),
+            "the document lists clicks at {:?} instead of {made:?}",
+            self.clicks
+        );
     }
 
     /// The video's frame at `ms`.

@@ -204,6 +204,7 @@ impl Desktop {
             let shown = overlay::select(main, display, reply);
             if shown {
                 routing.lock().select(display.bounds);
+                tracing::debug!("the overlay has the pointer");
             }
             shown
         })

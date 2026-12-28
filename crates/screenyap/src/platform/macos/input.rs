@@ -373,6 +373,9 @@ impl Tap {
                 Action::SetTool(tool) => {
                     let mut routing = self.routing.lock();
                     routing.tool = tool;
+                    if tool.is_some() && routing.armed.is_some() {
+                        tracing::debug!("the overlay has the pointer");
+                    }
                     // Letting go of any of the chord's keys ends the stroke.
                     if routing.left == Some(Owner::Ink) {
                         routing.left = Some(Owner::Taken);
