@@ -295,7 +295,11 @@ impl Extension {
     }
 
     pub async fn set_tool(&self, tool: Option<Tool>) -> eyre::Result<()> {
-        Ok(self.overlay.set_tool(tool.map_or("", tool_name)).await?)
+        self.overlay.set_tool(tool.map_or("", tool_name)).await?;
+        if tool.is_some() {
+            tracing::debug!("the overlay has the pointer");
+        }
+        Ok(())
     }
 
     /// Goes on with `tool` in place of the one in use, also in a drag in progress; an extension

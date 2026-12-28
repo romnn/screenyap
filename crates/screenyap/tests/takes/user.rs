@@ -6,8 +6,8 @@ use std::time::Duration;
 use color_eyre::eyre;
 
 use super::daemon::{Daemon, Log};
-use super::platform::{self, Input};
-use super::{Point, at};
+use super::platform::{self, Desktop};
+use super::{Point, Size, at};
 
 /// How long a user takes from one movement of the mouse to the next.
 const BEAT: Duration = Duration::from_millis(20);
@@ -26,7 +26,7 @@ pub enum Key {
 ///
 /// Positions are fractions of the monitor, from its top left corner as the user sees it.
 pub struct User {
-    input: Input,
+    desktop: Desktop,
     app: App,
 }
 
@@ -39,12 +39,25 @@ impl User {
              types; set SCREENYAP_TEST_KEYBOARD=1 only where nobody works"
         );
         let mut user = Self {
-            input: Input::connect()?,
+            desktop: Desktop::connect()?,
             app: App::open()?,
         };
+        user.desktop.fill_monitor()?;
         user.move_to(at(0.5, 0.5))?;
         user.app.log.wait_for(platform::READY)?;
         Ok(user)
+    }
+
+    /// The monitor's width and height in pixels, as the user sees it.
+    pub fn monitor(&self) -> eyre::Result<Size> {
+        self.desktop.monitor()
+    }
+
+    /// Waits until a recording has started, with the monitor shared if the desktop asks.
+    pub fn see_it_start(&self, daemon: &mut Daemon) -> eyre::Result<()> {
+        self.desktop.share_monitor()?;
+        daemon.log.wait_for("recording started")?;
+        Ok(())
     }
 
     pub fn double_tap(&mut self, key: Key) -> eyre::Result<()> {
@@ -106,25 +119,25 @@ impl User {
     }
 
     pub fn move_to(&mut self, at: Point) -> eyre::Result<()> {
-        self.input.move_to(at)?;
+        self.desktop.move_to(at)?;
         std::thread::sleep(BEAT);
         Ok(())
     }
 
     fn button(&mut self, down: bool) -> eyre::Result<()> {
-        self.input.button(down)?;
+        self.desktop.button(down)?;
         std::thread::sleep(BEAT);
         Ok(())
     }
 
     fn hold(&mut self, keys: &[Key]) -> eyre::Result<()> {
-        keys.iter().try_for_each(|key| self.input.key(*key, true))
+        keys.iter().try_for_each(|key| self.desktop.key(*key, true))
     }
 
     fn let_go(&mut self, keys: &[Key]) -> eyre::Result<()> {
         keys.iter()
             .rev()
-            .try_for_each(|key| self.input.key(*key, false))
+            .try_for_each(|key| self.desktop.key(*key, false))
     }
 }
 

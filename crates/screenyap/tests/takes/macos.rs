@@ -9,6 +9,7 @@ use objc2_core_graphics::{
     CGEventTapLocation, CGEventType, CGMainDisplayID, CGMouseButton,
 };
 
+use super::daemon::Log;
 use super::user::Key;
 use super::{Point, Size, at};
 
@@ -17,14 +18,10 @@ pub const READY: &str = "shown";
 pub const PRESSED: &str = "pressed";
 pub const RELEASED: &str = "released";
 
-/// What the app writes once it has the mouse again after a drawing: nothing, as screenyap leaves the
-/// mouse to the apps when it reads the chord's release, which comes before the next event.
-pub const GIVEN_BACK: Option<&str> = None;
-
 /// Whether a document lists the clicks that reached the apps.
 pub const LISTS_CLICKS: bool = true;
 
-pub struct Input {
+pub struct Desktop {
     /// The modifiers held down, which every event says.
     held: CGEventFlags,
     /// Where the mouse is, and whether its button is down.
@@ -32,7 +29,7 @@ pub struct Input {
     pressed: bool,
 }
 
-impl Input {
+impl Desktop {
     #[expect(clippy::unnecessary_wraps, reason = "connecting can fail elsewhere")]
     pub fn connect() -> eyre::Result<Self> {
         Ok(Self {
@@ -79,6 +76,37 @@ impl Input {
         })
     }
 
+    /// Does nothing: the app's window covers the screen by itself.
+    #[expect(
+        clippy::unnecessary_wraps,
+        clippy::unused_self,
+        reason = "other desktops have to be told"
+    )]
+    pub fn fill_monitor(&self) -> eyre::Result<()> {
+        Ok(())
+    }
+
+    /// Does nothing: macOS asks nobody who may record the screen already.
+    #[expect(
+        clippy::unnecessary_wraps,
+        clippy::unused_self,
+        reason = "other desktops ask"
+    )]
+    pub fn share_monitor(&self) -> eyre::Result<()> {
+        Ok(())
+    }
+
+    /// The monitor's width and height in pixels.
+    #[expect(clippy::unused_self, reason = "other desktops have to be asked")]
+    pub fn monitor(&self) -> eyre::Result<Size> {
+        let mode =
+            CGDisplayCopyDisplayMode(CGMainDisplayID()).ok_or_eyre("the display has no mode")?;
+        Ok(Size {
+            width: CGDisplayMode::pixel_width(Some(&mode)).try_into()?,
+            height: CGDisplayMode::pixel_height(Some(&mode)).try_into()?,
+        })
+    }
+
     fn mouse(&self, kind: CGEventType) -> eyre::Result<()> {
         let screen = CGDisplayBounds(CGMainDisplayID()).size;
         let place = CGPoint::new(self.at.x * screen.width, self.at.y * screen.height);
@@ -94,6 +122,7 @@ impl Input {
     }
 }
 
+/// A small program of the test's own, since macOS has none that does this.
 pub fn app() -> Command {
     let mut app = Command::new("swift");
     app.arg(concat!(
@@ -103,11 +132,9 @@ pub fn app() -> Command {
     app
 }
 
-/// The monitor's width and height in pixels.
-pub fn monitor() -> eyre::Result<Size> {
-    let mode = CGDisplayCopyDisplayMode(CGMainDisplayID()).ok_or_eyre("the display has no mode")?;
-    Ok(Size {
-        width: CGDisplayMode::pixel_width(Some(&mode)).try_into()?,
-        height: CGDisplayMode::pixel_height(Some(&mode)).try_into()?,
-    })
+/// Does nothing: screenyap leaves the mouse to the apps as it reads the chord's release, which
+/// comes before the next event.
+#[expect(clippy::unnecessary_wraps, reason = "waiting can fail elsewhere")]
+pub fn await_pointer_back(_app: &mut Log) -> eyre::Result<()> {
+    Ok(())
 }
