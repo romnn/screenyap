@@ -104,10 +104,10 @@ impl Desktop {
     /// Waits until `holder` gets the next press, which only the compositor decides.
     pub fn wait_for_mouse(&mut self, holder: Holder, daemon: &mut Log) -> eyre::Result<()> {
         match &self.compositor {
-            // Sway tells only the overlay, which writes down when Sway gives it the pointer and
-            // when Sway takes it away.
-            // Each of the two is waited for right after the keys that cause it, and a wait reads
-            // on from where the one before ended, so the line it finds is this handover's.
+            // Sway tells the overlay when it gives it the pointer and when it takes it away, both
+            // in one stream of events, and the overlay writes down each.
+            // Each is waited for right after the keys that cause it, and a wait reads on from where
+            // the one before ended, so the line it finds is this handover's.
             Compositor::Sway(_) => {
                 daemon.wait_for(match holder {
                     Holder::Overlay => "the overlay has the pointer",

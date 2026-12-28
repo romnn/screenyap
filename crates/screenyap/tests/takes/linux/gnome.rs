@@ -18,8 +18,8 @@ use super::super::{Point, Size};
 const APP: &str = "wev";
 const DIALOG: &str = "xdg-desktop-portal-gnome";
 
-/// Finds who gets the next press: `pressed` is its window, if it is one, and `overlay` whether it
-/// is screenyap's overlay.
+/// Finds who gets the next press with the pointer at `x` and `y`: `pressed` is its window, if it is
+/// one, and `overlay` whether it is screenyap's overlay.
 ///
 /// An actor that has grabbed the mouse gets the press wherever the pointer is.
 /// Otherwise the actor under the pointer gets it, but only once GNOME Shell has found it there,
@@ -33,9 +33,12 @@ const HOLDER: &str = indoc! {"
     const grab = global.stage.get_grab_actor();
     if (grab && !grab.reactive)
         throw new Error('an actor that takes no presses keeps the mouse');
-    const under = global.stage.get_actor_at_pos(
-        imports.gi.Clutter.PickMode.REACTIVE, ...global.get_pointer().slice(0, 2));
-    let actor = grab ?? (under?.has_pointer ? under : null);
+    const [x, y] = global.get_pointer();
+    let actor = grab;
+    if (!actor) {
+        const under = global.stage.get_actor_at_pos(imports.gi.Clutter.PickMode.REACTIVE, x, y);
+        actor = under?.has_pointer ? under : null;
+    }
     while (actor && !actor.meta_window)
         actor = actor.get_parent();
     const pressed = actor?.meta_window;
@@ -108,7 +111,6 @@ impl Shell {
                 {HOLDER}
                 const app = global.display.list_all_windows().find(window => window.get_pid() === {pid});
                 const middle = {{x: Math.floor(global.stage.width / 2), y: Math.floor(global.stage.height / 2)}};
-                const [x, y] = global.get_pointer();
                 const ready = app !== undefined && pressed === app && app.is_fullscreen()
                     && !Main.overview.visible && !global.display.focus_window
                     && x === middle.x && y === middle.y;
@@ -138,7 +140,6 @@ impl Shell {
                     .find(window => window.get_wm_class() === '{DIALOG}');
                 const frame = dialog?.get_frame_rect();
                 const button = frame && {{x: frame.x + frame.width - {FROM_RIGHT}, y: frame.y + {FROM_TOP}}};
-                const [x, y] = global.get_pointer();
                 const ready = dialog !== undefined && pressed === dialog
                     && x === button.x && y === button.y;
                 if (dialog && !ready)
