@@ -4,6 +4,7 @@
 mod app;
 mod capture;
 mod clock;
+mod disk;
 mod displays;
 mod frames;
 mod indicator;
@@ -16,6 +17,7 @@ mod window;
 
 pub use app::block_on;
 pub use capture::{Capture, Muted};
+pub use disk::sync_disk;
 pub use frames::read_frames;
 pub use setup::setup;
 pub use sound::play;

@@ -16,7 +16,7 @@ use symphonia::core::formats::{FormatOptions, FormatReader};
 use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 
-use super::folder::{self, Claim};
+use super::folder::{self, Claim, LeftBehind};
 use super::{FOLDER_NAME, FRAMES_DIR, speech_frames};
 
 use crate::arec::{self, Evidence, Recording, VideoInfo};
@@ -85,9 +85,30 @@ pub(super) async fn publish(
     write_new(folder, &document)
 }
 
-/// Finishes a take that the daemon did not, and returns where its folder is now: writes the
-/// `recording.arec` from the video alone if there is none, and moves the folder from the workplace
-/// to `output_dir`.
+impl LeftBehind {
+    /// Finishes the take and returns where its folder is now: writes its `recording.arec` from the
+    /// video alone if it has none, and moves the folder to `output_dir`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the video cannot be read or the folder cannot be moved; the take then
+    /// stays where it is.
+    pub async fn finish(
+        self,
+        transcriber: &Transcriber,
+        output_dir: &Path,
+    ) -> eyre::Result<PathBuf> {
+        let Self { folder, claim } = self;
+        if !folder.join(arec::DOCUMENT_FILE).exists() {
+            write_from_video(&folder, &claim, transcriber).await?;
+        }
+        folder::deliver(&folder, &claim, output_dir).await
+    }
+}
+
+/// Finishes the take in `folder` as [`LeftBehind::finish`] does, and returns where it is now.
+///
+/// A folder that is not at the workplace only gets its document, and stays where it is.
 ///
 /// # Errors
 ///
@@ -99,33 +120,35 @@ pub async fn recover(
     output_dir: &Path,
 ) -> eyre::Result<PathBuf> {
     // A path such as `.` says neither where the folder is nor when the take started.
-    let folder = &folder
+    let folder = folder
         .canonicalize()
         .wrap_err_with(|| format!("failed to find {}", folder.display()))?;
-    let claim = Claim::take(folder)?;
-    let at_workplace = folder::is_at_workplace(folder);
+    let claim = Claim::take(&folder)?;
+    if folder::is_at_workplace(&folder) {
+        return LeftBehind { folder, claim }
+            .finish(transcriber, output_dir)
+            .await;
+    }
     let document = folder.join(arec::DOCUMENT_FILE);
-    if !document.exists() {
-        let created = started(folder)?;
-        publish(
-            folder,
-            &claim,
-            created,
-            std::future::ready(Evidence::VideoOnly),
-            transcriber,
-        )
-        .await?;
-    } else if !at_workplace {
-        eyre::bail!(
-            "{} already exists; move it away to recover the folder again",
-            document.display()
-        );
-    }
-    if at_workplace {
-        folder::deliver(folder, &claim, output_dir).await
-    } else {
-        Ok(folder.clone())
-    }
+    // Checked first so that a finished folder is not transcribed again for nothing.
+    eyre::ensure!(
+        !document.exists(),
+        "{} already exists; move it away to recover the folder again",
+        document.display()
+    );
+    write_from_video(&folder, &claim, transcriber).await?;
+    Ok(folder)
+}
+
+/// Writes the document of a take of which only the video in `folder` is known.
+async fn write_from_video(
+    folder: &Path,
+    claim: &Claim,
+    transcriber: &Transcriber,
+) -> eyre::Result<()> {
+    let created = started(folder)?;
+    let evidence = std::future::ready(Evidence::VideoOnly);
+    publish(folder, claim, created, evidence, transcriber).await
 }
 
 /// When the take in `folder` started: the time its name gives, or else when the folder was made.

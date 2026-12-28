@@ -14,7 +14,7 @@ use crate::keys::KeyTracker;
 use crate::keys::{RecordingKind, Toggle};
 use crate::platform::{Cancellation, Click, Desktop, DesktopEvents, TakeId};
 use crate::quit::QuitRequest;
-use crate::recording::{self, ActiveRecording, Added, Delivered, StoppedRecording};
+use crate::recording::{self, ActiveRecording, Added, Delivered, LeftBehind, StoppedRecording};
 use crate::transcribe::Transcriber;
 
 /// What the daemon needs to run.
@@ -25,8 +25,6 @@ pub struct Options {
     pub keys: KeyTracker,
     pub transcriber: Transcriber,
     pub output_dir: PathBuf,
-    /// The command that finishes a take, up to the folder it takes.
-    pub recover_command: String,
     /// Whether a chime marks a recording's start and stop.
     pub sounds: bool,
 }
@@ -125,7 +123,6 @@ pub async fn run(options: Options) -> eyre::Result<()> {
         keys,
         transcriber,
         output_dir,
-        recover_command,
         sounds,
     } = options;
     let _instance = lock_instance()?;
@@ -145,20 +142,14 @@ pub async fn run(options: Options) -> eyre::Result<()> {
         )
         .await?,
     );
-    // Looked for before the first take, whose folder it could take for one of them.
-    let left_behind = recording::left_behind();
-    tokio::spawn(report_left_behind(
-        Arc::clone(&desktop),
-        left_behind,
-        recover_command.clone(),
-    ));
     let (deliveries, queue) = mpsc::unbounded_channel();
     let delivery = tokio::spawn(deliver_in_order(
+        // Listed here, before a take of this run can start.
+        recording::left_behind(),
         queue,
         Arc::clone(&desktop),
         transcriber,
         output_dir,
-        recover_command,
     ));
     let mut daemon = Daemon {
         desktop: Arc::clone(&desktop),
@@ -208,8 +199,8 @@ pub async fn run(options: Options) -> eyre::Result<()> {
     };
 
     tracing::info!(
-        "finishing up; press Ctrl-C again to quit at once, and `screenyap recover` then finishes \
-         the folder of an unfinished recording"
+        "finishing up; press Ctrl-C again to quit at once, and screenyap then finishes an \
+         unfinished recording when it starts again"
     );
     // This closes the queue, so the delivery task ends once it has delivered what is in it.
     daemon.finish().await;
@@ -409,37 +400,74 @@ async fn saved(saving: &mut Option<JoinHandle<()>>) {
     }
 }
 
-/// Transcribes and hands over each stopped recording, in the order they stopped.
+/// What the user is told about a take that stays at the workplace for now.
+const TRIES_AGAIN: &str = "screenyap tries again when it starts.";
+
+/// Finishes the takes that earlier runs left behind, then transcribes and hands over each stopped
+/// recording, in the order they stopped.
+///
+/// Everything that finishes a take runs here, with what this daemon was started with, so the user
+/// never has to pass any of that on.
 async fn deliver_in_order(
+    left_behind: Vec<LeftBehind>,
     mut queue: mpsc::UnboundedReceiver<StoppedRecording>,
     desktop: Arc<Desktop>,
     transcriber: Transcriber,
     output_dir: PathBuf,
-    recover_command: String,
 ) {
+    for take in left_behind {
+        finish_left_behind(&desktop, take, &transcriber, &output_dir).await;
+    }
     while let Some(stopped) = queue.recv().await {
-        let retry = in_a_terminal(&recover_command, stopped.folder());
+        let folder = stopped.folder().to_owned();
         match stopped.deliver(&transcriber, &output_dir).await {
-            Ok(delivered) => hand_over(&desktop, delivered, &retry).await,
+            Ok(delivered) => hand_over(&desktop, delivered).await,
             Err(err) => {
-                tracing::error!(?err, "failed to finish the recording");
-                let body = format!("{err:#}. {retry}");
-                notify(&desktop, "Recording failed", &body, None).await;
+                tracing::error!(?err, folder = %folder.display(), "failed to finish the recording");
+                let body = format!(
+                    "{err:#}. What was recorded is in {}. {TRIES_AGAIN}",
+                    folder.display()
+                );
+                notify(&desktop, "Recording failed", &body, Some(&folder)).await;
             }
         }
     }
 }
 
-/// Tells the user how to finish the take in `folder`.
-fn in_a_terminal(recover_command: &str, folder: &Path) -> String {
-    let folder = folder.display();
-    format!(r#"Finish it in a terminal: {recover_command} "{folder}""#)
+/// Finishes a take that an earlier run left behind, and says where it is now, or where it still
+/// is and why.
+///
+/// The clipboard keeps what it has, since the user did not just make this recording.
+async fn finish_left_behind(
+    desktop: &Desktop,
+    take: LeftBehind,
+    transcriber: &Transcriber,
+    output_dir: &Path,
+) {
+    let left = take.folder().to_owned();
+    match take.finish(transcriber, output_dir).await {
+        Ok(folder) => {
+            tracing::info!(folder = %folder.display(), "finished an earlier recording");
+            let body = format!("It is in {}.", folder.display());
+            notify(
+                desktop,
+                "An earlier recording is ready",
+                &body,
+                Some(&folder),
+            )
+            .await;
+        }
+        Err(err) => {
+            tracing::warn!(?err, folder = %left.display(), "failed to finish an earlier recording");
+            let body = format!("It is still in {}, because {err:#}.", left.display());
+            let summary = "An earlier recording is not finished";
+            notify(desktop, summary, &body, Some(&left)).await;
+        }
+    }
 }
 
 /// Prints the folder, puts it on the clipboard and says where it is.
-///
-/// `retry` says how to move a recording that could not be moved.
-async fn hand_over(desktop: &Desktop, delivered: Delivered, retry: &str) {
+async fn hand_over(desktop: &Desktop, delivered: Delivered) {
     let Delivered { folder, not_moved } = delivered;
     let path = folder.display().to_string();
     // The folder's path on stdout lets scripts and tests pick it up; a closed terminal has none.
@@ -457,26 +485,11 @@ async fn hand_over(desktop: &Desktop, delivered: Delivered, retry: &str) {
         None => body,
         Some(err) => {
             tracing::warn!(?err, "failed to move the recording");
-            format!("{body} But {err:#}. {retry}")
+            format!("{body} But {err:#}. {TRIES_AGAIN}")
         }
     };
     notify(desktop, "Recording ready", &body, Some(&folder)).await;
     tracing::info!(folder = %path, "recording ready");
-}
-
-/// Says which takes were never finished, and how to finish them.
-async fn report_left_behind(desktop: Arc<Desktop>, folders: Vec<PathBuf>, recover_command: String) {
-    for folder in folders {
-        tracing::warn!(folder = %folder.display(), "a recording was never finished");
-        let body = in_a_terminal(&recover_command, &folder);
-        notify(
-            &desktop,
-            "A recording is not finished",
-            &body,
-            Some(&folder),
-        )
-        .await;
-    }
 }
 
 /// Says why a press started no recording while the last one is still being saved.

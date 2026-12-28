@@ -85,12 +85,7 @@ impl Daemon {
                 endpoint = "http://127.0.0.1:{port}/v1"
             "#, recordings = home.path().join("recordings").display(), port = transcriber()?},
         )?;
-        let mut process = screenyap(home.path())
-            .env("RUST_LOG", "screenyap=debug")
-            .env("NO_COLOR", "1")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+        let mut process = screenyap(home.path())?;
         let mut daemon = Self {
             log: Log::follow(process.stderr.take())?,
             folders: Log::follow(process.stdout.take())?,
@@ -101,9 +96,9 @@ impl Daemon {
         Ok(daemon)
     }
 
-    /// Kills screenyap in the middle of a take, and returns the take's folder once `screenyap
-    /// recover` has finished it.
-    pub fn killed_and_recovered(&mut self) -> eyre::Result<PathBuf> {
+    /// Kills screenyap in the middle of a take and starts it again, and returns the take's folder
+    /// once the new one has finished it.
+    pub fn killed_and_started_again(&mut self) -> eyre::Result<PathBuf> {
         self.process.kill()?;
         self.process.wait()?;
         let recordings = self.home.path().join("recordings");
@@ -111,27 +106,16 @@ impl Daemon {
             !recordings.exists(),
             "the user's folder shows a take that is not finished"
         );
-        let mut lines = self.log.read.iter();
-        let (_, folder) = lines
-            .find(|line| line.contains("recording started"))
-            .and_then(|line| line.split_once("folder="))
+        self.process = screenyap(self.home.path())?;
+        self.log = Log::follow(self.process.stderr.take())?;
+        self.folders = Log::follow(self.process.stdout.take())?;
+        let finished = self.log.wait_for("finished an earlier recording")?;
+        let (_, folder) = finished
+            .split_once("folder=")
             .ok_or_eyre("the log does not say where the take is")?;
-        let (folder, _) = folder
-            .split_once(" kind=")
-            .ok_or_eyre("the folder does not end")?;
-        let recovered = screenyap(self.home.path())
-            .arg("recover")
-            .arg(folder)
-            .stderr(Stdio::inherit())
-            .output()?;
-        assert!(
-            recovered.status.success(),
-            "screenyap recover failed: {}",
-            recovered.status
-        );
-        let moved = PathBuf::from(String::from_utf8(recovered.stdout)?.trim_end());
-        assert_eq!(moved.parent(), Some(recordings.as_path()));
-        Ok(moved)
+        let folder = PathBuf::from(folder);
+        assert_eq!(folder.parent(), Some(recordings.as_path()));
+        Ok(folder)
     }
 
     /// The folder of the take that was just stopped, once it is finished.
@@ -142,17 +126,20 @@ impl Daemon {
     }
 }
 
-/// screenyap with the configuration in `home`, where it also keeps its own files, such as the takes
-/// it makes and which monitor was shared.
-fn screenyap(home: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_screenyap"));
-    command
+/// Starts screenyap with the configuration in `home`, where it also keeps its own files, such as
+/// the takes it makes and which monitor was shared.
+fn screenyap(home: &Path) -> std::io::Result<Child> {
+    Command::new(env!("CARGO_BIN_EXE_screenyap"))
         .arg("--config")
         .arg(home.join("config.toml"))
         .env("HOME", home)
         .env("XDG_STATE_HOME", home)
-        .env("XDG_DATA_HOME", home);
-    command
+        .env("XDG_DATA_HOME", home)
+        .env("RUST_LOG", "screenyap=debug")
+        .env("NO_COLOR", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
 }
 
 impl Drop for Daemon {

@@ -9,12 +9,13 @@ use std::path::{Path, PathBuf};
 use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
 
 use crate::arec;
+use crate::platform;
 
 use super::room;
 use super::stills::FRAMES_DIR;
 
-/// The sole right to finish a recording folder, held by the daemon from a take's start until its
-/// folder is finished and moved, or by `recover`.
+/// The sole right to finish a recording folder, held until the folder is finished and moved: by
+/// the daemon, from a take's start or from when it finds the take left behind, or by `recover`.
 ///
 /// It is a lock on the folder's video, which the system lets go of when the process ends, so a
 /// folder whose daemon crashed can be recovered.
@@ -72,16 +73,38 @@ pub(super) fn is_at_workplace(folder: &Path) -> bool {
     workplace.is_ok_and(|workplace| folder.parent() == Some(&workplace))
 }
 
-/// The takes at the workplace that nobody is working on: those whose daemon died, that could not be
-/// finished, or that could not be moved.
-pub fn left_behind() -> Vec<PathBuf> {
+/// A take at the workplace that nobody was working on: its daemon died, or it could not be
+/// finished or moved.
+///
+/// It holds the claim, so nobody else finishes the take meanwhile.
+#[derive(Debug)]
+pub struct LeftBehind {
+    pub(super) folder: PathBuf,
+    pub(super) claim: Claim,
+}
+
+impl LeftBehind {
+    /// Where the take is.
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+}
+
+/// The takes that were left behind.
+///
+/// This is asked before the first take starts, since a take that is starting has a video before it
+/// has a claim, and would be taken for one of them.
+pub fn left_behind() -> Vec<LeftBehind> {
     let entries = workplace().and_then(|workplace| Ok(std::fs::read_dir(workplace)?));
     entries
         .inspect_err(|err| tracing::debug!(?err, "no takes were left behind"))
         .into_iter()
         .flatten()
-        .filter_map(|entry| Some(entry.ok()?.path()))
-        .filter(|folder| Claim::take(folder).is_ok())
+        .filter_map(|entry| {
+            let folder = entry.ok()?.path();
+            let claim = Claim::take(&folder).ok()?;
+            Some(LeftBehind { folder, claim })
+        })
         .collect()
 }
 
@@ -96,11 +119,12 @@ pub(super) fn create(name: &str) -> eyre::Result<PathBuf> {
         "the disk is nearly full; make room in {}",
         workplace.display()
     );
-    let folder = with_free_name(&workplace, name, |folder| std::fs::create_dir(folder))
-        .wrap_err_with(|| format!("failed to create a folder in {}", workplace.display()))?;
+    let folder = free_path(&workplace, name)
+        .wrap_err_with(|| format!("failed to find a name in {}", workplace.display()))?;
     let frames = folder.join(FRAMES_DIR);
-    std::fs::create_dir(&frames)
-        .wrap_err_with(|| format!("failed to create {}", frames.display()))?;
+    for dir in [&folder, &frames] {
+        std::fs::create_dir(dir).wrap_err_with(|| format!("failed to create {}", dir.display()))?;
+    }
     Ok(folder)
 }
 
@@ -140,8 +164,9 @@ fn move_into(folder: &Path, output_dir: &Path) -> eyre::Result<PathBuf> {
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_eyre("the folder has no name")?;
+    // The user gets the path that this returns, which has to lead to the folder from anywhere.
     let output_dir = std::path::absolute(output_dir)?;
-    create_synced(&output_dir)?;
+    std::fs::create_dir_all(&output_dir)?;
     match rename(folder, &output_dir, name) {
         Err(err) if err.kind() == ErrorKind::CrossesDevices => {
             Ok(move_to_other_disk(folder, &output_dir, name)?)
@@ -150,85 +175,78 @@ fn move_into(folder: &Path, output_dir: &Path) -> eyre::Result<PathBuf> {
     }
 }
 
-/// Creates the folder `dir` and every missing one above it, and waits until the disk has them.
-fn create_synced(dir: &Path) -> std::io::Result<()> {
-    let Some(parent) = dir.parent().filter(|_| !dir.is_dir()) else {
-        return Ok(());
-    };
-    create_synced(parent)?;
-    std::fs::create_dir(dir)?;
-    sync(parent)
-}
-
-/// Moves `folder` into `dir` on the same disk.
+/// Renames `folder`, which is on the same disk as `dir`, to the first free name for `name` there.
+///
+/// A name that is taken after it was found free costs nobody anything: the rename replaces an
+/// empty folder at most, and fails otherwise.
 fn rename(folder: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
-    // A rename replaces an empty folder at most, so it never costs another take anything.
-    with_free_name(dir, name, |target| std::fs::rename(folder, target))
+    let renamed = free_path(dir, name)?;
+    std::fs::rename(folder, &renamed)?;
+    Ok(renamed)
 }
 
 /// Moves `folder` into `dir` on another disk, through a copy under a hidden name.
 ///
 /// The original goes last, once the copy is sure to survive a crash of the system.
+/// That is asked of the whole disk, not of the folders known to be new, so it holds whatever else
+/// on the way to the copy the disk did not have yet, such as a new `dir`.
+///
+/// A crash before the original is gone can leave the take in both places, and the next attempt
+/// then delivers it a second time.
 fn move_to_other_disk(folder: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
     // Readable as any folder the user makes, as the umask allows, not only by the user.
     let copy = tempfile::Builder::new()
         .prefix(".screenyap-")
         .permissions(std::fs::Permissions::from_mode(0o777))
         .tempdir_in(dir)?;
-    copy_synced(folder, copy.path())?;
+    copy_into(folder, copy.path())?;
+    // The disk has the whole copy before the copy has its name.
+    platform::sync_disk(copy.path())?;
     // From here on, the cleanup of the hidden name finds nothing there.
     let delivered = rename(copy.path(), dir, name)?;
-    sync(dir)?;
+    platform::sync_disk(&delivered)?;
     if let Err(err) = std::fs::remove_dir_all(folder) {
         tracing::warn!(?err, folder = %folder.display(), "failed to remove the original");
     }
     Ok(delivered)
 }
 
-/// Copies what is in the folder `from` into the folder `to`, and waits until the disk has it.
-fn copy_synced(from: &Path, to: &Path) -> std::io::Result<()> {
+/// Copies what is in the folder `from` into the folder `to`, and fails when the disk could not
+/// write one of the files.
+fn copy_into(from: &Path, to: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
         let copy = to.join(entry.file_name());
         if entry.file_type()?.is_dir() {
             std::fs::create_dir(&copy)?;
-            copy_synced(&entry.path(), &copy)?;
+            copy_into(&entry.path(), &copy)?;
         } else {
             std::fs::copy(entry.path(), &copy)?;
-            sync(&copy)?;
+            // A write that fails later, as on a network disk that is full, is reported here.
+            // The wait for the whole disk reports none before Linux 5.8.
+            File::open(&copy)?.sync_all()?;
         }
     }
-    sync(to)
+    Ok(())
 }
 
-/// Waits until the disk has a file, or what a folder lists.
-fn sync(path: &Path) -> std::io::Result<()> {
-    File::open(path)?.sync_all()
-}
-
-/// Does `make`, which creates a folder, with the first free path for `name` in the folder `dir`:
-/// the name itself, or else with a numbered suffix.
-fn with_free_name(
-    dir: &Path,
-    name: &str,
-    make: impl Fn(&Path) -> std::io::Result<()>,
-) -> std::io::Result<PathBuf> {
+/// The first path in the folder `dir` that nothing has, be it a folder, a file or a link that
+/// leads nowhere: `name` itself, or else with a numbered suffix.
+///
+/// # Errors
+///
+/// Returns an error when `dir` cannot be looked into, such as when it is no folder.
+fn free_path(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
     let mut path = dir.join(name);
     let mut attempt = 1_u32;
+    // This ends, since every round finds one more of the names in `dir`.
     loop {
-        match make(&path) {
-            Ok(()) => return Ok(path),
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    ErrorKind::AlreadyExists
-                        | ErrorKind::DirectoryNotEmpty
-                        | ErrorKind::NotADirectory
-                ) =>
-            {
+        match path.symlink_metadata() {
+            Ok(_) => {
                 attempt += 1;
                 path = dir.join(format!("{name}-{attempt}"));
             }
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(path),
             Err(err) => return Err(err),
         }
     }
@@ -272,22 +290,38 @@ mod tests {
         Ok(())
     }
 
-    /// Takes with the same name, such as from two computers that share the folder, all stay, also
-    /// one that is a link to where it was put away.
+    /// A take never replaces what has its name, be it another take, such as from a second computer
+    /// that shares the folder, a file or a link that leads nowhere.
     #[test]
-    fn a_delivered_take_never_replaces_another() -> eyre::Result<()> {
+    fn a_delivered_take_never_replaces_anything() -> eyre::Result<()> {
         let dir = tempfile::tempdir()?;
         let output_dir = dir.path().join("synced").join("recordings");
         let first = move_into(&take(dir.path(), "first")?, &output_dir)?;
+        let file = output_dir.join(format!("{NAME}-2"));
+        let link = output_dir.join(format!("{NAME}-3"));
+        std::fs::write(&file, "a file")?;
+        std::os::unix::fs::symlink("nowhere", &link)?;
+
         let second = move_into(&take(dir.path(), "second")?, &output_dir)?;
         assert_eq!(first, output_dir.join(NAME));
-        assert_eq!(second, output_dir.join(format!("{NAME}-2")));
+        assert_eq!(second, output_dir.join(format!("{NAME}-4")));
         assert!(holds(&first, "first")? && holds(&second, "second")?);
+        assert_eq!(std::fs::read_to_string(&file)?, "a file");
+        assert!(link.symlink_metadata()?.is_symlink());
+        Ok(())
+    }
 
-        std::os::unix::fs::symlink(&first, output_dir.join(format!("{NAME}-3")))?;
-        let third = move_into(&take(dir.path(), "third")?, &output_dir)?;
-        assert_eq!(third, output_dir.join(format!("{NAME}-4")));
-        assert!(holds(&first, "first")? && holds(&third, "third")?);
+    /// A take that cannot be moved stays whole, and looking for a free name where there is no
+    /// folder ends with an error rather than never.
+    #[test]
+    fn a_take_stays_when_the_recordings_folder_is_none() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let folder = take(dir.path(), "take")?;
+        let output_dir = dir.path().join("recordings");
+        std::fs::write(&output_dir, "a file")?;
+        assert!(move_into(&folder, &output_dir).is_err());
+        assert!(free_path(&output_dir, NAME).is_err());
+        assert!(holds(&folder, "take")?);
         Ok(())
     }
 

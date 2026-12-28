@@ -30,7 +30,7 @@ mod strips;
 
 pub use document::recover;
 use folder::Claim;
-pub use folder::left_behind;
+pub use folder::{LeftBehind, left_behind};
 
 /// How long the ink takes to reach the capture once the overlay shows it again, which the cut
 /// waits out so that the frames after it show the ink: a few frames at 60 per second.

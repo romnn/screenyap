@@ -73,11 +73,11 @@ enum Command {
         #[arg(long, value_enum)]
         keyboard_access: Option<KeyboardAccess>,
     },
-    /// Finishes a take that did not finish: transcribes its recording.mp4 and writes its
-    /// recording.arec, which says what was lost, moves the folder to where finished recordings go,
-    /// and prints where it is.
+    /// Finishes a take that did not finish, as screenyap does when it starts: transcribes its
+    /// recording.mp4 and writes its recording.arec, which says what was lost, moves the folder to
+    /// where finished recordings go, and prints where it is.
     Recover {
-        /// The recording folder, which screenyap names when it starts.
+        /// The take's folder, as the notification about it names it.
         folder: PathBuf,
     },
 }
@@ -100,14 +100,6 @@ fn main() -> eyre::Result<()> {
 }
 
 fn run(options: Options) -> eyre::Result<()> {
-    // The configuration says where a recording goes, so finishing one needs the same.
-    let recover_command = match &options.config {
-        Some(config) => {
-            let config = std::path::absolute(config)?;
-            format!(r#"screenyap --config "{}" recover"#, config.display())
-        }
-        None => "screenyap recover".to_owned(),
-    };
     let config_path = options
         .config
         .or_else(config::default_path)
@@ -156,7 +148,6 @@ fn run(options: Options) -> eyre::Result<()> {
         keys: KeyTracker::new(config.bindings()?),
         transcriber: Transcriber::new(&config.transcription, api_key)?,
         output_dir: config.output_dir(),
-        recover_command,
         sounds: config.sounds(),
     };
     platform::block_on(&runtime, daemon::run(options))
