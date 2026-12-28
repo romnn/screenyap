@@ -860,6 +860,8 @@ pub(super) async fn wait_for_start(
 mod tests {
     use std::sync::atomic::AtomicU32;
 
+    use gst::glib;
+
     use super::*;
     use crate::video::VideoSize;
 
@@ -934,6 +936,105 @@ mod tests {
         // Nothing takes the frames here, which the appsink would otherwise wait for at the end.
         element(&pipeline, "frames")?.set_property("wait-on-eos", false);
         Ok(pipeline)
+    }
+
+    /// A microphone that delivers its first audio at once, ahead of the clock.
+    mod eager {
+        use std::sync::LazyLock;
+
+        use gst_audio::gst_base::subclass::prelude::*;
+        use gst_audio::subclass::prelude::*;
+        use gst_audio::{AudioCapsBuilder, AudioRingBufferSpec, AudioSrc};
+        use gstreamer_audio as gst_audio;
+        use {gst::LoggableError, gst::glib, gstreamer as gst};
+
+        #[derive(Default)]
+        pub struct Microphone;
+
+        #[glib::object_subclass]
+        impl ObjectSubclass for Microphone {
+            const NAME: &'static str = "ScreenyapEagerMicrophone";
+            type Type = super::EagerMicrophone;
+            type ParentType = AudioSrc;
+        }
+
+        impl ObjectImpl for Microphone {}
+        impl GstObjectImpl for Microphone {}
+        impl ElementImpl for Microphone {
+            fn pad_templates() -> &'static [gst::PadTemplate] {
+                static TEMPLATES: LazyLock<Vec<gst::PadTemplate>> = LazyLock::new(|| {
+                    let caps = AudioCapsBuilder::new_interleaved()
+                        .format(gst_audio::AUDIO_FORMAT_S16)
+                        .rate(48_000)
+                        .channels(1)
+                        .build();
+                    let (direction, presence) = (gst::PadDirection::Src, gst::PadPresence::Always);
+                    vec![gst::PadTemplate::new("src", direction, presence, &caps).unwrap()]
+                });
+                &TEMPLATES
+            }
+        }
+        impl BaseSrcImpl for Microphone {}
+        impl AudioBaseSrcImpl for Microphone {}
+        impl AudioSrcImpl for Microphone {
+            fn open(&self) -> Result<(), LoggableError> {
+                Ok(())
+            }
+
+            fn prepare(&self, _: &mut AudioRingBufferSpec) -> Result<(), LoggableError> {
+                Ok(())
+            }
+
+            fn unprepare(&self) -> Result<(), LoggableError> {
+                Ok(())
+            }
+
+            fn close(&self) -> Result<(), LoggableError> {
+                Ok(())
+            }
+
+            fn read(
+                &self,
+                audio: &mut [u8],
+            ) -> Result<(u32, Option<gst::ClockTime>), LoggableError> {
+                audio.fill(0);
+                Ok((u32::try_from(audio.len()).unwrap(), None))
+            }
+        }
+    }
+
+    glib::wrapper! {
+        pub struct EagerMicrophone(ObjectSubclass<eager::Microphone>)
+            @extends gst_audio::AudioSrc, gst_audio::AudioBaseSrc, gst_audio::gst_base::PushSrc,
+                gst_audio::gst_base::BaseSrc, gst::Element, gst::Object;
+    }
+
+    /// Audio that is ahead of the clock when a capture starts gets a time near the start, which
+    /// becomes the file's time zero.
+    ///
+    /// GStreamer without our patch puts it 11930 hours later.
+    #[test]
+    fn the_first_audio_can_be_ahead_of_the_clock() -> eyre::Result<()> {
+        gst::init()?;
+        let microphone = glib::Object::new::<EagerMicrophone>();
+        // The first buffer takes five of the device's pieces of 10 ms, all there at once.
+        microphone.set_property("blocksize", 5 * 960_u32);
+        let audio = gst_app::AppSink::builder().sync(false).build();
+        let pipeline = gst::Pipeline::new();
+        pipeline.add_many([microphone.upcast_ref(), audio.upcast_ref::<gst::Element>()])?;
+        microphone.link(&audio)?;
+        pipeline.use_clock(Some(&gst::SystemClock::obtain()));
+        pipeline.set_state(gst::State::Playing)?;
+        let first = audio
+            .pull_sample()?
+            .buffer()
+            .and_then(|buffer| buffer.pts());
+        pipeline.set_state(gst::State::Null)?;
+        assert!(
+            first.is_some_and(|first| first < gst::ClockTime::SECOND),
+            "the first audio is at {first:?}"
+        );
+        Ok(())
     }
 
     /// Set in the child process that [`a_capture_killed_mid_take_leaves_a_video_that_plays`]
