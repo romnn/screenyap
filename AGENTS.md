@@ -27,6 +27,7 @@ Everything runs through [Task](https://taskfile.dev) (`taskfile.yaml`); run a `t
 | `task test` | unit tests (nextest, `default` profile) |
 | `task test:integration` | end-to-end tests that record a real desktop session |
 | `task test:integration:sway` | end-to-end tests that record whole takes in a headless Sway |
+| `task test:integration:gnome` | the same tests in a headless GNOME, with the extension |
 | `task test:integration:takes` | the same tests in the desktop they are started in, as on a Mac |
 | `task lint:fc` | the lint gate: clippy on Linux and macOS targets, then ast-grep |
 | `task format` | `cargo fmt --all` |
@@ -49,7 +50,7 @@ Stop a traced daemon with one Ctrl-C or SIGTERM, which finishes the trace; a sec
 Unit tests are fast and hermetic and run in the `default` nextest profile.
 End-to-end tests drive a real session with injected input and live in modules named `integration_tests`, which only the `integration` and `ci` profiles run ([ADR 10](adr/0010-ci-records-real-drawings-end-to-end-on-every-platform.md)).
 An end-to-end test that cannot capture, inject input or draw fails; it never skips.
-Whole takes (`crates/screenyap/tests/takes/`) run the real binary with a keyboard and a mouse of their own, in the headless desktop that `scripts/sway-desktop.sh` starts, or on macOS in the one of whoever is logged in.
+Whole takes (`crates/screenyap/tests/takes/`) run the real binary with a keyboard and a mouse of their own, in a headless desktop that `scripts/headless-desktop.sh` starts, or on macOS in the one of whoever is logged in.
 Every program on the machine that reads keyboards gets what they type, also outside that desktop, so they run only with `SCREENYAP_TEST_KEYBOARD=1`, which belongs on a machine nobody works on, such as a CI runner or a virtual machine.
 
 ## Code map

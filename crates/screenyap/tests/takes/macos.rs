@@ -18,6 +18,10 @@ pub const READY: &str = "shown";
 pub const PRESSED: &str = "pressed";
 pub const RELEASED: &str = "released";
 
+/// What the app writes once it has the mouse again after a drawing: nothing, as screenyap leaves the
+/// mouse to the apps when it reads the chord's release, which comes before the next event.
+pub const GIVEN_BACK: Option<&str> = None;
+
 /// Whether a document lists the clicks that reached the apps.
 pub const LISTS_CLICKS: bool = true;
 
@@ -122,7 +126,6 @@ impl Desktop {
     }
 }
 
-/// A small program of the test's own, since macOS has none that does this.
 pub fn app() -> Command {
     let mut app = Command::new("swift");
     app.arg(concat!(
@@ -132,9 +135,8 @@ pub fn app() -> Command {
     app
 }
 
-/// Does nothing: screenyap leaves the mouse to the apps as it reads the chord's release, which
-/// comes before the next event.
-#[expect(clippy::unnecessary_wraps, reason = "waiting can fail elsewhere")]
-pub fn await_pointer_back(_app: &mut Log) -> eyre::Result<()> {
+/// Waits until the overlay has the mouse, which screenyap decides before any app sees an event.
+pub fn await_overlay(_app: &mut Log, daemon: &mut Log) -> eyre::Result<()> {
+    daemon.wait_for("the overlay has the pointer")?;
     Ok(())
 }

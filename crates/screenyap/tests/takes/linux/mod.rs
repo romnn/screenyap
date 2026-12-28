@@ -21,6 +21,10 @@ pub const READY: &str = ENTERED;
 pub const PRESSED: &str = "(left), state: 1 (pressed)";
 pub const RELEASED: &str = "(left), state: 0 (released)";
 const ENTERED: &str = "wl_pointer] enter:";
+
+/// What the app writes once it has the mouse again after a drawing.
+pub const GIVEN_BACK: Option<&str> = Some(ENTERED);
+
 const LEFT: &str = "wl_pointer] leave:";
 
 /// Whether a document lists the clicks that reached the apps, which nobody can tell under Wayland.
@@ -103,9 +107,9 @@ pub fn app() -> Command {
     app
 }
 
-/// Waits until the app has the mouse again after a drawing.
-pub fn await_pointer_back(app: &mut Log) -> eyre::Result<()> {
-    app.wait_for(ENTERED)?;
+/// Waits until the overlay has the mouse, which the app loses then.
+pub fn await_overlay(app: &mut Log, _daemon: &mut Log) -> eyre::Result<()> {
+    app.wait_for(LEFT)?;
     Ok(())
 }
 

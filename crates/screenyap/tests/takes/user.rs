@@ -80,10 +80,20 @@ impl User {
         // The mouse lies still from before the chord to the press.
         self.move_to(from)?;
         self.hold(chord)?;
-        daemon.log.wait_for("the overlay has the pointer")?;
+        self.wait_for_overlay(daemon)?;
         self.drag([from, to])?;
         self.let_go(chord)?;
         daemon.log.wait_for("drawing finished")?;
+        self.wait_for_app()
+    }
+
+    /// Waits until the overlay has the mouse.
+    pub fn wait_for_overlay(&mut self, daemon: &mut Daemon) -> eyre::Result<()> {
+        platform::await_overlay(&mut self.app.log, &mut daemon.log)
+    }
+
+    /// Waits until the app has the mouse again.
+    pub fn wait_for_app(&mut self) -> eyre::Result<()> {
         if let Some(line) = platform::GIVEN_BACK {
             self.app.log.wait_for(line)?;
         }

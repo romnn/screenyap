@@ -1,8 +1,8 @@
 //! Records whole takes with the real binary, as a user does: with a keyboard, a mouse and a look
 //! at the folder afterwards.
 //!
-//! They run in the desktops that `scripts/headless-desktop.sh` starts, or on macOS, and need `ffmpeg` and
-//! `arec-validate` there.
+//! They run in the desktops that `scripts/headless-desktop.sh` starts, or on macOS, and need
+//! `ffmpeg` and `arec-validate` there.
 
 mod daemon;
 mod take;
@@ -32,7 +32,7 @@ const fn at(x: f64, y: f64) -> Point {
 }
 
 /// A size in pixels.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
 struct Size {
     width: u32,
     height: u32,
@@ -106,7 +106,7 @@ mod integration_tests {
         std::thread::sleep(LOST + PAUSE);
         let recorded = started.elapsed();
         let folder = daemon.killed_and_recovered()?;
-        holds_until_cut_off(folder, recorded.saturating_sub(LOST), &Drawn::Pen(PEN))
+        holds_until_cut_off(&folder, recorded.saturating_sub(LOST), &Drawn::Pen(PEN))
     }
 
     #[test]
@@ -121,11 +121,12 @@ mod integration_tests {
         let mut daemon = Daemon::start()?;
         user.move_to(corner)?;
         user.press_together(&RECORD_WINDOW)?;
-        daemon.log.wait_for("the overlay has the pointer")?;
+        user.wait_for_overlay(&mut daemon)?;
         // A click with an unsteady hand chooses nothing.
         user.drag([corner, at(corner.x + 0.002, corner.y + 0.002)])?;
         user.move_to(corner)?;
         user.drag(AREA)?;
+        user.wait_for_app()?;
         user.see_it_start(&mut daemon)?;
 
         user.draw(&mut daemon, &[Key::Ctrl], PEN.map(on_the_monitor))?;
@@ -133,6 +134,8 @@ mod integration_tests {
 
         user.press_together(&RECORD_WINDOW)?;
         let take = Take::open(daemon.delivered()?)?;
+        assert_eq!(user.clicks_in_the_app(), 0);
+        take.lists_clicks(&[]);
         let Size { width, height } = user.monitor()?;
         let half = Size {
             width: width / 2,
