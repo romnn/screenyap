@@ -2,7 +2,6 @@
 
 use std::fs::File;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre::{self, OptionExt as _};
@@ -17,11 +16,17 @@ use smithay_client_toolkit::reexports::client::{
 use smithay_client_toolkit::reexports::protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1;
 use smithay_client_toolkit::reexports::protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
 
-use super::daemon::{Daemon, lines};
+use super::daemon::{Daemon, Log};
+use super::{Point, Size, at};
 
 const PRIMARY_BUTTON: u32 = 0x110;
 
-/// How long a user takes from one key or movement of the mouse to the next.
+/// What the app writes when the mouse comes to it, and for each press of a button and its release.
+const ENTERED: &str = "wl_pointer] enter:";
+const PRESSED: &str = "(pressed)";
+const RELEASED: &str = "(released)";
+
+/// How long a user takes from one movement of the mouse to the next.
 const BEAT: Duration = Duration::from_millis(20);
 
 /// The keys the recording and drawing chords are made of.
@@ -57,22 +62,26 @@ pub struct User {
 }
 
 impl User {
-    /// Connects the mouse, opens the app and plugs in the keyboard, last, since every program
-    /// that reads keyboards gets what is typed on it.
+    /// Connects the mouse, opens the app and plugs in the keyboard.
     pub fn sit_down() -> eyre::Result<Self> {
+        assert!(
+            std::env::var_os("SCREENYAP_TEST_KEYBOARD").is_some(),
+            "every program on this machine that reads keyboards, in any desktop, gets what this \
+             types; set SCREENYAP_TEST_KEYBOARD=1 only where nobody works"
+        );
         let connection = Connection::connect_to_env()?;
         let (globals, queue) = registry_queue_init::<Deaf>(&connection)?;
         let queue = queue.handle();
         let pointers: ZwlrVirtualPointerManagerV1 = globals.bind(&queue, 1..=1, ())?;
         let pointer = pointers.create_virtual_pointer(None, &queue, ());
-        let app = App::open()?;
         let mut user = Self {
             keyboard: keyboard()?,
             connection,
             pointer,
-            app,
+            app: App::open()?,
         };
-        user.move_to((0.5, 0.5))?;
+        user.move_to(at(0.5, 0.5))?;
+        user.app.log.wait_for(ENTERED)?;
         Ok(user)
     }
 
@@ -91,39 +100,49 @@ impl User {
         &mut self,
         daemon: &mut Daemon,
         chord: &[Key],
-        [from, to]: [(f64, f64); 2],
+        [from, to]: [Point; 2],
     ) -> eyre::Result<()> {
         // The mouse lies still from before the chord to the press.
         self.move_to(from)?;
         self.hold(chord)?;
-        daemon.wait_for("the overlay has the pointer")?;
+        daemon.log.wait_for("the overlay has the pointer")?;
         self.drag([from, to])?;
         self.let_go(chord)?;
-        daemon.wait_for("drawing finished")
+        daemon.log.wait_for("drawing finished")?;
+        self.app.log.wait_for(ENTERED)?;
+        Ok(())
     }
 
-    pub fn drag(&mut self, [from, to]: [(f64, f64); 2]) -> eyre::Result<()> {
+    /// Drags from the first point, where the mouse is, to the second.
+    pub fn drag(&mut self, [from, to]: [Point; 2]) -> eyre::Result<()> {
         const STEPS: u32 = 20;
-        self.move_to(from)?;
         self.button(ButtonState::Pressed)?;
         for step in 1..=STEPS {
             let done = f64::from(step) / f64::from(STEPS);
-            self.move_to((
-                from.0 + (to.0 - from.0) * done,
-                from.1 + (to.1 - from.1) * done,
+            self.move_to(at(
+                from.x + (to.x - from.x) * done,
+                from.y + (to.y - from.y) * done,
             ))?;
         }
         self.button(ButtonState::Released)
     }
 
-    pub fn click(&mut self, at: (f64, f64)) -> eyre::Result<()> {
+    /// Clicks in the app.
+    pub fn click(&mut self, at: Point) -> eyre::Result<()> {
         self.move_to(at)?;
         self.button(ButtonState::Pressed)?;
-        self.button(ButtonState::Released)
+        self.button(ButtonState::Released)?;
+        self.app.log.wait_for(RELEASED)?;
+        Ok(())
+    }
+
+    /// How many clicks the app got since it was opened.
+    pub fn clicks_in_the_app(&mut self) -> usize {
+        self.app.log.count(PRESSED)
     }
 
     /// The monitor's width and height in pixels, as the user sees it.
-    pub fn monitor() -> eyre::Result<(u32, u32)> {
+    pub fn monitor() -> eyre::Result<Size> {
         #[derive(serde::Deserialize)]
         struct Output {
             scale: f64,
@@ -145,16 +164,10 @@ impl User {
             reason = "a monitor's size is a small whole number"
         )]
         let pixels = |length: f64| (length * scale).round() as u32;
-        Ok((pixels(rect.width), pixels(rect.height)))
-    }
-
-    /// How many clicks the app got since it was opened.
-    pub fn clicks_in_the_app(&self) -> usize {
-        self.app
-            .events
-            .try_iter()
-            .filter(|event| event.contains("button:") && event.contains("(pressed)"))
-            .count()
+        Ok(Size {
+            width: pixels(rect.width),
+            height: pixels(rect.height),
+        })
     }
 
     fn hold(&mut self, keys: &[Key]) -> eyre::Result<()> {
@@ -169,11 +182,10 @@ impl User {
         // `emit` ends what it sends with a report, as a keyboard does.
         self.keyboard
             .emit(&[InputEvent::new(EventType::KEY.0, key.code().0, value)])?;
-        std::thread::sleep(BEAT);
         Ok(())
     }
 
-    fn move_to(&mut self, (x, y): (f64, f64)) -> eyre::Result<()> {
+    pub fn move_to(&mut self, Point { x, y }: Point) -> eyre::Result<()> {
         /// What a position is given out of.
         const WHOLE: u32 = 10_000;
         #[expect(
@@ -202,7 +214,7 @@ impl User {
 
 /// Plugs in a keyboard, and waits until screenyap can read it.
 fn keyboard() -> eyre::Result<VirtualDevice> {
-    // Those of a usual keyboard.
+    // More than the tests type, as on any keyboard.
     let keys: AttributeSet<KeyCode> = (1..128).map(KeyCode::new).collect();
     let mut keyboard = VirtualDevice::builder()?
         .name("screenyap test keyboard")
@@ -224,26 +236,24 @@ fn keyboard() -> eyre::Result<VirtualDevice> {
     Ok(keyboard)
 }
 
-/// `wev`, which prints every event it gets.
+/// `wev`, whose window has a pattern of light and dark squares, and which writes every event it
+/// gets.
 struct App {
     process: Child,
-    events: Receiver<String>,
+    log: Log,
 }
 
 impl App {
     fn open() -> eyre::Result<Self> {
-        // Without `stdbuf` it prints only once its buffer is full.
+        // Without `stdbuf` it writes only once its buffer is full.
         let mut process = Command::new("stdbuf")
             .args(["-oL", "wev"])
             .stdout(Stdio::piped())
             .spawn()?;
-        let events = lines(process.stdout.take());
-        // Its window shows once the compositor says how large it is.
-        while !events
-            .recv_timeout(Duration::from_secs(10))?
-            .contains("configure")
-        {}
-        Ok(Self { process, events })
+        Ok(Self {
+            log: Log::follow(process.stdout.take())?,
+            process,
+        })
     }
 }
 

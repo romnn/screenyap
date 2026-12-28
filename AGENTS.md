@@ -48,7 +48,8 @@ Stop a traced daemon with one Ctrl-C or SIGTERM, which finishes the trace; a sec
 Unit tests are fast and hermetic and run in the `default` nextest profile.
 End-to-end tests drive a real session with injected input and live in modules named `integration_tests`, which only the `integration` and `ci` profiles run ([ADR 10](adr/0010-ci-records-real-drawings-end-to-end-on-every-platform.md)).
 An end-to-end test that cannot capture, inject input or draw fails; it never skips.
-Whole takes (`crates/screenyap/tests/takes/`) run the real binary with a keyboard and a mouse of their own, in a headless desktop that a script such as `scripts/sway-desktop.sh` starts; run them on a machine nobody works on, since every program that reads keyboards gets what they type.
+Whole takes (`crates/screenyap/tests/takes/`) run the real binary with a keyboard and a mouse of their own, in the headless desktop that `scripts/sway-desktop.sh` starts.
+Every program on the machine that reads keyboards gets what they type, also outside that desktop, so they run only with `SCREENYAP_TEST_KEYBOARD=1`, which belongs on a machine nobody works on, such as a CI runner or a virtual machine.
 
 ## Code map
 

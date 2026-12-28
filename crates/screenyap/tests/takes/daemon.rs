@@ -7,20 +7,69 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use color_eyre::eyre::{self, WrapErr as _};
+use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
 use indoc::formatdoc;
 
-/// What the transcriber hears in every recording.
+/// What the transcriber answers, whatever it hears.
 pub const SPOKEN: &str = "this button is too small";
 
 /// Long enough for a loaded machine, since nothing here should ever take it.
 const PATIENCE: Duration = Duration::from_secs(30);
 
+/// What a program writes, line by line, which goes to the test's own output too.
+pub struct Log {
+    lines: Receiver<String>,
+    read: Vec<String>,
+}
+
+impl Log {
+    /// Follows `stream`, which the program was started with.
+    pub fn follow(stream: Option<impl Read + Send + 'static>) -> eyre::Result<Self> {
+        let stream = BufReader::new(stream.ok_or_eyre("the program's output is not piped")?);
+        let (sender, lines) = channel();
+        std::thread::spawn(move || {
+            for line in stream.lines().map_while(Result::ok) {
+                eprintln!("{line}");
+                if sender.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(Self {
+            lines,
+            read: Vec::new(),
+        })
+    }
+
+    /// Waits for a line with `what`, after the one that the last wait ended with.
+    pub fn wait_for(&mut self, what: &str) -> eyre::Result<&str> {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = self
+                .lines
+                .recv_timeout(left)
+                .wrap_err_with(|| format!("nobody ever wrote {what:?}"))?;
+            let found = line.contains(what);
+            self.read.push(line);
+            if found {
+                return self.read.last().map(String::as_str).ok_or_eyre("no line");
+            }
+        }
+    }
+
+    /// How many of the lines so far have `what`.
+    pub fn count(&mut self, what: &str) -> usize {
+        self.read.extend(self.lines.try_iter());
+        self.read.iter().filter(|line| line.contains(what)).count()
+    }
+}
+
 /// A running daemon, which is killed when this is dropped.
 pub struct Daemon {
     process: Child,
-    log: Receiver<String>,
-    folders: Receiver<String>,
+    pub log: Log,
+    folders: Log,
     home: tempfile::TempDir,
 }
 
@@ -48,40 +97,20 @@ impl Daemon {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
-        let log = lines(process.stderr.take());
-        let folders = lines(process.stdout.take());
         let mut daemon = Self {
+            log: Log::follow(process.stderr.take())?,
+            folders: Log::follow(process.stdout.take())?,
             process,
-            log,
-            folders,
             home,
         };
-        daemon.wait_for("screenyap is ready")?;
+        daemon.log.wait_for("screenyap is ready")?;
         Ok(daemon)
     }
 
-    /// Waits until the log says `what`, in a line that no earlier wait has passed.
-    pub fn wait_for(&mut self, what: &str) -> eyre::Result<()> {
-        let deadline = Instant::now() + PATIENCE;
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let line = self
-                .log
-                .recv_timeout(left)
-                .wrap_err_with(|| format!("screenyap never said {what:?}"))?;
-            if line.contains(what) {
-                return Ok(());
-            }
-        }
-    }
-
     /// The folder of the take that was just stopped, once it is finished.
-    pub fn delivered(&self) -> eyre::Result<PathBuf> {
-        let folder = self
-            .folders
-            .recv_timeout(PATIENCE)
-            .wrap_err("screenyap delivered no recording")?;
-        assert!(folder.starts_with(&self.home.path().display().to_string()));
+    pub fn delivered(&mut self) -> eyre::Result<PathBuf> {
+        let recordings = self.home.path().join("recordings").display().to_string();
+        let folder = self.folders.wait_for(&recordings)?;
         Ok(folder.into())
     }
 }
@@ -94,25 +123,7 @@ impl Drop for Daemon {
     }
 }
 
-/// The lines of `stream` as they come, which also go to the test's own output.
-pub fn lines(stream: Option<impl Read + Send + 'static>) -> Receiver<String> {
-    let (sender, receiver) = channel();
-    std::thread::spawn(move || {
-        for line in stream
-            .into_iter()
-            .flat_map(|stream| BufReader::new(stream).lines())
-        {
-            let Ok(line) = line else { return };
-            eprintln!("{line}");
-            if sender.send(line).is_err() {
-                return;
-            }
-        }
-    });
-    receiver
-}
-
-/// Starts a transcription endpoint that hears [`SPOKEN`] in everything, and returns its port.
+/// Starts a transcription endpoint that answers one request with [`SPOKEN`], and returns its port.
 fn transcriber() -> eyre::Result<u16> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
@@ -124,16 +135,11 @@ fn transcriber() -> eyre::Result<u16> {
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
+    // When this fails, the document lacks the sentence.
     std::thread::spawn(move || {
-        for connection in listener.incoming() {
-            let answered = connection.and_then(|mut connection| {
-                read_request(&mut connection)?;
-                connection.write_all(answer.as_bytes())
-            });
-            if let Err(err) = answered {
-                eprintln!("the transcriber failed: {err}");
-            }
-        }
+        let (mut connection, _) = listener.accept()?;
+        read_request(&mut connection)?;
+        connection.write_all(answer.as_bytes())
     });
     Ok(port)
 }

@@ -1,49 +1,51 @@
 #!/usr/bin/env bash
-# Runs a command in a headless Sway desktop with its portal and a silent microphone, none of which
-# touches the desktop this runs on:
+# Runs a command in a headless Sway desktop with its portal and a silent microphone, apart from the
+# desktop this runs on:
 #   scripts/sway-desktop.sh <what Sway's `output` command takes, such as 'scale 1.25'> <command>...
 set -euo pipefail
+output=$1
+shift
 
-if [ "${1-}" != --in-session ]; then
-	XDG_RUNTIME_DIR=$(mktemp -d)
-	export XDG_RUNTIME_DIR XDG_CURRENT_DESKTOP=sway
-	export SWAYSOCK=$XDG_RUNTIME_DIR/sway.sock WAYLAND_DISPLAY=wayland-1
-	# The portal starts with the environment that D-Bus has from here.
-	exec dbus-run-session -- "$0" --in-session "$@"
-fi
-output=$2
-shift 2
-
+# It stays behind, with the logs.
+XDG_RUNTIME_DIR=$(mktemp -d)
 logs=$XDG_RUNTIME_DIR/logs
 mkdir "$logs"
+export XDG_RUNTIME_DIR XDG_CURRENT_DESKTOP=sway WAYLAND_DISPLAY=wayland-1
+export SWAYSOCK=$XDG_RUNTIME_DIR/sway.sock
+export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
+export PULSE_SERVER=unix:$XDG_RUNTIME_DIR/pulse/native PULSE_SOURCE=microphone
+
 finish() {
 	status=$?
+	set +e
 	[ $status = 0 ] || tail -n 30 "$logs"/*
 	jobs -p | xargs kill
 	exit $status
 }
 trap finish EXIT
 
+# Waits until a command succeeds.
 await() {
-	timeout 20 sh -c "until $1; do sleep 0.1; done"
+	for _ in $(seq 200); do
+		"$@" &>/dev/null && return
+		sleep 0.1
+	done
+	"$@"
 }
 
-env -u WAYLAND_DISPLAY WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman \
+# What D-Bus starts, the portal among it, has the environment from above.
+dbus-daemon --session --nofork --address="$DBUS_SESSION_BUS_ADDRESS" &>"$logs/dbus" &
+env -u WAYLAND_DISPLAY WLR_BACKENDS=headless WLR_RENDERER=pixman \
 	sway --unsupported-gpu --config /dev/null &>"$logs/sway" &
-await 'swaymsg --type get_version >/dev/null 2>&1'
-# shellcheck disable=SC2086 # each setting is an argument of its own
-swaymsg output HEADLESS-1 mode 1280x720 $output
+await swaymsg "output HEADLESS-1 mode 1280x720 $output"
 swaymsg default_border none
 
+await test -S "$XDG_RUNTIME_DIR/bus"
 pipewire &>"$logs/pipewire" &
-await '[ -S "$XDG_RUNTIME_DIR/pipewire-0" ]'
+await test -S "$XDG_RUNTIME_DIR/pipewire-0"
 wireplumber &>"$logs/wireplumber" &
 pipewire-pulse &>"$logs/pipewire-pulse" &
-await 'pactl info >/dev/null 2>&1'
-pactl load-module module-null-sink media.class=Audio/Source/Virtual sink_name=microphone
-# WirePlumber takes a default only once it has started.
-await 'pactl set-default-source microphone 2>/dev/null'
-await '[ "$(pactl get-default-source)" = microphone ]'
+await pactl load-module module-null-sink media.class=Audio/Source/Virtual sink_name=microphone
 
 # Without a chooser the portal shares the only monitor instead of asking which.
 printf '[screencast]\nchooser_type=none\n' >"$XDG_RUNTIME_DIR/portal"

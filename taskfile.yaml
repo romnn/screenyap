@@ -78,14 +78,14 @@ tasks:
           task test:integration -- --cargo-profile release --no-default-features -E 'binary(takes)'
 
   install:linux-desktop:
-    desc: "install the virtual desktops the end-to-end tests run on, and what they check takes with (CI)"
+    desc: "install what the end-to-end tests need (CI)"
     platforms: [linux]
     cmds:
       - sudo apt-get update
       - >-
         sudo apt-get install --yes --no-install-recommends xvfb xauth picom
         sway wev xdg-desktop-portal-wlr pipewire-pulse wireplumber pulseaudio-utils ffmpeg
-      # AREC 1.4
+      # The validator of AREC 1.4
       - npm install --global github:arecformat/arec#f0683449d986d696cab67a60b5487cd637261e9d
 
   format:
