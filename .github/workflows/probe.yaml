@@ -36,6 +36,6 @@ jobs:
               with:
                   cache-on-failure: true
             - name: Whole takes
-              run: task test:integration:macos
+              run: for _ in 1 2 3 4 5 6; do task test:integration:takes || echo "ROUND FAILED"; done
               env:
                   SCREENYAP_TEST_KEYBOARD: 1

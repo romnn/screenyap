@@ -83,3 +83,33 @@ jobs:
               run: task test:integration:sway
               env:
                   SCREENYAP_TEST_KEYBOARD: 1
+
+    # The oldest macOS screenyap supports, and the newest one.
+    # GitHub lets a job's programs record the screen, watch the keyboard and post events there.
+    desktop-macos:
+        name: desktop (${{ matrix.os }})
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 40
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [macos-15, macos-latest]
+        steps:
+            - uses: actions/checkout@v7
+            - uses: jdx/mise-action@v5
+              with:
+                  auto_update: true
+                  install: false
+                  cache: true
+                  env: false
+            - run: mise install task aqua:nextest-rs/nextest/cargo-nextest
+            - name: Install what the tests need
+              run: task install:macos-desktop
+            - uses: dtolnay/rust-toolchain@stable
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  cache-on-failure: true
+            - name: Whole takes
+              run: task test:integration:takes
+              env:
+                  SCREENYAP_TEST_KEYBOARD: 1
