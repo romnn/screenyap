@@ -13,7 +13,6 @@ logs=$XDG_RUNTIME_DIR/logs
 mkdir "$logs"
 export XDG_RUNTIME_DIR WAYLAND_DISPLAY=wayland-1
 export XDG_CONFIG_HOME=$XDG_RUNTIME_DIR/config XDG_DATA_HOME=$XDG_RUNTIME_DIR/data
-export SWAYSOCK=$XDG_RUNTIME_DIR/sway.sock
 export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
 export PULSE_SERVER=unix:$XDG_RUNTIME_DIR/pulse/native PULSE_SOURCE=microphone
 
@@ -21,7 +20,8 @@ finish() {
 	status=$?
 	set +e
 	[ $status = 0 ] || tail -n 30 "$logs"/*
-	jobs -p | xargs kill
+	# At once, since a GNOME Shell that hangs answers nothing else.
+	jobs -p | xargs kill -KILL
 	wait
 	exit $status
 }
@@ -48,17 +48,26 @@ start_sway() {
 	mkdir -p "$XDG_CONFIG_HOME/xdg-desktop-portal-wlr"
 	printf '[screencast]\nchooser_type=none\n' >"$XDG_CONFIG_HOME/xdg-desktop-portal-wlr/config"
 
+	export XDG_CURRENT_DESKTOP=sway SWAYSOCK=$XDG_RUNTIME_DIR/sway.sock
 	start_bus
 	env -u WAYLAND_DISPLAY WLR_BACKENDS=headless WLR_RENDERER=pixman \
 		sway --unsupported-gpu --config /dev/null &>"$logs/sway" &
-	await swaymsg "output HEADLESS-1 mode 1280x720 $output"
+	await swaymsg "output HEADLESS-1 mode 1280x720 $1"
 	swaymsg default_border none
 }
 
-# What GNOME Shell answers to some JavaScript, as text for D-Bus.
+# Prints what some JavaScript is in GNOME Shell, once that is a text.
 ask_gnome() {
-	gdbus call --timeout 3 --session --dest org.gnome.Shell --object-path /org/gnome/Shell \
-		--method org.gnome.Shell.Eval "$1" 2>/dev/null
+	for _ in $(seq 300); do
+		if [[ $(gdbus call --timeout 3 --session --dest org.gnome.Shell \
+			--object-path /org/gnome/Shell --method org.gnome.Shell.Eval "$1" 2>&1) =~ \"(.+)\" ]]; then
+			echo "${BASH_REMATCH[1]}"
+			return
+		fi
+		sleep 0.2
+	done
+	echo "GNOME Shell never answered: $1" >&2
+	return 1
 }
 
 start_gnome() {
@@ -66,11 +75,12 @@ start_gnome() {
 	mkdir -p "$XDG_DATA_HOME/gnome-shell/"{extensions,modes}
 	cp -R "$(dirname "$0")/../crates/screenyap/src/platform/linux/gnome_shell/extension" \
 		"$XDG_DATA_HOME/gnome-shell/extensions/$extension"
-	# Without the menu for the sound, which asks the X server for settings while that one still waits
-	# for GNOME, so that GNOME 50 often hangs at its start.
+	# Without the menu that holds the sound settings, whose connection to the X server can block
+	# GNOME Shell for good while that X server waits for it.
 	printf '{"parentMode": "user", "panel": {"left": ["activities"], "center": ["dateMenu"], "right": []}}' \
 		>"$XDG_DATA_HOME/gnome-shell/modes/test.json"
 
+	export XDG_CURRENT_DESKTOP=GNOME XDG_SESSION_TYPE=wayland
 	start_bus
 	gsettings set org.gnome.shell enabled-extensions "['$extension']"
 	gsettings set org.gnome.desktop.notifications show-banners false
@@ -78,24 +88,19 @@ start_gnome() {
 	XDG_DATA_DIRS=$XDG_DATA_HOME:/usr/local/share:/usr/share gnome-shell --headless --unsafe-mode \
 		--mode=test --virtual-monitor 1280x720 --wayland-display "$WAYLAND_DISPLAY" \
 		&>"$logs/gnome-shell" &
-	for _ in $(seq 300); do
-		[ "$(ask_gnome 'Main.layoutManager._startingUp')" = "(true, 'false')" ] && break
-		sleep 0.2
-	done
-	for name in DISPLAY XAUTHORITY; do
-		export "$name=$(ask_gnome "imports.gi.GLib.getenv('$name')" | cut -d'"' -f2)"
-	done
+	ask_gnome "Main.layoutManager._startingUp ? null : 'started'" >/dev/null
+	DISPLAY=$(ask_gnome "imports.gi.GLib.getenv('DISPLAY')")
+	XAUTHORITY=$(ask_gnome "imports.gi.GLib.getenv('XAUTHORITY')")
+	export DISPLAY XAUTHORITY
 }
 
 case $desktop in
 sway)
-	output=$1
+	start_sway "$1"
 	shift
-	export XDG_CURRENT_DESKTOP=sway
 	;;
-gnome) export XDG_CURRENT_DESKTOP=GNOME XDG_SESSION_TYPE=wayland ;;
+gnome) start_gnome ;;
 esac
-"start_$desktop"
 
 pipewire &>"$logs/pipewire" &
 await test -S "$XDG_RUNTIME_DIR/pipewire-0"

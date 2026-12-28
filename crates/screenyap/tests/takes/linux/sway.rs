@@ -13,10 +13,13 @@ use smithay_client_toolkit::reexports::protocols_wlr::virtual_pointer::v1::clien
 use smithay_client_toolkit::reexports::protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
 
 use super::super::daemon::Log;
-use super::super::{Point, Size};
+use super::super::{Point, Size, at};
 use super::Compositor;
 
 const PRIMARY_BUTTON: u32 = 0x110;
+
+/// What the app writes when the mouse comes to it.
+const ENTERED: &str = "wl_pointer] enter:";
 
 pub struct Sway {
     connection: Connection,
@@ -67,16 +70,6 @@ impl Compositor for Sway {
         self.act()
     }
 
-    /// Does nothing: Sway gives its only window the whole monitor.
-    fn fill_monitor(&self) -> eyre::Result<()> {
-        Ok(())
-    }
-
-    /// Does nothing: the portal shares the only monitor without asking.
-    fn share_monitor(&self, _app: &mut Log) -> eyre::Result<()> {
-        Ok(())
-    }
-
     fn monitor(&self) -> eyre::Result<Size> {
         #[derive(serde::Deserialize)]
         struct Output {
@@ -103,6 +96,30 @@ impl Compositor for Sway {
             width: pixels(rect.width),
             height: pixels(rect.height),
         })
+    }
+
+    /// Sway gives its only window the whole monitor.
+    fn wait_for_app(&self, app: &mut Log) -> eyre::Result<()> {
+        self.move_to(at(0.5, 0.5))?;
+        app.wait_for(ENTERED)?;
+        Ok(())
+    }
+
+    /// The portal shares the only monitor without asking.
+    fn wait_for_recording(&self, daemon: &mut Log) -> eyre::Result<()> {
+        daemon.wait_for("recording started")?;
+        Ok(())
+    }
+
+    fn wait_for_overlay(&self, daemon: &mut Log) -> eyre::Result<()> {
+        daemon.wait_for("the overlay has the pointer")?;
+        Ok(())
+    }
+
+    fn wait_for_drawing(&self, daemon: &mut Log, app: &mut Log) -> eyre::Result<()> {
+        daemon.wait_for("drawing finished")?;
+        app.wait_for(ENTERED)?;
+        Ok(())
     }
 }
 

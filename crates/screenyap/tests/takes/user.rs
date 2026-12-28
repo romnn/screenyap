@@ -42,9 +42,7 @@ impl User {
             desktop: Desktop::connect()?,
             app: App::open()?,
         };
-        user.desktop.fill_monitor()?;
-        user.move_to(at(0.5, 0.5))?;
-        user.app.log.wait_for(platform::READY)?;
+        user.desktop.wait_for_app(&mut user.app.log)?;
         Ok(user)
     }
 
@@ -53,11 +51,14 @@ impl User {
         self.desktop.monitor()
     }
 
-    /// Waits until a recording has started, with the monitor shared if the desktop asks.
-    pub fn see_it_start(&mut self, daemon: &mut Daemon) -> eyre::Result<()> {
-        self.desktop.share_monitor(&mut self.app.log)?;
-        daemon.log.wait_for("recording started")?;
-        Ok(())
+    /// Waits until a recording has started, and answers the desktop's questions before.
+    pub fn wait_for_recording(&mut self, daemon: &mut Daemon) -> eyre::Result<()> {
+        self.desktop.wait_for_recording(&mut daemon.log)
+    }
+
+    /// Waits until the overlay gets the next press.
+    pub fn wait_for_overlay(&mut self, daemon: &mut Daemon) -> eyre::Result<()> {
+        self.desktop.wait_for_overlay(&mut daemon.log)
     }
 
     pub fn double_tap(&mut self, key: Key) -> eyre::Result<()> {
@@ -83,21 +84,8 @@ impl User {
         self.wait_for_overlay(daemon)?;
         self.drag([from, to])?;
         self.let_go(chord)?;
-        daemon.log.wait_for("drawing finished")?;
-        self.wait_for_app()
-    }
-
-    /// Waits until the overlay has the mouse.
-    pub fn wait_for_overlay(&mut self, daemon: &mut Daemon) -> eyre::Result<()> {
-        platform::await_overlay(&mut self.app.log, &mut daemon.log)
-    }
-
-    /// Waits until the app has the mouse again.
-    pub fn wait_for_app(&mut self) -> eyre::Result<()> {
-        if let Some(line) = platform::GIVEN_BACK {
-            self.app.log.wait_for(line)?;
-        }
-        Ok(())
+        self.desktop
+            .wait_for_drawing(&mut daemon.log, &mut self.app.log)
     }
 
     /// Drags from the first point, where the mouse is, to the second.

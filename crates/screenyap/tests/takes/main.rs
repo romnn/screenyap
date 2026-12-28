@@ -67,7 +67,7 @@ mod integration_tests {
         let mut user = User::sit_down()?;
         let mut daemon = Daemon::start()?;
         user.double_tap(Key::Alt)?;
-        user.see_it_start(&mut daemon)?;
+        user.wait_for_recording(&mut daemon)?;
 
         user.draw(&mut daemon, &[Key::Ctrl], PEN)?;
         for rectangle in RECTANGLES {
@@ -100,7 +100,7 @@ mod integration_tests {
         let mut user = User::sit_down()?;
         let mut daemon = Daemon::start()?;
         user.double_tap(Key::Alt)?;
-        user.see_it_start(&mut daemon)?;
+        user.wait_for_recording(&mut daemon)?;
         let started = Instant::now();
         user.draw(&mut daemon, &[Key::Ctrl], PEN)?;
         std::thread::sleep(LOST + PAUSE);
@@ -126,8 +126,7 @@ mod integration_tests {
         user.drag([corner, at(corner.x + 0.002, corner.y + 0.002)])?;
         user.move_to(corner)?;
         user.drag(AREA)?;
-        user.wait_for_app()?;
-        user.see_it_start(&mut daemon)?;
+        user.wait_for_recording(&mut daemon)?;
 
         user.draw(&mut daemon, &[Key::Ctrl], PEN.map(on_the_monitor))?;
         std::thread::sleep(PAUSE);

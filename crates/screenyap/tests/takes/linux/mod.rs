@@ -15,19 +15,12 @@ use super::daemon::Log;
 use super::user::Key;
 use super::{Point, Size};
 
-/// What the app writes once the mouse is over its window, and for each press of a button and its
-/// release.
-pub const READY: &str = ENTERED;
+/// What the app writes for each press of a button and its release.
 pub const PRESSED: &str = "(left), state: 1 (pressed)";
 pub const RELEASED: &str = "(left), state: 0 (released)";
-const ENTERED: &str = "wl_pointer] enter:";
 
-/// What the app writes once it has the mouse again after a drawing.
-pub const GIVEN_BACK: Option<&str> = Some(ENTERED);
-
-const LEFT: &str = "wl_pointer] leave:";
-
-/// Whether a document lists the clicks that reached the apps, which nobody can tell under Wayland.
+/// Whether a document lists the clicks that reached the apps, which screenyap cannot tell under
+/// Wayland.
 pub const LISTS_CLICKS: bool = false;
 
 /// What each desktop does in its own way.
@@ -36,15 +29,20 @@ trait Compositor {
 
     fn button(&self, down: bool) -> eyre::Result<()>;
 
-    /// Lets the app's window fill the monitor.
-    fn fill_monitor(&self) -> eyre::Result<()>;
-
-    /// Answers the portal's question which monitor to share, if there is one, and waits until the
-    /// app has the mouse again.
-    fn share_monitor(&self, app: &mut Log) -> eyre::Result<()>;
-
     /// The monitor's width and height in pixels, as the user sees it.
     fn monitor(&self) -> eyre::Result<Size>;
+
+    /// Waits until the app fills the monitor and has the mouse.
+    fn wait_for_app(&self, app: &mut Log) -> eyre::Result<()>;
+
+    /// Waits until a recording has started, and answers the desktop's questions before.
+    fn wait_for_recording(&self, daemon: &mut Log) -> eyre::Result<()>;
+
+    /// Waits until the overlay gets the next press.
+    fn wait_for_overlay(&self, daemon: &mut Log) -> eyre::Result<()>;
+
+    /// Waits until a drawing is finished and the app gets the next press.
+    fn wait_for_drawing(&self, daemon: &mut Log, app: &mut Log) -> eyre::Result<()>;
 }
 
 pub struct Desktop {
@@ -87,16 +85,24 @@ impl Desktop {
         self.compositor.button(down)
     }
 
-    pub fn fill_monitor(&self) -> eyre::Result<()> {
-        self.compositor.fill_monitor()
-    }
-
-    pub fn share_monitor(&self, app: &mut Log) -> eyre::Result<()> {
-        self.compositor.share_monitor(app)
-    }
-
     pub fn monitor(&self) -> eyre::Result<Size> {
         self.compositor.monitor()
+    }
+
+    pub fn wait_for_app(&mut self, app: &mut Log) -> eyre::Result<()> {
+        self.compositor.wait_for_app(app)
+    }
+
+    pub fn wait_for_recording(&mut self, daemon: &mut Log) -> eyre::Result<()> {
+        self.compositor.wait_for_recording(daemon)
+    }
+
+    pub fn wait_for_overlay(&mut self, daemon: &mut Log) -> eyre::Result<()> {
+        self.compositor.wait_for_overlay(daemon)
+    }
+
+    pub fn wait_for_drawing(&mut self, daemon: &mut Log, app: &mut Log) -> eyre::Result<()> {
+        self.compositor.wait_for_drawing(daemon, app)
     }
 }
 
@@ -105,12 +111,6 @@ pub fn app() -> Command {
     let mut app = Command::new("stdbuf");
     app.args(["-oL", "wev"]);
     app
-}
-
-/// Waits until the overlay has the mouse, which the app loses then.
-pub fn await_overlay(app: &mut Log, _daemon: &mut Log) -> eyre::Result<()> {
-    app.wait_for(LEFT)?;
-    Ok(())
 }
 
 /// Plugs in a keyboard, and waits until screenyap can read it.

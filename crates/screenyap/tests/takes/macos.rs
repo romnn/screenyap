@@ -13,14 +13,9 @@ use super::daemon::Log;
 use super::user::Key;
 use super::{Point, Size, at};
 
-/// What the app writes once its window shows, and for each press of a button and its release.
-pub const READY: &str = "shown";
+/// What the app writes for each press of a button and its release.
 pub const PRESSED: &str = "pressed";
 pub const RELEASED: &str = "released";
-
-/// What the app writes once it has the mouse again after a drawing: nothing, as screenyap leaves the
-/// mouse to the apps when it reads the chord's release, which comes before the next event.
-pub const GIVEN_BACK: Option<&str> = None;
 
 /// Whether a document lists the clicks that reached the apps.
 pub const LISTS_CLICKS: bool = true;
@@ -40,6 +35,44 @@ impl Desktop {
             held: CGEventFlags::empty(),
             at: at(0.0, 0.0),
             pressed: false,
+        })
+    }
+
+    /// Waits until the app is in front and has the mouse.
+    pub fn wait_for_app(&mut self, app: &mut Log) -> eyre::Result<()> {
+        app.wait_for("shown")?;
+        self.move_to(at(0.5, 0.5))
+    }
+
+    #[expect(clippy::unused_self, reason = "other desktops ask before")]
+    pub fn wait_for_recording(&self, daemon: &mut Log) -> eyre::Result<()> {
+        daemon.wait_for("recording started")?;
+        Ok(())
+    }
+
+    /// Waits until the overlay gets the next press, which screenyap decides.
+    #[expect(clippy::unused_self, reason = "other desktops decide this")]
+    pub fn wait_for_overlay(&self, daemon: &mut Log) -> eyre::Result<()> {
+        daemon.wait_for("the overlay has the pointer")?;
+        Ok(())
+    }
+
+    /// Waits until a drawing is finished; the app gets every later press, since screenyap leaves
+    /// the mouse to the apps when it reads the chord's release.
+    #[expect(clippy::unused_self, reason = "other desktops decide who gets a press")]
+    pub fn wait_for_drawing(&self, daemon: &mut Log, _app: &mut Log) -> eyre::Result<()> {
+        daemon.wait_for("drawing finished")?;
+        Ok(())
+    }
+
+    /// The monitor's width and height in pixels.
+    #[expect(clippy::unused_self, reason = "other desktops have to be asked")]
+    pub fn monitor(&self) -> eyre::Result<Size> {
+        let mode =
+            CGDisplayCopyDisplayMode(CGMainDisplayID()).ok_or_eyre("the display has no mode")?;
+        Ok(Size {
+            width: CGDisplayMode::pixel_width(Some(&mode)).try_into()?,
+            height: CGDisplayMode::pixel_height(Some(&mode)).try_into()?,
         })
     }
 
@@ -80,37 +113,6 @@ impl Desktop {
         })
     }
 
-    /// Does nothing: the app's window covers the screen by itself.
-    #[expect(
-        clippy::unnecessary_wraps,
-        clippy::unused_self,
-        reason = "other desktops have to be told"
-    )]
-    pub fn fill_monitor(&self) -> eyre::Result<()> {
-        Ok(())
-    }
-
-    /// Does nothing: macOS asks nobody who may record the screen already.
-    #[expect(
-        clippy::unnecessary_wraps,
-        clippy::unused_self,
-        reason = "other desktops ask"
-    )]
-    pub fn share_monitor(&self, _app: &mut Log) -> eyre::Result<()> {
-        Ok(())
-    }
-
-    /// The monitor's width and height in pixels.
-    #[expect(clippy::unused_self, reason = "other desktops have to be asked")]
-    pub fn monitor(&self) -> eyre::Result<Size> {
-        let mode =
-            CGDisplayCopyDisplayMode(CGMainDisplayID()).ok_or_eyre("the display has no mode")?;
-        Ok(Size {
-            width: CGDisplayMode::pixel_width(Some(&mode)).try_into()?,
-            height: CGDisplayMode::pixel_height(Some(&mode)).try_into()?,
-        })
-    }
-
     fn mouse(&self, kind: CGEventType) -> eyre::Result<()> {
         let screen = CGDisplayBounds(CGMainDisplayID()).size;
         let place = CGPoint::new(self.at.x * screen.width, self.at.y * screen.height);
@@ -133,10 +135,4 @@ pub fn app() -> Command {
         "/tests/takes/window.swift"
     ));
     app
-}
-
-/// Waits until the overlay has the mouse, which screenyap decides before any app sees an event.
-pub fn await_overlay(_app: &mut Log, daemon: &mut Log) -> eyre::Result<()> {
-    daemon.wait_for("the overlay has the pointer")?;
-    Ok(())
 }
