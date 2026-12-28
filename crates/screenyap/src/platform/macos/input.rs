@@ -34,6 +34,9 @@ use crate::platform::{Click, ClickPosition};
 /// The one keyboard an event tap reports, since it merges every keyboard.
 const KEYBOARD: DeviceId = DeviceId(0);
 
+/// The smallest side a dragged-out area needs, in points, to count as meant.
+const MIN_AREA_SIDE: f64 = 8.0;
+
 /// Who decides where the pointer goes, shared by the tap and the desktop.
 #[derive(Debug, Default)]
 pub struct Routing {
@@ -51,12 +54,12 @@ pub struct Routing {
 }
 
 /// Who a left mouse-down went to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Owner {
     /// The overlay draws with it.
     Ink,
-    /// It drags out the area of a selection.
-    Selection,
+    /// It drags out the area of a selection, starting here.
+    Selection { from: Point },
     /// It was taken from the apps, but its stroke has ended, so the rest is dropped.
     Taken,
     /// An app has it.
@@ -79,24 +82,25 @@ impl Routing {
         }
     }
 
-    /// Starts an area selection on `display`, whose panel shows it: until the selection ends, a
-    /// left press there drags out the area, and a right-click cancels.
+    /// Starts an area selection on `display`, whose panel shows it: left presses there drag out the
+    /// area until one is large enough, and a right-click cancels.
     pub fn select(&mut self, display: Rect) {
         self.selecting = Some(display);
-    }
-
-    /// Ends an area selection whose area is chosen, so the next press is the apps' again.
-    pub fn end_selection(&mut self) {
-        self.selecting = None;
     }
 
     /// Cancels an area selection, whose drag in progress the apps never see the end of.
     pub fn cancel_selection(&mut self) {
         self.selecting = None;
-        if self.left == Some(Owner::Selection) {
+        if matches!(self.left, Some(Owner::Selection { .. })) {
             self.left = Some(Owner::Taken);
         }
-        paint(Pointer::CancelSelection);
+        paint(Pointer::Select { area: None });
+    }
+
+    /// What a selection's drag from `from` to `to` spans on its display.
+    fn spanned(&self, from: Point, to: Point) -> Option<Rect> {
+        self.selecting
+            .and_then(|display| Rect::spanning(from, to).intersect(&display))
     }
 }
 
@@ -178,7 +182,7 @@ fn run(tap: Tap, started: &std::sync::mpsc::Sender<eyre::Result<()>>) {
     if running {
         tracing::error!("the event tap stopped, so screenyap no longer sees its keys");
         // A selection waits for a click that can no longer come; a take's overlay ignores this.
-        paint(Pointer::CancelSelection);
+        paint(Pointer::Select { area: None });
     }
 }
 
@@ -397,8 +401,7 @@ impl Tap {
         let mut routing = self.routing.lock();
         let on = |display: Option<Rect>| display.is_some_and(|display| display.contains(at));
         let owner = if on(routing.selecting) {
-            paint(Pointer::SelectFrom { at });
-            Owner::Selection
+            Owner::Selection { from: at }
         } else if let (true, Some(tool)) = (on(routing.armed), routing.tool) {
             paint(Pointer::Press {
                 at,
@@ -425,9 +428,12 @@ impl Tap {
     }
 
     fn left_dragged(&self, at: Point) -> bool {
-        match self.routing.lock().left {
+        let routing = self.routing.lock();
+        match routing.left {
             Some(Owner::Ink) => paint(Pointer::Drag { at }),
-            Some(Owner::Selection) => paint(Pointer::SelectTo { at }),
+            Some(Owner::Selection { from }) => paint(Pointer::Outline {
+                area: routing.spanned(from, at),
+            }),
             Some(Owner::Taken) => {}
             Some(Owner::App) | None => return true,
         }
@@ -441,9 +447,17 @@ impl Tap {
                 at,
                 time: clock::now(),
             }),
-            Some(Owner::Selection) => {
-                paint(Pointer::SelectTo { at });
-                paint(Pointer::Select);
+            Some(Owner::Selection { from }) => {
+                let area = routing
+                    .spanned(from, at)
+                    .filter(|area| area.width >= MIN_AREA_SIDE && area.height >= MIN_AREA_SIDE);
+                if area.is_some() {
+                    routing.selecting = None;
+                    paint(Pointer::Select { area });
+                } else {
+                    // A click is not an area, so the selection waits for the next drag.
+                    paint(Pointer::Outline { area: None });
+                }
             }
             Some(Owner::Taken) => {}
             Some(Owner::App) | None => return true,

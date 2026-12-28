@@ -33,6 +33,5 @@ window.orderFrontRegardless()
 NotificationCenter.default.addObserver(
     forName: NSApplication.didBecomeActiveNotification, object: nil, queue: nil
 ) { _ in print("shown") }
-app.hideOtherApplications(nil)
 app.activate(ignoringOtherApps: true)
 app.run()

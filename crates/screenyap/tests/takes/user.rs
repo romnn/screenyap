@@ -71,7 +71,10 @@ impl User {
         self.drag([from, to])?;
         self.let_go(chord)?;
         daemon.log.wait_for("drawing finished")?;
-        platform::await_pointer_back(&mut self.app.log)
+        if let Some(line) = platform::GIVEN_BACK {
+            self.app.log.wait_for(line)?;
+        }
+        Ok(())
     }
 
     /// Drags from the first point, where the mouse is, to the second.

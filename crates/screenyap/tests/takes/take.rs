@@ -9,6 +9,8 @@ use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
 use super::daemon::SPOKEN;
 use super::{Point, Size, at};
 
+const VIDEO: &str = "recording.mp4";
+
 /// How long before a drawing begins the video is looked at.
 const BEFORE_MS: u64 = 100;
 
@@ -87,11 +89,10 @@ impl Take {
         let (moments, _) = moments
             .split_once("```")
             .ok_or_eyre("the list of moments does not end")?;
-        let video = folder.join("recording.mp4");
         run(ffmpeg()
             .args(["-xerror", "-i"])
-            .arg(video)
-            // Otherwise frames closer to each other than usual count as an error.
+            .arg(folder.join(VIDEO))
+            // The frames keep their own times, as close to each other as they are.
             .args(["-fps_mode", "vfr", "-f", "null", "-"]))?;
         let (mut drawings, mut clicks) = (Vec::new(), Vec::new());
         for moment in serde_json::from_str::<Vec<Moment>>(moments)? {
@@ -129,14 +130,14 @@ impl Take {
             }
 
             let (inked, free) = drawn.points();
-            let before = self.video_at(moment.started_ms.saturating_sub(BEFORE_MS))?;
+            let before = video_at(&self.folder, moment.started_ms.saturating_sub(BEFORE_MS))?;
             for point in &inked {
                 assert!(
                     !before.has_ink(*point),
                     "{point:?} had ink before {moment:?}"
                 );
             }
-            let video = self.video_at(moment.frame_at_ms)?;
+            let video = video_at(&self.folder, moment.frame_at_ms)?;
             let still = self.picture(&moment.frame_url)?;
             for (name, frame) in [("video", &video), ("still", &still)] {
                 assert_eq!(frame.size, size, "the {name}'s size");
@@ -188,13 +189,6 @@ impl Take {
         );
     }
 
-    /// The video's frame at `ms`.
-    fn video_at(&self, ms: u64) -> eyre::Result<Frame> {
-        let video = self.folder.join("recording.mp4");
-        Frame::read(ffmpeg().args(["-ss", &format!("{ms}ms"), "-i"]).arg(video))
-            .wrap_err_with(|| format!("the video has no frame at {ms} ms"))
-    }
-
     /// One of the folder's pictures.
     fn picture(&self, name: &str) -> eyre::Result<Frame> {
         Frame::read(ffmpeg().arg("-i").arg(self.folder.join(name)))
@@ -203,29 +197,58 @@ impl Take {
 }
 
 /// The folder of a take that was cut off has a valid document and a video of at least `length`,
-/// which shows the drawing at its end.
-pub fn holds_until_cut_off(folder: PathBuf, length: Duration, drawn: &Drawn) -> eyre::Result<()> {
-    let document = document(&folder, "Partial")?;
+/// whose last frame shows the drawing.
+pub fn holds_until_cut_off(folder: &Path, length: Duration, drawn: &Drawn) -> eyre::Result<()> {
+    let document = document(folder, "Partial")?;
     let (_, stated) = document
         .split_once("- Duration: ")
         .ok_or_eyre("the document states no length")?;
     let (stated, _) = stated.split_once(" ms").ok_or_eyre("no milliseconds")?;
-    let stated = stated.parse()?;
-    assert!(
-        Duration::from_millis(stated) >= length,
-        "{stated} ms are left of at least {length:?}"
-    );
-    let take = Take {
-        folder,
-        drawings: Vec::new(),
-        clicks: Vec::new(),
-    };
-    let end = take.video_at(stated - 100)?;
+    let last = last_frame(folder)?;
+    for (what, end) in [("document", stated.parse()?), ("video", last)] {
+        assert!(
+            Duration::from_millis(end) >= length,
+            "the {what} ends at {end} ms, before {length:?}"
+        );
+    }
+    let end = video_at(folder, last)?;
     let (inked, _) = drawn.points();
     for point in inked {
         assert!(end.has_ink(point), "no ink at {point:?} at the end");
     }
     Ok(())
+}
+
+/// Decodes the folder's whole video, and returns the last full millisecond before its last frame.
+fn last_frame(folder: &Path) -> eyre::Result<u64> {
+    let frames = run(ffmpeg()
+        .arg("-i")
+        .arg(folder.join(VIDEO))
+        // A line for each frame, with its time after the second comma.
+        .args([
+            "-map",
+            "0:v",
+            "-enc_time_base",
+            "1:1000",
+            "-f",
+            "framecrc",
+            "-",
+        ]))?;
+    let frames = String::from_utf8(frames)?;
+    let last = frames.lines().last().ok_or_eyre("the video has no frame")?;
+    let time = last.split(',').nth(2).ok_or_eyre("the frame has no time")?;
+    // The time is rounded, and a frame before the one asked for is not found.
+    Ok(time.trim().parse::<u64>()?.saturating_sub(1))
+}
+
+/// The frame of the folder's video at `ms`.
+fn video_at(folder: &Path, ms: u64) -> eyre::Result<Frame> {
+    Frame::read(
+        ffmpeg()
+            .args(["-ss", &format!("{ms}ms"), "-i"])
+            .arg(folder.join(VIDEO)),
+    )
+    .wrap_err_with(|| format!("the video has no frame at {ms} ms"))
 }
 
 /// The folder's document, which has to be valid, have this status and hold what was said.

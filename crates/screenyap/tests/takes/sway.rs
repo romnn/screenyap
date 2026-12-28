@@ -16,7 +16,6 @@ use smithay_client_toolkit::reexports::client::{
 use smithay_client_toolkit::reexports::protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1;
 use smithay_client_toolkit::reexports::protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
 
-use super::daemon::Log;
 use super::user::Key;
 use super::{Point, Size};
 
@@ -26,6 +25,9 @@ pub const READY: &str = ENTERED;
 pub const PRESSED: &str = "(left), state: 1 (pressed)";
 pub const RELEASED: &str = "(left), state: 0 (released)";
 const ENTERED: &str = "wl_pointer] enter:";
+
+/// What the app writes once it has the mouse again after a drawing.
+pub const GIVEN_BACK: Option<&str> = Some(ENTERED);
 
 /// Whether a document lists the clicks that reached the apps, which nobody can tell under Wayland.
 pub const LISTS_CLICKS: bool = false;
@@ -101,12 +103,6 @@ pub fn app() -> Command {
     let mut app = Command::new("stdbuf");
     app.args(["-oL", "wev"]);
     app
-}
-
-/// Waits until the app has the mouse again after a drawing.
-pub fn await_pointer_back(app: &mut Log) -> eyre::Result<()> {
-    app.wait_for(ENTERED)?;
-    Ok(())
 }
 
 /// The monitor's width and height in pixels, as the user sees it.

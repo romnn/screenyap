@@ -28,9 +28,6 @@ use crate::geometry::{Point, Rect};
 /// Overlay points per point: on macOS the overlay works in global points.
 const SCALE: f64 = 1.0;
 
-/// The smallest side a dragged-out area needs, in points, to count as meant.
-const MIN_AREA_SIDE: f64 = 8.0;
-
 /// How dark the screen dims while an area is dragged out.
 const DIM_ALPHA: CGFloat = 0.3;
 
@@ -56,14 +53,10 @@ pub enum Pointer {
     Finish { time: MonotonicTime },
     /// A right-click: every drawing goes.
     Clear,
-    /// An area selection's button went down.
-    SelectFrom { at: Point },
-    /// An area selection's button moved or came up.
-    SelectTo { at: Point },
-    /// An area selection's button came up after its last move.
-    Select,
-    /// A right-click during an area selection.
-    CancelSelection,
+    /// What an area selection's drag spans so far, or nothing when it came to no area.
+    Outline { area: Option<Rect> },
+    /// An area selection ended with this area, or with none when it was cancelled.
+    Select { area: Option<Rect> },
 }
 
 /// The panel and what it shows, between a take's start and stop or during a selection.
@@ -84,8 +77,6 @@ enum Mode {
         drawings: mpsc::UnboundedSender<FinishedDrawing>,
     },
     Selecting {
-        from: Option<Point>,
-        to: Point,
         outline: Retained<CAShapeLayer>,
         /// The area, once it is dragged out; `None` when the user cancels.
         area: Option<Rect>,
@@ -145,8 +136,6 @@ pub fn select(
         main,
         display,
         Mode::Selecting {
-            from: None,
-            to: Point { x: 0.0, y: 0.0 },
             outline,
             area: None,
             reply,
@@ -346,36 +335,14 @@ impl Overlay {
                     drawn.remove();
                 }
             }
-            (Mode::Selecting { from, to, .. }, Pointer::SelectFrom { at }) => {
-                *from = Some(at);
-                *to = at;
-                self.draw_outline(origin);
+            (Mode::Selecting { outline, .. }, Pointer::Outline { area }) => {
+                let path = area.map(|area| path(&corners(area), origin));
+                outline.setPath(path.as_deref().map(|path| &**path));
             }
-            (Mode::Selecting { to, .. }, Pointer::SelectTo { at }) => {
-                *to = at;
-                self.draw_outline(origin);
+            (Mode::Selecting { area, .. }, Pointer::Select { area: selected }) => {
+                *area = selected;
+                return true;
             }
-            (
-                Mode::Selecting {
-                    from,
-                    to,
-                    area,
-                    outline,
-                    ..
-                },
-                Pointer::Select,
-            ) => {
-                // Only the dimmed display can be chosen, wherever the drag ended.
-                *area = from
-                    .take()
-                    .and_then(|from| Rect::spanning(from, *to).intersect(&self.display.bounds))
-                    .filter(|area| area.width >= MIN_AREA_SIDE && area.height >= MIN_AREA_SIDE);
-                // A click is not an area: the selection waits for a drag, and only a right-click
-                // cancels it.
-                outline.setPath(None);
-                return area.is_some();
-            }
-            (Mode::Selecting { .. }, Pointer::CancelSelection) => return true,
             _ => {}
         }
         false
@@ -449,42 +416,6 @@ impl Overlay {
             !touched
         });
     }
-
-    fn draw_outline(&self, origin: Point) {
-        let Mode::Selecting {
-            from: Some(from),
-            to,
-            outline,
-            ..
-        } = &self.mode
-        else {
-            return;
-        };
-        let area = Rect::spanning(*from, *to);
-        let corners = [
-            Point {
-                x: area.x,
-                y: area.y,
-            },
-            Point {
-                x: area.x + area.width,
-                y: area.y,
-            },
-            Point {
-                x: area.x + area.width,
-                y: area.y + area.height,
-            },
-            Point {
-                x: area.x,
-                y: area.y + area.height,
-            },
-            Point {
-                x: area.x,
-                y: area.y,
-            },
-        ];
-        outline.setPath(Some(&path(&corners, origin)));
-    }
 }
 
 impl Drawn {
@@ -545,6 +476,19 @@ fn ink_color() -> CFRetained<CGColor> {
 
 /// The path through `points`, moved from global coordinates to the panel's; a single point
 /// gives a zero-length segment, which round caps draw as a dot.
+/// The corners of `area` in the order a pen draws it, back to the first.
+fn corners(area: Rect) -> [Point; 5] {
+    let (right, bottom) = (area.x + area.width, area.y + area.height);
+    [
+        (area.x, area.y),
+        (right, area.y),
+        (right, bottom),
+        (area.x, bottom),
+        (area.x, area.y),
+    ]
+    .map(|(x, y)| Point { x, y })
+}
+
 #[expect(
     unsafe_code,
     reason = "building a path takes an optional transform as a raw pointer"

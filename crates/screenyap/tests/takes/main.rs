@@ -106,7 +106,7 @@ mod integration_tests {
         std::thread::sleep(LOST + PAUSE);
         let recorded = started.elapsed();
         let folder = daemon.killed_and_recovered()?;
-        holds_until_cut_off(folder, recorded.saturating_sub(LOST), &Drawn::Pen(PEN))
+        holds_until_cut_off(&folder, recorded.saturating_sub(LOST), &Drawn::Pen(PEN))
     }
 
     #[test]
@@ -133,6 +133,8 @@ mod integration_tests {
 
         user.press_together(&RECORD_WINDOW)?;
         let take = Take::open(daemon.delivered()?)?;
+        assert_eq!(user.clicks_in_the_app(), 0);
+        take.lists_clicks(&[]);
         let Size { width, height } = platform::monitor()?;
         let half = Size {
             width: width / 2,

@@ -9,7 +9,6 @@ use objc2_core_graphics::{
     CGEventTapLocation, CGEventType, CGMainDisplayID, CGMouseButton,
 };
 
-use super::daemon::Log;
 use super::user::Key;
 use super::{Point, Size, at};
 
@@ -17,6 +16,10 @@ use super::{Point, Size, at};
 pub const READY: &str = "shown";
 pub const PRESSED: &str = "pressed";
 pub const RELEASED: &str = "released";
+
+/// What the app writes once it has the mouse again after a drawing: nothing, as screenyap leaves the
+/// mouse to the apps when it reads the chord's release, which comes before the next event.
+pub const GIVEN_BACK: Option<&str> = None;
 
 /// Whether a document lists the clicks that reached the apps.
 pub const LISTS_CLICKS: bool = true;
@@ -91,7 +94,6 @@ impl Input {
     }
 }
 
-/// A small program of the test's own, since macOS has none that does this.
 pub fn app() -> Command {
     let mut app = Command::new("swift");
     app.arg(concat!(
@@ -99,13 +101,6 @@ pub fn app() -> Command {
         "/tests/takes/window.swift"
     ));
     app
-}
-
-/// Does nothing: screenyap leaves the mouse to the apps as it reads the chord's release, which
-/// comes before the next event.
-#[expect(clippy::unnecessary_wraps, reason = "waiting can fail elsewhere")]
-pub fn await_pointer_back(_app: &mut Log) -> eyre::Result<()> {
-    Ok(())
 }
 
 /// The monitor's width and height in pixels.
