@@ -1002,7 +1002,7 @@ mod tests {
                 gst_audio::gst_base::BaseSrc, gst::Element, gst::Object;
     }
 
-    /// Audio that is ahead of the clock when a capture starts does not get a time hours later.
+    /// Audio that is ahead of the clock when a capture starts keeps its time.
     #[test]
     fn the_first_audio_can_be_ahead_of_the_clock() -> eyre::Result<()> {
         gst::init()?;
@@ -1013,16 +1013,16 @@ mod tests {
         let pipeline = gst::Pipeline::new();
         pipeline.add_many([microphone.upcast_ref(), audio.upcast_ref::<gst::Element>()])?;
         microphone.link(&audio)?;
-        // As in a capture, whose clock is not the microphone's.
-        pipeline.use_clock(Some(&gst::SystemClock::obtain()));
+        // As in a capture the clock is not the microphone's, and as it stands still, the audio is
+        // always ahead of it.
+        let clock = glib::Object::new::<gst::SystemClock>();
+        clock.set_calibration(gst::ClockTime::ZERO, gst::ClockTime::SECOND, 0, 1);
+        pipeline.use_clock(Some(&clock));
         pipeline.set_state(gst::State::Playing)?;
         let first = audio.try_pull_sample(gst::ClockTime::from_seconds(10));
         pipeline.set_state(gst::State::Null)?;
         let at = first.and_then(|first| first.buffer()?.pts());
-        assert!(
-            at.is_some_and(|at| at < gst::ClockTime::SECOND),
-            "the first audio is at {at:?}"
-        );
+        assert_eq!(at, Some(gst::ClockTime::ZERO));
         Ok(())
     }
 
