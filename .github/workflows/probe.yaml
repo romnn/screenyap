@@ -1,0 +1,36 @@
+name: probe
+on:
+    push:
+        branches: [fix/mac-fragments]
+
+permissions:
+    contents: read
+
+jobs:
+    writer:
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 30
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [macos-15, macos-latest]
+        steps:
+            - uses: actions/checkout@v7
+            - run: |
+                  sw_vers; swiftc -O -o writer .github/probe/writer.swift || exit 1; mkdir out
+                  (brew install ffmpeg > /dev/null 2>&1; touch brewed) &
+                  for round in $(seq 14); do for kind in mp4 mov segments plain; do ./writer $kind out/$kind.mp4 5; done; done | tee log | grep FAIL
+                  for kind in mp4 mov segments plain; do echo "$kind: $(grep -c "ok $kind" log) of 14"; done
+                  until [ -e brewed ]; do sleep 1; done
+                  for kind in mp4 mov segments; do
+                    for try in 1 2 3; do ./writer $kind out/$kind-killed$try.mp4 60 & sleep 5.5; kill -9 $!; wait $! 2> /dev/null; done
+                  done
+                  for file in out/*.mp4; do
+                    echo "== $file $(stat -f %z $file) bytes: $(ffmpeg -nostdin -v error -i $file -fps_mode vfr -f null - 2>&1 | head -2 | tr '\n' ' ')"
+                    ffprobe -v error -count_packets -show_entries stream=codec_name,start_time,duration,nb_read_packets:format=start_time,duration:format_tags=major_brand -of compact $file 2>&1 | head -4
+                  done
+              shell: bash {0}
+            - uses: actions/upload-artifact@v7
+              with:
+                  name: written-${{ matrix.os }}
+                  path: out
