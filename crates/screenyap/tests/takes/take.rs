@@ -220,26 +220,17 @@ pub fn holds_until_cut_off(folder: &Path, length: Duration, drawn: &Drawn) -> ey
 
 /// Decodes a video that was cut off, and returns its last frame with its time in milliseconds.
 ///
-/// `ffmpeg` succeeds when most of the video decodes, and may complain about the packet that was
-/// being written.
+/// `ffmpeg` may complain about the packet that was being written, so only its exit code counts.
 fn last_frame(folder: &Path) -> eyre::Result<(u64, Frame)> {
-    const EACH_FRAME: [&str; 6] = [
-        "-map",
-        "0:v",
-        "-fps_mode",
-        "passthrough",
-        "-enc_time_base",
-        "1:1000",
-    ];
     let picture = folder.join("last.bmp");
     let decoded = ffmpeg()
         .arg("-i")
         .arg(folder.join(VIDEO))
-        // A line for each frame, with its time after the second comma.
-        .args(EACH_FRAME)
-        .args(["-f", "framecrc", "-"])
+        .args(["-map", "0:v", "-fps_mode", "passthrough"])
+        // A line with the time of each frame, in milliseconds.
+        .args(["-enc_time_base", "1:1000", "-stats_mux_pre", "pipe:1"])
+        .args(["-stats_mux_pre_fmt", "{pts}"])
         // Each frame replaces the picture of the one before.
-        .args(EACH_FRAME)
         .args(["-update", "1"])
         .arg(&picture)
         .output()?;
@@ -248,11 +239,10 @@ fn last_frame(folder: &Path) -> eyre::Result<(u64, Frame)> {
         "the video does not decode: {}",
         String::from_utf8_lossy(&decoded.stderr)
     );
-    let frames = String::from_utf8(decoded.stdout)?;
-    let last = frames.lines().last().ok_or_eyre("the video has no frame")?;
-    let time = last.split(',').nth(2).ok_or_eyre("the frame has no time")?;
+    let times = String::from_utf8(decoded.stdout)?;
+    let last = times.lines().last().ok_or_eyre("the video has no frame")?;
     let frame = Frame::read(ffmpeg().arg("-i").arg(picture))?;
-    Ok((time.trim().parse()?, frame))
+    Ok((last.trim().parse()?, frame))
 }
 
 /// The frame of the folder's video at `ms`.
