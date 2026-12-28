@@ -1,0 +1,69 @@
+name: probe
+on:
+    push:
+        branches: [test/wayland-takes]
+
+permissions:
+    contents: read
+
+jobs:
+    linux:
+        runs-on: ubuntu-24.04
+        timeout-minutes: 10
+        steps:
+            - run: |
+                  uname -r; ls -l /dev/uinput /dev/input /dev/kvm || true
+                  sudo modprobe uinput; echo "modprobe $?"; ls -l /dev/uinput || true
+                  find /lib/modules/$(uname -r) -name 'uinput*' -o -name 'evdev*' | head
+                  grep -E 'CONFIG_INPUT_(UINPUT|EVDEV)' /boot/config-$(uname -r)
+              shell: bash {0}
+            - if: always()
+              run: |
+                  sudo apt-get update -qq; apt-cache policy linux-modules-extra-$(uname -r) | head -4
+                  apt-cache policy sway xdg-desktop-portal-wlr gnome-shell xdg-desktop-portal-gnome | grep -E '^[a-z]|Candidate'
+                  sudo apt-get install -y -qq python3-evdev > /dev/null
+                  sudo python3 -c '
+                  import evdev, time, glob
+                  keyboard = evdev.UInput(name="probe keyboard"); time.sleep(1)
+                  print(keyboard.device, glob.glob("/dev/input/*"))
+                  reader = evdev.InputDevice(keyboard.device.path)
+                  keyboard.write(evdev.ecodes.EV_KEY, evdev.ecodes.KEY_LEFTALT, 1); keyboard.syn(); time.sleep(0.2)
+                  print("read", [str(event) for event in reader.read()])'
+              shell: bash {0}
+
+    mac:
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [macos-latest, macos-15]
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 20
+        steps:
+            - uses: actions/checkout@v7
+            - run: |
+                  sw_vers; sysctl -n machdep.cpu.brand_string; csrutil status
+                  system_profiler SPDisplaysDataType SPAudioDataType | head -60
+              shell: bash {0}
+            - name: Permissions
+              run: swiftc -o permissions .github/probe/permissions.swift && ./permissions
+              shell: bash {0}
+            - name: The released binary
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  gh release download v0.3.0 -p '*darwin_arm64*' -D release && tar -xzf release/*.tar.gz -C release
+                  RUST_LOG=screenyap=debug NO_COLOR=1 "$(find release -name screenyap -type f | head -1)" > daemon.log 2>&1 &
+                  sleep 8; ./permissions take; sleep 20; kill %1; sleep 3
+                  cat daemon.log; find ~/Movies ~/Videos -type f 2>/dev/null | head -40
+                  find ~/Movies ~/Videos -name recording.arec -exec cat {} \; 2>/dev/null
+              shell: bash {0}
+            - uses: actions/upload-artifact@v7
+              if: always()
+              with:
+                  name: mac-${{ matrix.os }}
+                  path: |
+                      ~/Movies/screenyap
+                      ~/Videos/screenyap
+                      daemon.log
+                      *.png
+                  if-no-files-found: ignore
