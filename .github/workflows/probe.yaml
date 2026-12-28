@@ -1,0 +1,29 @@
+name: probe
+on:
+    push:
+        branches: [fix/x11-picture-time]
+jobs:
+    x11:
+        runs-on: ubuntu-26.04
+        timeout-minutes: 40
+        strategy:
+            fail-fast: false
+            matrix:
+                part: [1, 2, 3, 4, 5]
+        steps:
+            - uses: actions/checkout@v7
+            - uses: jdx/mise-action@v5
+              with:
+                  auto_update: true
+                  install: false
+                  cache: true
+                  env: false
+            - run: mise install task aqua:nextest-rs/nextest/cargo-nextest
+            - run: task install:linux-desktop
+            - uses: dtolnay/rust-toolchain@stable
+            - uses: Swatinem/rust-cache@v2
+            - uses: ./.github/actions/gstreamer
+            - run: |
+                  cargo test --release -p screenyap --bin screenyap --no-run
+                  test=$(find target/release -type f -executable -name 'screenyap-*' | head -1)
+                  xvfb-run --server-args="-screen 0 2880x1620x24" sh -c "picom --backend xrender --no-use-damage & sleep 2; for i in \$(seq 25); do $test a_recording_moves_with_the_screen --nocapture 2>&1 | grep -a PROBE || echo no-result; done"

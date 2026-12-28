@@ -812,12 +812,14 @@ mod integration_tests {
         let wrap = 1_i64 << BITS;
         let distance = |from: i64, to: i64| (to - from + wrap / 2).rem_euclid(wrap) - wrap / 2;
         let (mut on_time, mut moved, mut still, mut longest) = (0, 0, 0, 0);
+        let mut behinds = Vec::new();
         let mut newest = None;
         for (at, counter) in &seen {
             let counter = i64::try_from(counter.ok_or_eyre("the frame is too small")?)?;
             let due = (origin + u64::try_from(at.as_nanos())?) * TICKS / 1_000_000_000;
             let behind = distance(counter, i64::try_from(due % (1 << BITS))?);
             on_time += u32::from((-1..=4).contains(&behind));
+            behinds.push(behind);
             // Only a newer picture than any before it is progress.
             if newest.is_none_or(|newest| distance(newest, counter) > 0) {
                 newest = Some(counter);
@@ -833,7 +835,19 @@ mod integration_tests {
              standstill is {longest} frames",
             seen.len()
         );
-        eprintln!("{report}");
+        let along: Vec<_> = behinds.iter().step_by(20).collect();
+        let mut sorted = behinds.clone();
+        sorted.sort_unstable();
+        let starts = std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-show_entries", "stream=codec_type,start_time", "-of", "csv=p=0"])
+            .arg(&video)
+            .output()?;
+        eprintln!(
+            "PROBE median {} from {} to {} along {along:?} origin {} ms, tracks {:?}, {report}",
+            sorted[120], sorted[0], sorted[239],
+            timing.origin().unwrap_or_default() / 1_000_000,
+            String::from_utf8_lossy(&starts.stdout)
+        );
         // How many pictures a second there are depends on the machine: one without a GPU shows few.
         // Whichever they are, they are current, and none stays for half a second.
         assert!(on_time >= 120 && longest < 30, "{report}");
