@@ -24,7 +24,7 @@ On macOS `AVAssetWriter` writes a QuickTime movie, with a fragment every second 
 Its name stays `recording.mp4`: the tracks are the same H.264 and AAC, `ffmpeg` and AVFoundation go by the content, and one name on every platform is what a recording folder promises.
 
 The header of a movie cut off on macOS states the length of its first fragment only, so a file with fragments after its header is as long as its packets reach, on every platform.
-Any other file is as long as its header states.
+Any other file is as long as its header states, if it states a length.
 
 ## Alternatives
 

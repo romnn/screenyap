@@ -235,35 +235,35 @@ fn last_packet_end(format: &mut dyn FormatReader) -> Duration {
 ///
 /// The header then states no length for all of them: on Linux, whose files stay in fragments, none
 /// that symphonia reads, and in a file cut off on macOS that of what came before them.
-fn has_fragments(video: &mut (impl Read + Seek)) -> std::io::Result<bool> {
+fn has_fragments(video: &mut (impl Read + Seek)) -> bool {
     let mut start = 0;
-    loop {
-        // Each part of the file begins with its length and its name.
-        video.seek(SeekFrom::Start(start))?;
-        let (mut length, mut name) = ([0; 4], [0; 4]);
-        let read = video
-            .read_exact(&mut length)
-            .and_then(|()| video.read_exact(&mut name));
-        match read {
-            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
-            read => read?,
-        }
+    while let Some((name, next)) = part(video, start) {
         if name == *b"moof" {
-            return Ok(true);
+            return true;
         }
-        let length = match u32::from_be_bytes(length) {
-            // The last part, which reaches to the end of the file.
-            0 => return Ok(false),
-            // The length needs more room, and follows the name.
-            1 => {
-                let mut length = [0; 8];
-                video.read_exact(&mut length)?;
-                u64::from_be_bytes(length)
-            }
-            length => length.into(),
-        };
-        start = start.saturating_add(length);
+        start = next;
     }
+    false
+}
+
+/// The name of the part of the file at `start`, and where the next one starts; `None` for the last
+/// part, and for what a cut or damaged file ends with.
+fn part(video: &mut (impl Read + Seek), start: u64) -> Option<([u8; 4], u64)> {
+    let (mut length, mut name) = ([0; 4], [0; 4]);
+    video.seek(SeekFrom::Start(start)).ok()?;
+    video.read_exact(&mut length).ok()?;
+    video.read_exact(&mut name).ok()?;
+    let length = match u32::from_be_bytes(length) {
+        // The length needs more room, and follows the name.
+        1 => {
+            let mut length = [0; 8];
+            video.read_exact(&mut length).ok()?;
+            u64::from_be_bytes(length)
+        }
+        length => length.into(),
+    };
+    // A length counts the bytes read here; the last part may give none.
+    (length >= 8).then_some((name, start.checked_add(length)?))
 }
 
 /// What the video file says about the take.
@@ -275,12 +275,12 @@ struct VideoFile {
 
 /// Reads the video's size and length.
 ///
-/// The length is the one the file's header states or, when fragments follow the header, where the
-/// packets that can be read end.
+/// The length is the one the file's header states or, when it states none or fragments follow it,
+/// where the packets that can be read end.
 fn probe(video: &Path) -> eyre::Result<VideoFile> {
     let failed = || format!("failed to read {}", video.display());
     let mut file = File::open(video).wrap_err_with(failed)?;
-    let in_fragments = has_fragments(&mut file).wrap_err_with(failed)?;
+    let in_fragments = has_fragments(&mut file);
     file.rewind().wrap_err_with(failed)?;
     let stream = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
     let mut hint = Hint::new();
@@ -306,7 +306,13 @@ fn probe(video: &Path) -> eyre::Result<VideoFile> {
     let stated = format
         .media_info()
         .time_base
-        .zip(format.media_info().duration)
+        // An unknown length is all ones, or zero.
+        .zip(
+            format
+                .media_info()
+                .duration
+                .filter(|duration| ![0, u64::MAX].contains(&duration.get())),
+        )
         .and_then(|(base, duration)| base.calc_duration(duration))
         .map(|time| Duration::from_secs_f64(time.as_secs_f64()));
     let duration = match stated {
@@ -348,8 +354,8 @@ mod tests {
         Ok(())
     }
 
-    /// A movie whose `AVAssetWriter` was killed after five seconds is that long, though its header
-    /// states the 1.097 s of its first fragment.
+    /// The header of this movie, whose `AVAssetWriter` was killed, states 1.097 s, and its packets
+    /// reach 5.014 s.
     #[test]
     fn a_movie_cut_off_on_macos_lasts_to_its_last_fragment() -> eyre::Result<()> {
         let video = Path::new(env!("CARGO_MANIFEST_DIR"))
