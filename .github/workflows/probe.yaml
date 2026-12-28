@@ -4,33 +4,10 @@ on:
         branches: [test/wayland-takes]
 
 permissions:
+    actions: read
     contents: read
 
 jobs:
-    linux:
-        runs-on: ubuntu-24.04
-        timeout-minutes: 10
-        steps:
-            - run: |
-                  uname -r; ls -l /dev/uinput /dev/input /dev/kvm || true
-                  sudo modprobe uinput; echo "modprobe $?"; ls -l /dev/uinput || true
-                  find /lib/modules/$(uname -r) -name 'uinput*' -o -name 'evdev*' | head
-                  grep -E 'CONFIG_INPUT_(UINPUT|EVDEV)' /boot/config-$(uname -r)
-              shell: bash {0}
-            - if: always()
-              run: |
-                  sudo apt-get update -qq; apt-cache policy linux-modules-extra-$(uname -r) | head -4
-                  apt-cache policy sway xdg-desktop-portal-wlr gnome-shell xdg-desktop-portal-gnome | grep -E '^[a-z]|Candidate'
-                  sudo apt-get install -y -qq python3-evdev > /dev/null
-                  sudo python3 -c '
-                  import evdev, time, glob
-                  keyboard = evdev.UInput(name="probe keyboard"); time.sleep(1)
-                  print(keyboard.device, glob.glob("/dev/input/*"))
-                  reader = evdev.InputDevice(keyboard.device.path)
-                  keyboard.write(evdev.ecodes.EV_KEY, evdev.ecodes.KEY_LEFTALT, 1); keyboard.syn(); time.sleep(0.2)
-                  print("read", [str(event) for event in reader.read()])'
-              shell: bash {0}
-
     mac:
         strategy:
             fail-fast: false
@@ -47,14 +24,14 @@ jobs:
             - name: Permissions
               run: swiftc -o permissions .github/probe/permissions.swift && ./permissions
               shell: bash {0}
-            - name: The released binary
+            - name: The newest build
               env:
                   GH_TOKEN: ${{ github.token }}
               run: |
-                  gh release download v0.3.0 -p '*darwin_arm64*' -D release && tar -xzf release/*.tar.gz -C release
+                  gh run download 51952307566 -p 'screenyap-*macos-latest*' -D release; find release; tar -xzf $(find release -name '*arm64*.tar.gz' | head -1) -C release
                   RUST_LOG=screenyap=debug NO_COLOR=1 "$(find release -name screenyap -type f | head -1)" > daemon.log 2>&1 &
                   sleep 8; ./permissions take; sleep 20; kill %1; sleep 3
-                  cat daemon.log; find ~/Movies ~/Videos -type f 2>/dev/null | head -40
+                  cat daemon.log; find ~/Movies/screenyap -type f
                   find ~/Movies ~/Videos -name recording.arec -exec cat {} \; 2>/dev/null
               shell: bash {0}
             - uses: actions/upload-artifact@v7

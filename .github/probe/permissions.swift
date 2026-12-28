@@ -16,13 +16,16 @@ func mouse(_ type: CGEventType, _ x: Double, _ y: Double) {
     usleep(20_000)
 }
 
-func option() { key(58, true, .maskAlternate); key(58, false, []) }
+// A keyboard's own events also say which side a modifier is on.
+let leftOption = CGEventFlags(rawValue: CGEventFlags.maskAlternate.rawValue | 0x20)
+let leftControl = CGEventFlags(rawValue: CGEventFlags.maskControl.rawValue | 0x1)
+func option() { key(58, true, leftOption); key(58, false, []) }
 
 if CommandLine.arguments.contains("take") {
     option(); option()
     sleep(5)
     mouse(.mouseMoved, 200, 200)
-    key(59, true, .maskControl)
+    key(59, true, leftControl)
     mouse(.leftMouseDown, 200, 200)
     for step in 1...20 { mouse(.leftMouseDragged, 200 + Double(step) * 15, 200 + Double(step) * 10) }
     mouse(.leftMouseUp, 500, 400)
