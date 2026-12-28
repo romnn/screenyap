@@ -812,12 +812,13 @@ mod integration_tests {
         let wrap = 1_i64 << BITS;
         let distance = |from: i64, to: i64| (to - from + wrap / 2).rem_euclid(wrap) - wrap / 2;
         let (mut on_time, mut moved, mut still, mut longest) = (0, 0, 0, 0);
-        let mut newest = None;
+        let (mut newest, mut late) = (None, Vec::new());
         for (at, counter) in &seen {
             let counter = i64::try_from(counter.ok_or_eyre("the frame is too small")?)?;
             let due = (origin + u64::try_from(at.as_nanos())?) * TICKS / 1_000_000_000;
             let behind = distance(counter, i64::try_from(due % (1 << BITS))?);
             on_time += u32::from((-1..=4).contains(&behind));
+            late.push(behind);
             // Only a newer picture than any before it is progress.
             if newest.is_none_or(|newest| distance(newest, counter) > 0) {
                 newest = Some(counter);
@@ -828,9 +829,11 @@ mod integration_tests {
                 longest = longest.max(still);
             }
         }
+        late.sort_unstable();
+        let middle = late.get(late.len() / 2).copied().unwrap_or_default();
         let report = format!(
-            "of {} frames, {moved} show a newer picture and {on_time} are on time; the longest \
-             standstill is {longest} frames",
+            "of {} frames, {moved} show a newer picture and {on_time} are on time, the middle one \
+             {middle} frames late; the longest standstill is {longest} frames",
             seen.len()
         );
         eprintln!("{report}");
