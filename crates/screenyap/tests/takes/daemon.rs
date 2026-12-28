@@ -120,6 +120,7 @@ fn transcriber() -> eyre::Result<u16> {
         r#"{{"text":"{SPOKEN}","segments":[{{"start":0.0,"end":1.0,"text":"{SPOKEN}"}}]}}"#
     );
     let answer = format!(
+        // ast-grep-ignore: rust-multiline-string-needs-indoc
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );

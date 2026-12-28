@@ -195,7 +195,7 @@ fn run(command: &mut Command) -> eyre::Result<Vec<u8>> {
         .output()
         .wrap_err_with(|| format!("failed to run {command:?}"))?;
     let complaint = String::from_utf8_lossy(&output.stderr);
-    eyre::ensure!(
+    assert!(
         output.status.success() && complaint.is_empty(),
         "{command:?} failed: {complaint}{}",
         String::from_utf8_lossy(&output.stdout)

@@ -35,8 +35,6 @@ pub enum Key {
 }
 
 impl Key {
-    const ALL: [Self; 5] = [Self::Alt, Self::Ctrl, Self::Shift, Self::Super, Self::W];
-
     fn code(self) -> KeyCode {
         match self {
             Self::Alt => KeyCode::KEY_LEFTALT,
@@ -204,10 +202,8 @@ impl User {
 
 /// Plugs in a keyboard, and waits until screenyap can read it.
 fn keyboard() -> eyre::Result<VirtualDevice> {
-    let mut keys = AttributeSet::new();
-    for key in Key::ALL {
-        keys.insert(key.code());
-    }
+    // Those of a usual keyboard.
+    let keys: AttributeSet<KeyCode> = (1..128).map(KeyCode::new).collect();
     let mut keyboard = VirtualDevice::builder()?
         .name("screenyap test keyboard")
         .with_keys(&keys)?
@@ -218,7 +214,7 @@ fn keyboard() -> eyre::Result<VirtualDevice> {
         .ok_or_eyre("the keyboard has no device")??;
     let plugged_in = Instant::now();
     while let Err(err) = File::open(&device) {
-        eyre::ensure!(
+        assert!(
             plugged_in.elapsed() < Duration::from_secs(5),
             "{} cannot be read: {err}",
             device.display()
