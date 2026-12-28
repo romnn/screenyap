@@ -1,6 +1,6 @@
 # 27. `screenyap recover` finishes a folder whose take did not finish
 
-**Status:** accepted; how the length is read amended by [ADR 58](0058-macos-writes-its-video-as-quicktime-fragments.md) · **Date:** 2026-12-07 · **Amends:** the requirements in [ADR 1](0001-record-talk-and-draw-feedback-into-one-folder-for-agents.md)
+**Status:** accepted; what is finished and where it goes amended by [ADR 60](0060-a-take-is-made-in-screenyaps-own-folder.md); how the length is read amended by [ADR 58](0058-macos-writes-its-video-as-quicktime-fragments.md) · **Date:** 2026-12-07 · **Amends:** the requirements in [ADR 1](0001-record-talk-and-draw-feedback-into-one-folder-for-agents.md)
 
 ## Context
 

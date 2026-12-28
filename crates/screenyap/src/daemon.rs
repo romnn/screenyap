@@ -14,7 +14,7 @@ use crate::keys::KeyTracker;
 use crate::keys::{RecordingKind, Toggle};
 use crate::platform::{Cancellation, Click, Desktop, DesktopEvents, TakeId};
 use crate::quit::QuitRequest;
-use crate::recording::{ActiveRecording, Added, StoppedRecording};
+use crate::recording::{self, ActiveRecording, Added, Delivered, StoppedRecording};
 use crate::transcribe::Transcriber;
 
 /// What the daemon needs to run.
@@ -98,7 +98,6 @@ struct TakeEvents {
 /// What the daemon works with, and the takes it is busy with.
 struct Daemon {
     desktop: Arc<Desktop>,
-    output_dir: PathBuf,
     chimes: Option<Chimes>,
     events: TakeEvents,
     /// Stopped recordings, to be delivered in this order.
@@ -144,10 +143,14 @@ pub async fn run(options: Options) -> eyre::Result<()> {
         .await?,
     );
     let (deliveries, queue) = mpsc::unbounded_channel();
-    let delivery = tokio::spawn(deliver_in_order(queue, Arc::clone(&desktop), transcriber));
+    let delivery = tokio::spawn(deliver_in_order(
+        queue,
+        Arc::clone(&desktop),
+        transcriber,
+        output_dir,
+    ));
     let mut daemon = Daemon {
         desktop: Arc::clone(&desktop),
-        output_dir,
         chimes: sounds.then(Chimes::new),
         events: TakeEvents { drawings, clicks },
         deliveries,
@@ -155,6 +158,9 @@ pub async fn run(options: Options) -> eyre::Result<()> {
         saving: None,
         takes: 0,
     };
+    // Looked for before the first take, whose folder it could take for one of them.
+    let left_behind = recording::left_behind();
+    tokio::spawn(report_left_behind(Arc::clone(&desktop), left_behind));
     tracing::info!("screenyap is ready");
 
     let outcome = loop {
@@ -234,11 +240,9 @@ impl Daemon {
         let take = TakeId(self.takes);
         let (cancel, cancellation) = Cancellation::new();
         let desktop = Arc::clone(&self.desktop);
-        let (output_dir, chimes) = (self.output_dir.clone(), self.chimes.clone());
+        let chimes = self.chimes.clone();
         let task = tokio::spawn(async move {
-            let started =
-                ActiveRecording::start(&desktop, take, kind, &output_dir, chimes, &cancellation)
-                    .await;
+            let started = ActiveRecording::start(&desktop, take, kind, chimes, &cancellation).await;
             started
                 .map(|active| active.map(Box::new))
                 .unwrap_or_else(|err| {
@@ -402,10 +406,11 @@ async fn deliver_in_order(
     mut queue: mpsc::UnboundedReceiver<StoppedRecording>,
     desktop: Arc<Desktop>,
     transcriber: Transcriber,
+    output_dir: PathBuf,
 ) {
     while let Some(stopped) = queue.recv().await {
-        match stopped.deliver(&transcriber).await {
-            Ok(folder) => hand_over(&desktop, &folder).await,
+        match stopped.deliver(&transcriber, &output_dir).await {
+            Ok(delivered) => hand_over(&desktop, delivered).await,
             Err(err) => {
                 tracing::error!(?err, "failed to finish the recording");
                 notify(&desktop, "Recording failed", &format!("{err:#}"), None).await;
@@ -415,7 +420,7 @@ async fn deliver_in_order(
 }
 
 /// Prints the folder, puts it on the clipboard and says where it is.
-async fn hand_over(desktop: &Desktop, folder: &Path) {
+async fn hand_over(desktop: &Desktop, Delivered { folder, not_moved }: Delivered) {
     let path = folder.display().to_string();
     // The folder's path on stdout lets scripts and tests pick it up; a closed terminal has none.
     if let Err(err) = writeln!(std::io::stdout(), "{path}") {
@@ -428,8 +433,31 @@ async fn hand_over(desktop: &Desktop, folder: &Path) {
             format!("Saved to {path}; copying it to the clipboard failed.")
         }
     };
-    notify(desktop, "Recording ready", &body, Some(folder)).await;
+    let body = match not_moved {
+        None => body,
+        Some(err) => {
+            tracing::warn!(?err, "failed to move the recording");
+            format!("{body} {err:#}")
+        }
+    };
+    notify(desktop, "Recording ready", &body, Some(&folder)).await;
     tracing::info!(folder = %path, "recording ready");
+}
+
+/// Says which takes were never finished, and how to finish them.
+async fn report_left_behind(desktop: Arc<Desktop>, folders: Vec<PathBuf>) {
+    for folder in folders {
+        let path = folder.display();
+        tracing::warn!(folder = %path, "a recording was never finished");
+        let body = format!(r#"Finish it in a terminal: screenyap recover "{path}""#);
+        notify(
+            &desktop,
+            "A recording is not finished",
+            &body,
+            Some(&folder),
+        )
+        .await;
+    }
 }
 
 /// Says why a press started no recording while the last one is still being saved.

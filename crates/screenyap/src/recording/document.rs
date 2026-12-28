@@ -3,10 +3,10 @@
 //! The video file is the authority on the take's size and length, whether the daemon saw the
 //! take through or the folder is recovered afterwards, so both go through [`publish`].
 
-use std::fs::{File, TryLockError};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
@@ -16,51 +16,12 @@ use symphonia::core::formats::{FormatOptions, FormatReader};
 use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 
+use super::folder::{self, Claim};
 use super::{FOLDER_NAME, FRAMES_DIR, speech_frames};
 
 use crate::arec::{self, Evidence, Recording, VideoInfo};
 use crate::platform::FRAMES_PER_SECOND;
 use crate::transcribe::{Transcriber, TranscriptOutcome};
-
-/// The sole right to finish a recording folder, held by the daemon from a take's start until its
-/// document is written, or by `recover`.
-///
-/// It is a lock on the folder's video, which the system lets go of when the process ends, so a
-/// folder whose daemon crashed can be recovered.
-#[derive(Debug)]
-pub(super) struct Claim {
-    #[expect(
-        dead_code,
-        reason = "held only so that the lock on the video lasts as long as the claim"
-    )]
-    video: File,
-}
-
-impl Claim {
-    /// Takes the claim on `folder`, whose video exists.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when another process holds it or the video cannot be opened.
-    pub(super) fn take(folder: &Path) -> eyre::Result<Self> {
-        let path = folder.join(arec::VIDEO_FILE);
-        // Opened for writing, without changing it, since an NFS mount locks only such a file.
-        let video = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .wrap_err_with(|| format!("failed to open {}", path.display()))?;
-        match video.try_lock() {
-            Ok(()) => Ok(Self { video }),
-            Err(TryLockError::WouldBlock) => eyre::bail!(
-                "screenyap is still finishing {}; wait until it says the recording is ready",
-                folder.display()
-            ),
-            Err(TryLockError::Error(err)) => {
-                Err(err).wrap_err_with(|| format!("failed to lock {}", folder.display()))
-            }
-        }
-    }
-}
 
 /// Transcribes the folder's video and writes its `recording.arec`, never replacing one.
 ///
@@ -124,31 +85,43 @@ pub(super) async fn publish(
     write_new(folder, &document)
 }
 
-/// Finishes the folder of a take that stopped without a `recording.arec`, from its video alone.
+/// Finishes a take that the daemon did not, and returns where its folder is now: writes the
+/// `recording.arec` from the video alone if there is none, and moves the folder from the workplace
+/// to `output_dir`.
 ///
 /// # Errors
 ///
-/// Returns an error when the daemon is still finishing the folder, the folder already has a
-/// document, which this never replaces, or its video cannot be read.
-pub async fn recover(folder: &Path, transcriber: &Transcriber) -> eyre::Result<()> {
+/// Returns an error when the daemon is still finishing the folder, there is nothing left to do,
+/// the video cannot be read, or the folder cannot be moved.
+pub async fn recover(
+    folder: &Path,
+    transcriber: &Transcriber,
+    output_dir: &Path,
+) -> eyre::Result<PathBuf> {
     let claim = Claim::take(folder)?;
+    let at_workplace = folder::is_at_workplace(folder)?;
     let document = folder.join(arec::DOCUMENT_FILE);
-    // Checked first so that a finished folder is not transcribed again for nothing.
-    if document.exists() {
+    if !document.exists() {
+        let created = started(folder)?;
+        publish(
+            folder,
+            &claim,
+            created,
+            std::future::ready(Evidence::VideoOnly),
+            transcriber,
+        )
+        .await?;
+    } else if !at_workplace {
         eyre::bail!(
             "{} already exists; move it away to recover the folder again",
             document.display()
         );
     }
-    let created = started(folder)?;
-    publish(
-        folder,
-        &claim,
-        created,
-        std::future::ready(Evidence::VideoOnly),
-        transcriber,
-    )
-    .await
+    if at_workplace {
+        folder::deliver(folder, &claim, output_dir).await
+    } else {
+        Ok(folder.to_owned())
+    }
 }
 
 /// When the take in `folder` started: the time its name gives, or else when the folder was made.
@@ -387,21 +360,6 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(&parent)?;
-        Ok(())
-    }
-
-    /// While the daemon holds a folder, `recover` cannot take it.
-    #[test]
-    fn a_claimed_folder_cannot_be_claimed_again() -> eyre::Result<()> {
-        let folder = std::env::temp_dir().join(format!("screenyap-claim-{}", std::process::id()));
-        std::fs::create_dir_all(&folder)?;
-        std::fs::write(folder.join(arec::VIDEO_FILE), "")?;
-        {
-            let _held = Claim::take(&folder)?;
-            assert!(Claim::take(&folder).is_err());
-        }
-        Claim::take(&folder)?;
-        std::fs::remove_dir_all(&folder)?;
         Ok(())
     }
 

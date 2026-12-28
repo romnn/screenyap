@@ -22,13 +22,15 @@ use crate::video::Frame;
 use stills::FRAMES_DIR;
 
 mod document;
+mod folder;
 mod room;
 mod speech_frames;
 mod stills;
 mod strips;
 
-use document::Claim;
 pub use document::recover;
+use folder::Claim;
+pub use folder::left_behind;
 
 /// How long the ink takes to reach the capture once the overlay shows it again, which the cut
 /// waits out so that the frames after it show the ink: a few frames at 60 per second.
@@ -184,7 +186,7 @@ impl OpenDrawing {
 }
 
 impl ActiveRecording {
-    /// Creates the recording's folder for `take`, starts the capture and shows the overlay;
+    /// Creates a folder for `take` at the workplace, starts the capture and shows the overlay;
     /// `None` when the user cancels choosing the window to record, or takes the start back
     /// through `cancellation`.
     ///
@@ -199,7 +201,6 @@ impl ActiveRecording {
         desktop: &Desktop,
         take: TakeId,
         kind: RecordingKind,
-        output_dir: &Path,
         chimes: Option<Chimes>,
         cancellation: &Cancellation,
     ) -> eyre::Result<Option<Self>> {
@@ -217,7 +218,7 @@ impl ActiveRecording {
             },
         };
         let local = jiff::ZonedDateTime::now();
-        let folder = create_folder(output_dir, &local.strftime(FOLDER_NAME).to_string())?;
+        let folder = folder::create(&local.strftime(FOLDER_NAME).to_string())?;
         let capture = match desktop
             .start_capture(CaptureRequest {
                 video: folder.join(arec::VIDEO_FILE),
@@ -228,7 +229,7 @@ impl ActiveRecording {
         {
             Ok(capture) => capture,
             Err(err) => {
-                remove_empty_folder(&folder);
+                folder::remove_empty(&folder);
                 if cancellation.is_requested() {
                     tracing::info!(?err, "the start was taken back");
                     return Ok(None);
@@ -630,9 +631,17 @@ pub struct StoppedRecording {
     cuts: Vec<Duration>,
 }
 
+/// A finished recording.
+#[derive(Debug)]
+pub struct Delivered {
+    pub folder: PathBuf,
+    /// Why the folder is still at the workplace instead of in the user's folder.
+    pub not_moved: Option<eyre::Report>,
+}
+
 impl StoppedRecording {
-    /// Transcribes the audio, saves each drawing's frame strip meanwhile, and writes the AREC
-    /// document, and returns the folder.
+    /// Transcribes the audio, saves each drawing's frame strip meanwhile, writes the AREC
+    /// document, and moves the finished folder to `output_dir`.
     ///
     /// A capture that ended with an error still delivers what reached the disk, as a partial
     /// recording that names the error.
@@ -640,7 +649,11 @@ impl StoppedRecording {
     /// # Errors
     ///
     /// Returns an error when the video cannot be read or the document cannot be written.
-    pub async fn deliver(self, transcriber: &Transcriber) -> eyre::Result<PathBuf> {
+    pub async fn deliver(
+        self,
+        transcriber: &Transcriber,
+        output_dir: &Path,
+    ) -> eyre::Result<Delivered> {
         let Self {
             folder,
             claim,
@@ -684,49 +697,22 @@ impl StoppedRecording {
                 capture_failure,
             }
         };
-        document::publish(&folder, &claim, created, evidence, transcriber).await?;
-        Ok(folder)
-    }
-}
-
-/// Creates a new folder named `name` in `output_dir`, with a numbered suffix when one exists,
-/// and the frames folder inside it.
-fn create_folder(output_dir: &Path, name: &str) -> eyre::Result<PathBuf> {
-    std::fs::create_dir_all(output_dir)
-        .wrap_err_with(|| format!("failed to create {}", output_dir.display()))?;
-    eyre::ensure!(
-        room::for_video(output_dir),
-        "the disk is nearly full; make room in {}",
-        output_dir.display()
-    );
-    for attempt in 1_u32.. {
-        let folder = if attempt == 1 {
-            output_dir.join(name)
-        } else {
-            output_dir.join(format!("{name}-{attempt}"))
-        };
-        match std::fs::create_dir(&folder) {
-            Ok(()) => {
-                let frames = folder.join(FRAMES_DIR);
-                std::fs::create_dir(&frames)
-                    .wrap_err_with(|| format!("failed to create {}", frames.display()))?;
-                return Ok(folder);
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(err) => {
-                return Err(err).wrap_err_with(|| format!("failed to create {}", folder.display()));
-            }
-        }
-    }
-    eyre::bail!("no free folder name for {name} in {}", output_dir.display())
-}
-
-/// Removes a folder that a failed start left empty.
-fn remove_empty_folder(folder: &Path) {
-    for dir in [folder.join(FRAMES_DIR), folder.to_owned()] {
-        if let Err(err) = std::fs::remove_dir(&dir) {
-            tracing::debug!(?err, dir = %dir.display(), "failed to remove an empty folder");
-        }
+        document::publish(&folder, &claim, created, evidence, transcriber)
+            .await
+            .wrap_err_with(|| {
+                let folder = folder.display();
+                format!(r#"finish it in a terminal: screenyap recover "{folder}""#)
+            })?;
+        Ok(match folder::deliver(&folder, &claim, output_dir).await {
+            Ok(folder) => Delivered {
+                folder,
+                not_moved: None,
+            },
+            Err(err) => Delivered {
+                folder,
+                not_moved: Some(err),
+            },
+        })
     }
 }
 

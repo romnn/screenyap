@@ -73,10 +73,11 @@ enum Command {
         #[arg(long, value_enum)]
         keyboard_access: Option<KeyboardAccess>,
     },
-    /// Finishes the folder of a take that did not finish: transcribes its recording.mp4 and
-    /// writes its recording.arec, which says what was lost, then prints the folder.
+    /// Finishes a take that did not finish: transcribes its recording.mp4 and writes its
+    /// recording.arec, which says what was lost, moves the folder to where finished recordings go,
+    /// and prints where it is.
     Recover {
-        /// The recording folder, such as ~/Videos/screenyap/2026-12-07_18-24-33.
+        /// The recording folder, which screenyap names when it starts.
         folder: PathBuf,
     },
 }
@@ -130,7 +131,11 @@ fn run(options: Options) -> eyre::Result<()> {
         }
         Some(Command::Recover { folder }) => {
             let transcriber = Transcriber::new(&config.transcription, api_key)?;
-            runtime.block_on(recording::recover(&folder, &transcriber))?;
+            let folder = runtime.block_on(recording::recover(
+                &folder,
+                &transcriber,
+                &config.output_dir(),
+            ))?;
             // The folder's path on stdout lets scripts pick it up, as the daemon prints it.
             println!("{}", folder.display());
             return Ok(());

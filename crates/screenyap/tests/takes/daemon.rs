@@ -91,8 +91,7 @@ impl Daemon {
             .arg(config)
             .env("RUST_LOG", "screenyap=debug")
             .env("NO_COLOR", "1")
-            // Otherwise a take restores the monitor that an earlier one shared, and the extension
-            // for GNOME is installed for whoever runs the tests.
+            // Takes are made there, and it says which monitor an earlier take shared.
             .env("XDG_STATE_HOME", home.path())
             .env("XDG_DATA_HOME", home.path())
             .stdout(Stdio::piped())
@@ -113,18 +112,35 @@ impl Daemon {
     pub fn killed_and_recovered(&mut self) -> eyre::Result<PathBuf> {
         self.process.kill()?;
         self.process.wait()?;
-        let folder = std::fs::read_dir(self.home.path().join("recordings"))?
-            .next()
-            .ok_or_eyre("the take has no folder")??
-            .path();
+        let recordings = self.home.path().join("recordings");
+        assert!(
+            !recordings.exists(),
+            "the user's folder shows a take that is not finished"
+        );
+        let mut lines = self.log.read.iter();
+        let (_, folder) = lines
+            .find(|line| line.contains("recording started"))
+            .and_then(|line| line.split_once("folder="))
+            .ok_or_eyre("the log does not say where the take is")?;
+        let (folder, _) = folder
+            .split_once(" kind=")
+            .ok_or_eyre("the folder does not end")?;
         let recovered = Command::new(env!("CARGO_BIN_EXE_screenyap"))
             .arg("--config")
             .arg(self.home.path().join("config.toml"))
             .arg("recover")
-            .arg(&folder)
-            .status()?;
-        assert!(recovered.success(), "screenyap recover failed: {recovered}");
-        Ok(folder)
+            .arg(folder)
+            .env("XDG_STATE_HOME", self.home.path())
+            .stderr(Stdio::inherit())
+            .output()?;
+        assert!(
+            recovered.status.success(),
+            "screenyap recover failed: {}",
+            recovered.status
+        );
+        let moved = PathBuf::from(String::from_utf8(recovered.stdout)?.trim_end());
+        assert_eq!(moved.parent(), Some(recordings.as_path()));
+        Ok(moved)
     }
 
     /// The folder of the take that was just stopped, once it is finished.
