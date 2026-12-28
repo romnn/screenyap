@@ -98,15 +98,14 @@ impl User {
         // The mouse lies still from before the chord to the press.
         self.move_to(from)?;
         self.hold(chord)?;
-        self.drag(daemon, [from, to])?;
+        daemon.wait_for("the overlay has the pointer")?;
+        self.drag([from, to])?;
         self.let_go(chord)?;
         daemon.wait_for("drawing finished")
     }
 
-    /// Drags from the first point to the second once the overlay takes the mouse.
-    pub fn drag(&mut self, daemon: &mut Daemon, [from, to]: [(f64, f64); 2]) -> eyre::Result<()> {
+    pub fn drag(&mut self, [from, to]: [(f64, f64); 2]) -> eyre::Result<()> {
         const STEPS: u32 = 20;
-        daemon.wait_for("the overlay has the pointer")?;
         self.move_to(from)?;
         self.button(ButtonState::Pressed)?;
         for step in 1..=STEPS {

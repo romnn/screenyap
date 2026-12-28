@@ -24,7 +24,7 @@ mod integration_tests {
     const RECTANGLE: [(f64, f64); 2] = [(0.6, 0.55), (0.9, 0.8)];
 
     /// How long the desktop goes on after the last drawing, which the video shows too.
-    const TAIL: Duration = Duration::from_millis(500);
+    const TAIL: Duration = Duration::from_secs(1);
 
     #[test]
     fn a_screen_recording_holds_what_was_drawn() -> eyre::Result<()> {
@@ -55,7 +55,10 @@ mod integration_tests {
         let mut user = User::sit_down()?;
         let mut daemon = Daemon::start()?;
         user.press_together(&[Key::Ctrl, Key::Super, Key::W])?;
-        user.drag(&mut daemon, AREA)?;
+        daemon.wait_for("the overlay has the pointer")?;
+        // A click chooses nothing.
+        user.click((0.4, 0.6))?;
+        user.drag(AREA)?;
         daemon.wait_for("recording started")?;
 
         user.draw(&mut daemon, &[Key::Ctrl], in_area)?;

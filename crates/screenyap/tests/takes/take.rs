@@ -9,8 +9,9 @@ use super::daemon::SPOKEN;
 
 /// How long before and after a drawing the video is looked at.
 ///
-/// It is shorter than what the tests record before the first drawing and after the last one.
-const AROUND_MS: u64 = 300;
+/// A desktop without a GPU shows a drawing some time after it was made, and the tests record for
+/// longer than this after the last one.
+const AROUND_MS: u64 = 500;
 
 /// A drawing the user made between two points, as fractions of what was recorded.
 pub enum Drawn {
