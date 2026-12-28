@@ -589,7 +589,7 @@ impl Desktop {
         let (x_monitors, wanted) = match (&*self.overlays, self.overlays.drawer()) {
             (Overlays::Layers(overlay), _) => {
                 let wanted = match region {
-                    Some(_) => place_region(&overlay.monitors().await?, region)?,
+                    Some(region) => Some(monitor_of(region, &overlay.monitors().await?)?),
                     None => overlay.monitor_in_use().await?,
                 };
                 (None, wanted)
@@ -604,7 +604,10 @@ impl Desktop {
             }
             (Overlays::X11(x11) | Overlays::XWayland { x11, .. }, _) => {
                 let monitors = x11.monitors().await?;
-                let wanted = place_region(&monitors, region)?;
+                // For the whole screen nobody says which monitor is in use.
+                let wanted = region
+                    .map(|region| monitor_of(region, &monitors))
+                    .transpose()?;
                 (Some(monitors), wanted)
             }
         };
@@ -641,10 +644,9 @@ impl Desktop {
     }
 }
 
-/// The one of the `monitors` that a recording of `region` shows; for the whole screen `None`, since
-/// nobody says where the pointer is.
-fn place_region(monitors: &[Rect], region: Option<Rect>) -> eyre::Result<Option<Rect>> {
-    let nowhere = Point { x: 0.0, y: 0.0 };
-    let placed = region.map(|region| place_on_monitors(monitors, nowhere, Some(region)));
-    Ok(placed.transpose()?.map(|placed| placed.monitor))
+/// The one of the `monitors` that holds the most of `region`.
+fn monitor_of(region: Rect, monitors: &[Rect]) -> eyre::Result<Rect> {
+    // The pointer decides only for the whole screen.
+    let pointer = Point { x: 0.0, y: 0.0 };
+    Ok(place_on_monitors(monitors, pointer, Some(region))?.monitor)
 }

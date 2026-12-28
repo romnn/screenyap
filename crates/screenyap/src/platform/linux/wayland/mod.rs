@@ -242,13 +242,13 @@ impl Overlay {
     }
 
     /// The place on the desktop of the monitor the user works on, as the compositor sees it; `None`
-    /// when it does not say in time.
+    /// when there is only one, or the compositor does not say in time.
     pub async fn monitor_in_use(&self) -> eyre::Result<Option<Rect>> {
-        let asked = self.ask(|state, monitor| {
-            state.find_monitor_in_use(monitor);
+        let found = self.ask(|state, answer| {
+            state.find_monitor_in_use(answer);
             Ok(())
         });
-        if let Ok(monitor) = tokio::time::timeout(PROBE_TIMEOUT, asked).await {
+        if let Ok(monitor) = tokio::time::timeout(PROBE_TIMEOUT, found).await {
             return monitor;
         }
         tracing::debug!("the compositor does not say which monitor is in use");

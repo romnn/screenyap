@@ -119,7 +119,7 @@ It runs on:
 3. Tap <kbd>Alt</kbd> twice and talk.
    Hold <kbd>Ctrl</kbd> and drag to draw where you mean.
    Tap <kbd>Alt</kbd> twice again to stop.
-   On Wayland, the first recording of each monitor asks to share it.
+   On Wayland, the first recording of each monitor may ask to share it.
 
 4. The folder's path is on your clipboard:
 

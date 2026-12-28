@@ -11,12 +11,13 @@ In headless sessions of Sway 1.12, Hyprland 0.57 and KWin 6 with two monitors th
 
 ## Decision
 
-- Before a screen recording, the overlay shows an empty surface without naming a monitor, and the recording shows the monitor it comes up on.
-- When the compositor does not say within half a second, the recording shows the monitor shared last, as before.
+- Before a screen recording with several monitors, the overlay shows an empty surface without naming a monitor, and screenyap asks the portal for the monitor it comes up on.
+- With one monitor, or when the compositor does not say within half a second, it asks for the monitor shared last, as before.
+- What the portal then shares is what the recording shows.
 
 A surface on every monitor that takes the pointer for a moment would tell where the pointer is, but the app below would lose it, and with it the menu or the hovered button that the recording is about.
 
 ## Consequences
 
 What counts as in use is the compositor's decision, so with the keyboard focus on another monitor than the pointer it can differ from X11 and macOS, where the pointer decides.
-Each monitor asks once to be shared, as on GNOME.
+As on GNOME, the desktop may ask once for each monitor to be shared, and again after the monitors were rearranged.

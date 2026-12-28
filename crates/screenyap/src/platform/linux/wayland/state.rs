@@ -81,6 +81,14 @@ impl Mode {
     }
 }
 
+/// The search for the monitor in use, which only the compositor knows: it puts an empty surface
+/// there, and then says which monitor the surface is on.
+struct Probe {
+    surface: Cover,
+    /// Whoever waits for the monitor's place.
+    answer: oneshot::Sender<Option<Rect>>,
+}
+
 /// All overlay state, owned by its thread.
 pub(super) struct State {
     pub(super) connection: Connection,
@@ -92,8 +100,7 @@ pub(super) struct State {
     /// The monitors with the overlay's surfaces, none while it is hidden.
     monitors: Vec<Monitor>,
     mode: Mode,
-    /// A surface that shows nothing, on the monitor in use, and whom to tell which one that is.
-    probe: Option<(Cover, oneshot::Sender<Option<Rect>>)>,
+    probe: Option<Probe>,
     /// Where the pointer has gone since the drag in progress was last taken along.
     moved: Vec<Point>,
     drawings: mpsc::UnboundedSender<FinishedDrawing>,
@@ -145,15 +152,17 @@ impl State {
             .and_then(|output| self.place(&output))
     }
 
-    /// Answers `monitor` with the place of the monitor in use.
-    ///
-    /// Only the compositor knows which one that is, and it puts a surface there whose monitor it may
-    /// choose.
-    pub(super) fn find_monitor_in_use(&mut self, monitor: oneshot::Sender<Option<Rect>>) {
-        self.probe = Some((Cover::new(&self.shell, None), monitor));
+    /// Finds which of several monitors is in use, and answers with its place.
+    pub(super) fn find_monitor_in_use(&mut self, answer: oneshot::Sender<Option<Rect>>) {
+        if self.outputs.outputs().count() > 1 {
+            let surface = Cover::new(&self.shell, None);
+            self.probe = Some(Probe { surface, answer });
+        } else if answer.send(None).is_err() {
+            tracing::debug!("nobody waited for the monitor in use");
+        }
     }
 
-    /// Stops looking for the monitor in use.
+    /// Gives up finding the monitor in use.
     pub(super) fn end_probe(&mut self) {
         self.probe = None;
     }
@@ -606,10 +615,10 @@ impl LayerShellHandler for State {
         else {
             return;
         };
-        if let Some((probe, _)) = &self.probe
-            && probe.is(surface)
+        if let Some(probe) = &self.probe
+            && probe.surface.is(surface)
         {
-            probe.configure(&self.shell, (width, height));
+            probe.surface.configure(&self.shell, (width, height));
         }
         for monitor in &mut self.monitors {
             if monitor.configure(&self.shell, surface, (width, height)) {
@@ -653,9 +662,10 @@ impl CompositorHandler for State {
         surface: &WlSurface,
         output: &WlOutput,
     ) {
-        if let Some((_, monitor)) = self.probe.take_if(|(probe, _)| probe.is(surface))
-            && monitor.send(self.place(output)).is_err()
-        {
+        let Some(probe) = self.probe.take_if(|probe| probe.surface.is(surface)) else {
+            return;
+        };
+        if probe.answer.send(self.place(output)).is_err() {
             tracing::debug!("nobody waited for the monitor in use");
         }
     }
