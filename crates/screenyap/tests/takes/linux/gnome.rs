@@ -26,10 +26,9 @@ impl Shell {
             "const {InputDeviceType, get_default_backend} = imports.gi.Clutter;
             global.testMouse ??= get_default_backend().get_default_seat()
                 .create_virtual_device(InputDeviceType.POINTER_DEVICE);
-            Main.overview.hide();
             null",
         )?;
-        shell.move_to(at(0.0, 0.0))?;
+        shell.move_to(at(0.9, 0.9))?;
         Ok(shell)
     }
 
@@ -100,6 +99,8 @@ impl Compositor for Shell {
     /// The window keeps no focus, since the window key would record it instead of an area.
     fn fill_monitor(&self) -> eyre::Result<()> {
         self.wait_for("global.display.list_all_windows().length || null")?;
+        // GNOME starts with its overview, which has the mouse and closes with an animation.
+        self.wait_for("Main.overview.hide(); Main.overview.visible ? null : true")?;
         self.eval(
             "global.display.list_all_windows().forEach(window => window.make_fullscreen());
             global.display.unset_input_focus(global.get_current_time());

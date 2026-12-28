@@ -91,8 +91,10 @@ impl Daemon {
             .arg(config)
             .env("RUST_LOG", "screenyap=debug")
             .env("NO_COLOR", "1")
-            // Otherwise a take restores the monitor that an earlier one shared.
+            // Otherwise a take restores the monitor that an earlier one shared, and the extension
+            // for GNOME is installed for whoever runs the tests.
             .env("XDG_STATE_HOME", home.path())
+            .env("XDG_DATA_HOME", home.path())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;

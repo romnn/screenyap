@@ -2,17 +2,16 @@
 # Runs a command in a headless desktop with its portal and a silent microphone, apart from the
 # desktop this runs on:
 #   scripts/headless-desktop.sh sway <what Sway's `output` command takes, such as 'scale 1.25'> <command>...
-#   scripts/headless-desktop.sh gnome <with-extension|without-extension> <command>...
+#   scripts/headless-desktop.sh gnome <command>...
 set -euo pipefail
 desktop=$1
-setting=$2
-shift 2
+shift
 
 # It stays behind, with the logs.
 XDG_RUNTIME_DIR=$(mktemp -d)
 logs=$XDG_RUNTIME_DIR/logs
-mkdir "$logs" "$XDG_RUNTIME_DIR/home"
-export XDG_RUNTIME_DIR HOME=$XDG_RUNTIME_DIR/home WAYLAND_DISPLAY=wayland-1
+mkdir "$logs"
+export XDG_RUNTIME_DIR WAYLAND_DISPLAY=wayland-1
 export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
 export PULSE_SERVER=unix:$XDG_RUNTIME_DIR/pulse/native PULSE_SOURCE=microphone
 
@@ -40,7 +39,7 @@ start_sway() {
 	export SWAYSOCK=$XDG_RUNTIME_DIR/sway.sock
 	env -u WAYLAND_DISPLAY WLR_BACKENDS=headless WLR_RENDERER=pixman \
 		sway --unsupported-gpu --config /dev/null &>"$logs/sway" &
-	await swaymsg "output HEADLESS-1 mode 1280x720 $setting"
+	await swaymsg "output HEADLESS-1 mode 1280x720 $output"
 	swaymsg default_border none
 
 	# Without a chooser the portal shares the only monitor instead of asking which.
@@ -69,20 +68,17 @@ try_gnome() {
 
 start_gnome() {
 	extension=screenyap@romnn.github.io
-	extensions=$HOME/.local/share/gnome-shell/extensions
-	mkdir -p "$extensions"
+	mkdir -p "$XDG_DATA_HOME/gnome-shell/extensions"
 	cp -R "$(dirname "$0")/../crates/screenyap/src/platform/linux/gnome_shell/extension" \
-		"$extensions/$extension"
-	if [ "$setting" = with-extension ]; then
-		gsettings set org.gnome.shell enabled-extensions "['$extension']"
-	else
-		gsettings set org.gnome.shell disable-user-extensions true
-	fi
+		"$XDG_DATA_HOME/gnome-shell/extensions/$extension"
+	gsettings set org.gnome.shell enabled-extensions "['$extension']"
 	gsettings set org.gnome.desktop.notifications show-banners false
+	gsettings set org.gnome.desktop.interface enable-hot-corners false
 
 	# GNOME 50 sometimes hangs at its start: its sound settings ask its own X server, which waits
 	# for GNOME to answer first.
-	until try_gnome; do
+	for _ in $(seq 10); do
+		try_gnome && break
 		kill -KILL $!
 	done
 	for name in DISPLAY XAUTHORITY; do
@@ -90,10 +86,17 @@ start_gnome() {
 	done
 }
 
-# What D-Bus starts, the portal among it, has the environment from above.
+# What D-Bus starts, the portal among it, has the environment from here.
 case $desktop in
-sway) export XDG_CURRENT_DESKTOP=sway ;;
-gnome) export XDG_CURRENT_DESKTOP=GNOME XDG_SESSION_TYPE=wayland ;;
+sway)
+	output=$1
+	shift
+	export XDG_CURRENT_DESKTOP=sway
+	;;
+gnome)
+	export XDG_CURRENT_DESKTOP=GNOME XDG_SESSION_TYPE=wayland
+	export XDG_CONFIG_HOME=$XDG_RUNTIME_DIR/config XDG_DATA_HOME=$XDG_RUNTIME_DIR/data
+	;;
 esac
 dbus-daemon --session --nofork --address="$DBUS_SESSION_BUS_ADDRESS" &>"$logs/dbus" &
 await test -S "$XDG_RUNTIME_DIR/bus"
@@ -104,4 +107,5 @@ pipewire-pulse &>"$logs/pipewire-pulse" &
 await pactl load-module module-null-sink media.class=Audio/Source/Virtual sink_name=microphone
 "start_$desktop"
 
-"$@"
+# The command, such as a build, finds its own files where they always are.
+env -u XDG_CONFIG_HOME -u XDG_DATA_HOME "$@"
