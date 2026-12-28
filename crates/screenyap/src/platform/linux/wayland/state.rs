@@ -26,7 +26,7 @@ use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_han
 use tokio::sync::{mpsc, oneshot};
 
 use super::Command;
-use super::monitor::{Monitor, Picture, Shell};
+use super::monitor::{Cover, Monitor, Picture, Shell};
 use crate::drawing::{FinishedDrawing, Tool};
 use crate::geometry::{Point, Rect};
 use crate::platform::linux::clock::monotonic_now;
@@ -92,6 +92,8 @@ pub(super) struct State {
     /// The monitors with the overlay's surfaces, none while it is hidden.
     monitors: Vec<Monitor>,
     mode: Mode,
+    /// A surface that shows nothing, on the monitor in use, and whom to tell which one that is.
+    probe: Option<(Cover, oneshot::Sender<Option<Rect>>)>,
     /// Where the pointer has gone since the drag in progress was last taken along.
     moved: Vec<Point>,
     drawings: mpsc::UnboundedSender<FinishedDrawing>,
@@ -117,6 +119,7 @@ impl State {
             pointer: None,
             monitors: Vec::new(),
             mode: Mode::Hidden,
+            probe: None,
             moved: Vec::new(),
             drawings,
             commands: Vec::new(),
@@ -140,6 +143,19 @@ impl State {
                 info.is_some_and(|info| info.name.as_deref() == Some(name))
             })
             .and_then(|output| self.place(&output))
+    }
+
+    /// Answers `monitor` with the place of the monitor in use.
+    ///
+    /// Only the compositor knows which one that is, and it puts a surface there whose monitor it may
+    /// choose.
+    pub(super) fn find_monitor_in_use(&mut self, monitor: oneshot::Sender<Option<Rect>>) {
+        self.probe = Some((Cover::new(&self.shell, None), monitor));
+    }
+
+    /// Stops looking for the monitor in use.
+    pub(super) fn end_probe(&mut self) {
+        self.probe = None;
     }
 
     fn place(&self, output: &WlOutput) -> Option<Rect> {
@@ -590,6 +606,11 @@ impl LayerShellHandler for State {
         else {
             return;
         };
+        if let Some((probe, _)) = &self.probe
+            && probe.is(surface)
+        {
+            probe.configure(&self.shell, (width, height));
+        }
         for monitor in &mut self.monitors {
             if monitor.configure(&self.shell, surface, (width, height)) {
                 self.mode.damage_shown(monitor);
@@ -629,9 +650,14 @@ impl CompositorHandler for State {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &WlSurface,
-        _: &WlOutput,
+        surface: &WlSurface,
+        output: &WlOutput,
     ) {
+        if let Some((_, monitor)) = self.probe.take_if(|(probe, _)| probe.is(surface))
+            && monitor.send(self.place(output)).is_err()
+        {
+            tracing::debug!("nobody waited for the monitor in use");
+        }
     }
 
     fn surface_leave(

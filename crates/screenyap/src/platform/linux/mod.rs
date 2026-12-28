@@ -32,7 +32,7 @@ pub use sound::play;
 use crate::drawing::{FinishedDrawing, Tool};
 use crate::geometry::{Point, Rect};
 use crate::keys::{Action, KeyTracker};
-use crate::platform::placement::{Placement, place_on_monitors};
+use crate::platform::placement::place_on_monitors;
 use crate::platform::{Cancellation, CaptureRequest, Click, DesktopEvents, TakeId, WindowInfo};
 
 /// Runs `future` on `runtime` to its end.
@@ -582,21 +582,25 @@ impl Desktop {
     }
 
     /// Starts recording through the ScreenCast portal, of the monitor that holds the most of the
-    /// requested region, or for the whole screen of the one the pointer is on, as far as the
-    /// desktop says where that is.
+    /// requested region, or for the whole screen of the one in use, as far as the desktop says which
+    /// that is.
     async fn start_portal_capture(&self, request: CaptureRequest) -> eyre::Result<Capture> {
         let region = request.region.map(Region::rect);
         let (x_monitors, wanted) = match (&*self.overlays, self.overlays.drawer()) {
             (Overlays::Layers(overlay), _) => {
-                (None, place_region(&overlay.monitors().await?, region)?)
+                let wanted = match region {
+                    Some(_) => place_region(&overlay.monitors().await?, region)?,
+                    None => overlay.monitor_in_use().await?,
+                };
+                (None, wanted)
             }
             (_, Drawer::Extension(extension))
                 if !matches!(request.region, Some(Region::OnX(_))) =>
             {
                 let desktop = extension.desktop().await?;
-                let wanted = desktop
+                let placed = desktop
                     .map(|desktop| place_on_monitors(&desktop.monitors, desktop.pointer, region));
-                (None, wanted.transpose()?)
+                (None, placed.transpose()?.map(|placed| placed.monitor))
             }
             (Overlays::X11(x11) | Overlays::XWayland { x11, .. }, _) => {
                 let monitors = x11.monitors().await?;
@@ -606,7 +610,7 @@ impl Desktop {
         };
         let screen = Screen::Portal {
             monitors: x_monitors.as_deref(),
-            wanted: wanted.map(|placement| placement.monitor),
+            wanted,
             draws_logical: !matches!(self.overlays.drawer(), Drawer::X11(_)),
             overlay: match &*self.overlays {
                 Overlays::Layers(overlay) => Some(overlay),
@@ -637,11 +641,10 @@ impl Desktop {
     }
 }
 
-/// Places a recording of `region` on one of the `monitors`; for the whole screen `None`, since nobody
-/// says where the pointer is.
-fn place_region(monitors: &[Rect], region: Option<Rect>) -> eyre::Result<Option<Placement>> {
+/// The one of the `monitors` that a recording of `region` shows; for the whole screen `None`, since
+/// nobody says where the pointer is.
+fn place_region(monitors: &[Rect], region: Option<Rect>) -> eyre::Result<Option<Rect>> {
     let nowhere = Point { x: 0.0, y: 0.0 };
-    region
-        .map(|region| place_on_monitors(monitors, nowhere, Some(region)))
-        .transpose()
+    let placed = region.map(|region| place_on_monitors(monitors, nowhere, Some(region)));
+    Ok(placed.transpose()?.map(|placed| placed.monitor))
 }

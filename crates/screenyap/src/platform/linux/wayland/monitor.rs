@@ -44,16 +44,17 @@ pub(super) struct Shell {
 }
 
 /// A surface that covers one monitor, above every window and panel.
-struct Cover {
+pub(super) struct Cover {
     surface: LayerSurface,
     /// Stretches a buffer over the monitor, whatever size the buffer has.
     viewport: WpViewport,
 }
 
 impl Cover {
-    /// Asks for the surface, which leaves the pointer to the apps; it shows once the compositor has
-    /// configured it.
-    fn new(shell: &Shell, output: &WlOutput) -> Self {
+    /// Asks for the surface, on the monitor the compositor chooses if there is no `output`.
+    ///
+    /// It leaves the pointer to the apps, and shows once the compositor has configured it.
+    pub(super) fn new(shell: &Shell, output: Option<&WlOutput>) -> Self {
         let surface = shell.compositor.create_surface(&shell.queue);
         surface.set_input_region(Some(shell.no_input.wl_region()));
         let viewport = shell
@@ -64,7 +65,7 @@ impl Cover {
             surface,
             Layer::Overlay,
             Some("screenyap"),
-            Some(output),
+            output,
         );
         surface.set_anchor(Anchor::all());
         // Panels do not push the surface aside, so its coordinates are the monitor's.
@@ -74,7 +75,7 @@ impl Cover {
         Self { surface, viewport }
     }
 
-    fn is(&self, surface: &WlSurface) -> bool {
+    pub(super) fn is(&self, surface: &WlSurface) -> bool {
         self.surface.wl_surface() == surface
     }
 
@@ -84,7 +85,7 @@ impl Cover {
     }
 
     /// Fits the surface to its first size and shows it, transparent.
-    fn configure(&self, shell: &Shell, size: (i32, i32)) {
+    pub(super) fn configure(&self, shell: &Shell, size: (i32, i32)) {
         self.fit(size);
         self.blank(shell);
     }
@@ -171,7 +172,7 @@ pub(super) struct Monitor {
 
 impl Monitor {
     pub(super) fn new(shell: &Shell, output: WlOutput, bounds: Rect, scale: f64) -> Self {
-        let ink = Cover::new(shell, &output);
+        let ink = Cover::new(shell, Some(&output));
         let surface = ink.surface.wl_surface();
         let fractional_scale = shell.fractional_scale.as_ref().map(|manager| {
             manager.get_fractional_scale(surface, &shell.queue, ScaleOf(surface.clone()))
@@ -203,7 +204,7 @@ impl Monitor {
         let nowhere = (!takes).then(|| shell.no_input.wl_region());
         surface.set_input_region(nowhere);
         surface.commit();
-        self.nudge = takes.then(|| Cover::new(shell, &self.output));
+        self.nudge = takes.then(|| Cover::new(shell, Some(&self.output)));
     }
 
     /// Fits one of the monitor's surfaces, if `surface` is one, to the size the compositor gave it;
