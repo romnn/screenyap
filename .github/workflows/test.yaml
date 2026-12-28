@@ -51,7 +51,7 @@ jobs:
     # Records and draws on a real X server and in a real Wayland compositor, which no unit test does.
     # Ubuntu 24.04 is too old: its portal for Sway shares only pictures in a GPU's memory.
     desktop:
-        name: desktop (X11, Sway)
+        name: desktop (X11, Sway, GNOME)
         runs-on: ubuntu-26.04
         timeout-minutes: 60
         steps:
@@ -81,6 +81,10 @@ jobs:
                   sudo chmod 666 /dev/uinput
             - name: Whole takes in Sway
               run: task test:integration:sway
+              env:
+                  SCREENYAP_TEST_KEYBOARD: 1
+            - name: Whole takes in GNOME
+              run: task test:integration:gnome
               env:
                   SCREENYAP_TEST_KEYBOARD: 1
 

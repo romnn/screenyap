@@ -73,8 +73,13 @@ tasks:
     cmds:
       - for: ["render_bit_depth 10", "transform 90 scale 1.25"]
         cmd: >-
-          scripts/sway-desktop.sh '{{.ITEM}}'
-          task test:integration:takes
+          scripts/headless-desktop.sh sway '{{.ITEM}}' task test:integration:takes
+
+  test:integration:gnome:
+    desc: "record whole takes in a headless GNOME, with the extension (CI)"
+    platforms: [linux]
+    cmds:
+      - scripts/headless-desktop.sh gnome task test:integration:takes
 
   test:integration:takes:
     desc: "record whole takes in the desktop this runs in (CI)"
@@ -89,7 +94,8 @@ tasks:
       - sudo apt-get update
       - >-
         sudo apt-get install --yes --no-install-recommends xvfb xauth picom
-        sway wev xdg-desktop-portal-wlr pipewire-pulse wireplumber pulseaudio-utils ffmpeg
+        sway xdg-desktop-portal-wlr gnome-shell xdg-desktop-portal-gnome xwayland
+        wev pipewire-pulse wireplumber pulseaudio-utils ffmpeg
       - task: install:arec-validate
 
   install:macos-desktop:
