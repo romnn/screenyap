@@ -10,6 +10,7 @@
 - **In X11 sessions, a recording logs clicks, as on macOS.** Each press of a mouse button that reaches an app is a moment in `recording.arec` with its time and place; Wayland sessions still log none.
 - **A pen stroke drawn after clearing or erasing one no longer counts as part of it.** The two shared one moment, which had no picture.
 - **On GNOME, a screen recording shows the monitor you are working on instead of the one shared first.** Each monitor asks once to be shared; log out and back in to load the extension's update.
+- **On KDE Plasma, Sway and Hyprland too, a screen recording shows the monitor you are working on instead of the one shared last.** The desktop may ask once for each monitor to be shared.
 - **On GNOME, the window key lets you drag out an area when no window has focus,** as it does elsewhere.
 - **A stroke still being drawn when the recording stops is part of it, instead of being lost.** On GNOME, log out and back in to load the extension's update.
 - **On Linux, a notification service that hangs no longer keeps every later recording from being finished.** screenyap goes on after 10 seconds without an answer.

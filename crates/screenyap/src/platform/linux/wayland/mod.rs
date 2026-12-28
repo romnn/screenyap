@@ -44,6 +44,9 @@ const CLIPBOARD_PROTOCOLS: [&str; 2] = [
 /// recording of a still screen starts later than of a moving one.
 const STIR_INTERVAL: Duration = Duration::from_millis(50);
 
+/// How long the compositor gets to say which monitor is in use.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// Something for the overlay's thread to do.
 type Command = Box<dyn FnOnce(&mut State) -> eyre::Result<()> + Send>;
 
@@ -236,6 +239,24 @@ impl Overlay {
             Ok(())
         })
         .await
+    }
+
+    /// The place on the desktop of the monitor the user works on, as the compositor sees it; `None`
+    /// when there is only one, or the compositor does not say in time.
+    pub async fn monitor_in_use(&self) -> eyre::Result<Option<Rect>> {
+        let found = self.ask(|state, answer| {
+            state.find_monitor_in_use(answer);
+            Ok(())
+        });
+        if let Ok(monitor) = tokio::time::timeout(PROBE_TIMEOUT, found).await {
+            return monitor;
+        }
+        tracing::debug!("the compositor does not say which monitor is in use");
+        self.send(|state| {
+            state.end_probe();
+            Ok(())
+        })?;
+        Ok(None)
     }
 
     /// The place on the desktop of the monitor the compositor calls `name`.
