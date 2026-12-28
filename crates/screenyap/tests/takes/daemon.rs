@@ -42,7 +42,7 @@ impl Log {
     }
 
     /// Waits for a line with `what`, after the one that the last wait ended with.
-    pub fn wait_for(&mut self, what: &str) -> eyre::Result<&str> {
+    pub fn wait_for(&mut self, what: &str) -> eyre::Result<String> {
         let deadline = Instant::now() + PATIENCE;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -50,10 +50,9 @@ impl Log {
                 .lines
                 .recv_timeout(left)
                 .wrap_err_with(|| format!("nobody ever wrote {what:?}"))?;
-            let found = line.contains(what);
-            self.read.push(line);
-            if found {
-                return self.read.last().map(String::as_str).ok_or_eyre("no line");
+            self.read.push(line.clone());
+            if line.contains(what) {
+                return Ok(line);
             }
         }
     }
@@ -123,7 +122,7 @@ impl Drop for Daemon {
     }
 }
 
-/// Starts a transcription endpoint that answers one request with [`SPOKEN`], and returns its port.
+/// Starts a transcription endpoint that answers every request with [`SPOKEN`], and returns its port.
 fn transcriber() -> eyre::Result<u16> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
@@ -136,10 +135,12 @@ fn transcriber() -> eyre::Result<u16> {
         body.len()
     );
     // When this fails, the document lacks the sentence.
-    std::thread::spawn(move || {
-        let (mut connection, _) = listener.accept()?;
-        read_request(&mut connection)?;
-        connection.write_all(answer.as_bytes())
+    std::thread::spawn(move || -> std::io::Result<()> {
+        loop {
+            let (mut connection, _) = listener.accept()?;
+            read_request(&mut connection)?;
+            connection.write_all(answer.as_bytes())?;
+        }
     });
     Ok(port)
 }

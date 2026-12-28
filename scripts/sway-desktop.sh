@@ -20,6 +20,7 @@ finish() {
 	set +e
 	[ $status = 0 ] || tail -n 30 "$logs"/*
 	jobs -p | xargs kill
+	wait
 	exit $status
 }
 trap finish EXIT
@@ -27,10 +28,11 @@ trap finish EXIT
 # Waits until a command succeeds.
 await() {
 	for _ in $(seq 200); do
-		"$@" &>/dev/null && return
+		timeout 5 "$@" &>/dev/null && return
 		sleep 0.1
 	done
-	"$@"
+	echo "gave up waiting for: $*" >&2
+	return 1
 }
 
 # What D-Bus starts, the portal among it, has the environment from above.

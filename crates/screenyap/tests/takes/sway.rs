@@ -23,8 +23,8 @@ const PRIMARY_BUTTON: u32 = 0x110;
 
 /// What the app writes when the mouse comes to it, and for each press of a button and its release.
 const ENTERED: &str = "wl_pointer] enter:";
-const PRESSED: &str = "(pressed)";
-const RELEASED: &str = "(released)";
+const PRESSED: &str = "(left), state: 1 (pressed)";
+const RELEASED: &str = "(left), state: 0 (released)";
 
 /// How long a user takes from one movement of the mouse to the next.
 const BEAT: Duration = Duration::from_millis(20);
@@ -65,7 +65,7 @@ impl User {
     /// Connects the mouse, opens the app and plugs in the keyboard.
     pub fn sit_down() -> eyre::Result<Self> {
         assert!(
-            std::env::var_os("SCREENYAP_TEST_KEYBOARD").is_some(),
+            std::env::var("SCREENYAP_TEST_KEYBOARD").is_ok_and(|may_type| may_type == "1"),
             "every program on this machine that reads keyboards, in any desktop, gets what this \
              types; set SCREENYAP_TEST_KEYBOARD=1 only where nobody works"
         );

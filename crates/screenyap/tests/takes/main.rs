@@ -86,7 +86,7 @@ mod integration_tests {
         user.press_together(&RECORD_WINDOW)?;
         daemon.log.wait_for("the overlay has the pointer")?;
         // A click with an unsteady hand chooses nothing.
-        user.drag([corner, at(corner.x + 0.001, corner.y)])?;
+        user.drag([corner, at(corner.x + 0.002, corner.y + 0.002)])?;
         user.move_to(corner)?;
         user.drag(AREA)?;
         daemon.log.wait_for("recording started")?;
