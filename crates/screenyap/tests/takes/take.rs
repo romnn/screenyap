@@ -92,7 +92,7 @@ impl Take {
         run(ffmpeg()
             .args(["-xerror", "-i"])
             .arg(folder.join(VIDEO))
-            // The frames keep their own times, as close to each other as they are.
+            // Without a fixed frame rate, which would give two close frames the same time.
             .args(["-fps_mode", "vfr", "-f", "null", "-"]))?;
         let (mut drawings, mut clicks) = (Vec::new(), Vec::new());
         for moment in serde_json::from_str::<Vec<Moment>>(moments)? {
@@ -204,41 +204,55 @@ pub fn holds_until_cut_off(folder: &Path, length: Duration, drawn: &Drawn) -> ey
         .split_once("- Duration: ")
         .ok_or_eyre("the document states no length")?;
     let (stated, _) = stated.split_once(" ms").ok_or_eyre("no milliseconds")?;
-    let last = last_frame(folder)?;
+    let (last, frame) = last_frame(folder)?;
     for (what, end) in [("document", stated.parse()?), ("video", last)] {
         assert!(
             Duration::from_millis(end) >= length,
             "the {what} ends at {end} ms, before {length:?}"
         );
     }
-    let end = video_at(folder, last)?;
     let (inked, _) = drawn.points();
     for point in inked {
-        assert!(end.has_ink(point), "no ink at {point:?} at the end");
+        assert!(frame.has_ink(point), "no ink at {point:?} at the end");
     }
     Ok(())
 }
 
-/// Decodes the folder's whole video, and returns the last full millisecond before its last frame.
-fn last_frame(folder: &Path) -> eyre::Result<u64> {
-    let frames = run(ffmpeg()
+/// Decodes a video that was cut off, and returns its last frame with its time in milliseconds.
+///
+/// `ffmpeg` succeeds when most of the video decodes, and may complain about the packet that was
+/// being written.
+fn last_frame(folder: &Path) -> eyre::Result<(u64, Frame)> {
+    const EACH_FRAME: [&str; 6] = [
+        "-map",
+        "0:v",
+        "-fps_mode",
+        "passthrough",
+        "-enc_time_base",
+        "1:1000",
+    ];
+    let picture = folder.join("last.bmp");
+    let decoded = ffmpeg()
         .arg("-i")
         .arg(folder.join(VIDEO))
         // A line for each frame, with its time after the second comma.
-        .args([
-            "-map",
-            "0:v",
-            "-enc_time_base",
-            "1:1000",
-            "-f",
-            "framecrc",
-            "-",
-        ]))?;
-    let frames = String::from_utf8(frames)?;
+        .args(EACH_FRAME)
+        .args(["-f", "framecrc", "-"])
+        // Each frame replaces the picture of the one before.
+        .args(EACH_FRAME)
+        .args(["-update", "1"])
+        .arg(&picture)
+        .output()?;
+    assert!(
+        decoded.status.success(),
+        "the video does not decode: {}",
+        String::from_utf8_lossy(&decoded.stderr)
+    );
+    let frames = String::from_utf8(decoded.stdout)?;
     let last = frames.lines().last().ok_or_eyre("the video has no frame")?;
     let time = last.split(',').nth(2).ok_or_eyre("the frame has no time")?;
-    // The time is rounded, and a frame before the one asked for is not found.
-    Ok(time.trim().parse::<u64>()?.saturating_sub(1))
+    let frame = Frame::read(ffmpeg().arg("-i").arg(picture))?;
+    Ok((time.trim().parse()?, frame))
 }
 
 /// The frame of the folder's video at `ms`.

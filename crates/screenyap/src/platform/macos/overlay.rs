@@ -474,8 +474,6 @@ fn ink_color() -> CFRetained<CGColor> {
     )
 }
 
-/// The path through `points`, moved from global coordinates to the panel's; a single point
-/// gives a zero-length segment, which round caps draw as a dot.
 /// The corners of `area` in the order a pen draws it, back to the first.
 fn corners(area: Rect) -> [Point; 5] {
     let (right, bottom) = (area.x + area.width, area.y + area.height);
@@ -489,6 +487,8 @@ fn corners(area: Rect) -> [Point; 5] {
     .map(|(x, y)| Point { x, y })
 }
 
+/// The path through `points`, moved from global coordinates to the panel's; a single point
+/// gives a zero-length segment, which round caps draw as a dot.
 #[expect(
     unsafe_code,
     reason = "building a path takes an optional transform as a raw pointer"
