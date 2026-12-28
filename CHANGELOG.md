@@ -31,6 +31,7 @@
 - **On Linux, a recording whose video encoder fails keeps everything recorded until then, even when that is less than a second.** It says what failed.
 - **A recording that fills the disk ends while there is still room for its drawings and transcript, instead of losing them.** screenyap needs 512 MB free to record, and says so.
 - **A transcription request that gets no answer is given up after two minutes instead of twenty.** The built-in Whisper then transcribes the recording.
+- **On Linux, a recording whose microphone delivers its first audio at once starts,** instead of sometimes failing with the message that the microphone delivered none.
 
 ## v0.3.0
 

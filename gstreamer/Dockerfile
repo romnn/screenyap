@@ -37,6 +37,8 @@ COPY --from=fetched /src /
 
 FROM tools AS build
 COPY --from=sources / .
+COPY early-audio.patch .
+RUN patch -d gstreamer -p1 < early-audio.patch
 COPY gst-pipewire gstreamer/subprojects/gst-pipewire
 # The plugin brings the headers of SPA, PipeWire's data formats, but is compiled with the oldest
 # system's headers of libpipewire: with newer ones it would read fields that library does not write.

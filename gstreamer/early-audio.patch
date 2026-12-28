@@ -1,0 +1,23 @@
+Audio that a device delivers ahead of the clock at the start keeps its time.
+
+`gst_audio_ring_buffer_advance` only moves forward, but the first buffer always went through the step that
+catches up with the clock.
+With two segments there in the first 10 ms it advanced by -1, taken as 4294967295, and the audio got a time
+11930 hours into the recording.
+
+--- a/subprojects/gst-plugins-base/gst-libs/gst/audio/gstaudiobasesrc.c
++++ b/subprojects/gst-plugins-base/gst-libs/gst/audio/gstaudiobasesrc.c
+@@ -949,9 +949,11 @@
+          * 2. If this is our first buffer.
+          *    We know that we should catch up to running_time
+          *    the first time we are ran.
++         *
++         * A ringbuffer that is ahead already has nothing to catch up with.
+          */
+-        if ((segment_skew >= ringbuffer->spec.segtotal) ||
+-            (last_read_segment == 0) || first_sample) {
++        if (segment_skew > 0 && (segment_skew >= ringbuffer->spec.segtotal ||
++                last_read_segment == 0 || first_sample)) {
+           guint64 new_read_segment;
+           guint64 segment_diff;
+           guint64 new_sample;

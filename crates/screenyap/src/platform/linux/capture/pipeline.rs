@@ -860,6 +860,8 @@ pub(super) async fn wait_for_start(
 mod tests {
     use std::sync::atomic::AtomicU32;
 
+    use gst::glib;
+
     use super::*;
     use crate::video::VideoSize;
 
@@ -934,6 +936,94 @@ mod tests {
         // Nothing takes the frames here, which the appsink would otherwise wait for at the end.
         element(&pipeline, "frames")?.set_property("wait-on-eos", false);
         Ok(pipeline)
+    }
+
+    /// A microphone that delivers its audio at once, ahead of the clock.
+    mod eager {
+        use std::sync::LazyLock;
+
+        use gst_audio::gst_base::subclass::prelude::*;
+        use gst_audio::subclass::prelude::*;
+        use gst_audio::{AudioCapsBuilder, AudioSrc};
+        use gstreamer_audio as gst_audio;
+        use {gst::LoggableError, gst::glib, gstreamer as gst};
+
+        #[derive(Default)]
+        pub struct Microphone;
+
+        #[glib::object_subclass]
+        impl ObjectSubclass for Microphone {
+            const NAME: &'static str = "ScreenyapEagerMicrophone";
+            type Type = super::EagerMicrophone;
+            type ParentType = AudioSrc;
+        }
+
+        impl ObjectImpl for Microphone {}
+        impl GstObjectImpl for Microphone {}
+        impl ElementImpl for Microphone {
+            fn pad_templates() -> &'static [gst::PadTemplate] {
+                static TEMPLATES: LazyLock<Vec<gst::PadTemplate>> = LazyLock::new(|| {
+                    let caps = AudioCapsBuilder::new_interleaved()
+                        .format(gst_audio::AUDIO_FORMAT_S16)
+                        .rate(48_000)
+                        .channels(1)
+                        .build();
+                    let template = gst::PadTemplate::new(
+                        "src",
+                        gst::PadDirection::Src,
+                        gst::PadPresence::Always,
+                        &caps,
+                    );
+                    vec![template.unwrap()]
+                });
+                &TEMPLATES
+            }
+        }
+        impl BaseSrcImpl for Microphone {}
+        impl AudioBaseSrcImpl for Microphone {}
+        impl AudioSrcImpl for Microphone {
+            fn unprepare(&self) -> Result<(), LoggableError> {
+                Ok(())
+            }
+
+            fn read(
+                &self,
+                audio: &mut [u8],
+            ) -> Result<(u32, Option<gst::ClockTime>), LoggableError> {
+                audio.fill(0);
+                Ok((u32::try_from(audio.len()).unwrap(), None))
+            }
+        }
+    }
+
+    glib::wrapper! {
+        pub struct EagerMicrophone(ObjectSubclass<eager::Microphone>)
+            @extends gst_audio::AudioSrc, gst_audio::AudioBaseSrc, gst_audio::gst_base::PushSrc,
+                gst_audio::gst_base::BaseSrc, gst::Element, gst::Object;
+    }
+
+    /// Audio that is ahead of the clock when a capture starts keeps its time.
+    #[test]
+    fn the_first_audio_can_be_ahead_of_the_clock() -> eyre::Result<()> {
+        gst::init()?;
+        let microphone = glib::Object::new::<EagerMicrophone>();
+        // The first buffer waits for five of the device's pieces of 10 ms.
+        microphone.set_property("blocksize", 5 * 960_u32);
+        let audio = gst_app::AppSink::builder().sync(false).build();
+        let pipeline = gst::Pipeline::new();
+        pipeline.add_many([microphone.upcast_ref(), audio.upcast_ref::<gst::Element>()])?;
+        microphone.link(&audio)?;
+        // As in a capture the clock is not the microphone's, and as it stands still, the audio is
+        // always ahead of it.
+        let clock = glib::Object::new::<gst::SystemClock>();
+        clock.set_calibration(gst::ClockTime::ZERO, gst::ClockTime::SECOND, 0, 1);
+        pipeline.use_clock(Some(&clock));
+        pipeline.set_state(gst::State::Playing)?;
+        let first = audio.try_pull_sample(gst::ClockTime::from_seconds(10));
+        pipeline.set_state(gst::State::Null)?;
+        let at = first.and_then(|first| first.buffer()?.pts());
+        assert_eq!(at, Some(gst::ClockTime::ZERO));
+        Ok(())
     }
 
     /// Set in the child process that [`a_capture_killed_mid_take_leaves_a_video_that_plays`]
