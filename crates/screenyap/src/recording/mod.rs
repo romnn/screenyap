@@ -22,15 +22,14 @@ use crate::video::Frame;
 use stills::FRAMES_DIR;
 
 mod document;
-mod folder;
 mod room;
 mod speech_frames;
 mod stills;
 mod strips;
+mod workplace;
 
-pub use document::recover;
-use folder::Claim;
-pub use folder::{LeftBehind, left_behind};
+pub use document::{finish, recover};
+pub use workplace::Workplace;
 
 /// How long the ink takes to reach the capture once the overlay shows it again, which the cut
 /// waits out so that the frames after it show the ink: a few frames at 60 per second.
@@ -53,8 +52,6 @@ pub struct ActiveRecording {
     /// Which take this is, which its indicator's stop click names.
     take: TakeId,
     folder: PathBuf,
-    /// Keeps `screenyap recover` out of the folder until the take is delivered.
-    claim: Claim,
     created: jiff::Timestamp,
     source: Source,
     capture: Capture,
@@ -186,7 +183,7 @@ impl OpenDrawing {
 }
 
 impl ActiveRecording {
-    /// Creates a folder for `take` at the workplace, starts the capture and shows the overlay;
+    /// Creates a folder for `take` at the `workplace`, starts the capture and shows the overlay;
     /// `None` when the user cancels choosing the window to record, or takes the start back
     /// through `cancellation`.
     ///
@@ -199,6 +196,7 @@ impl ActiveRecording {
     /// start.
     pub async fn start(
         desktop: &Desktop,
+        workplace: &Workplace,
         take: TakeId,
         kind: RecordingKind,
         chimes: Option<Chimes>,
@@ -218,7 +216,7 @@ impl ActiveRecording {
             },
         };
         let local = jiff::ZonedDateTime::now();
-        let folder = folder::create(&local.strftime(FOLDER_NAME).to_string())?;
+        let folder = workplace.create(&local.strftime(FOLDER_NAME).to_string())?;
         let capture = match desktop
             .start_capture(CaptureRequest {
                 video: folder.join(arec::VIDEO_FILE),
@@ -229,22 +227,11 @@ impl ActiveRecording {
         {
             Ok(capture) => capture,
             Err(err) => {
-                folder::remove_empty(&folder);
+                workplace::remove_empty(&folder);
                 if cancellation.is_requested() {
                     tracing::info!(?err, "the start was taken back");
                     return Ok(None);
                 }
-                return Err(err);
-            }
-        };
-        // The capture has created the video, which the claim locks.
-        let claim = match Claim::take(&folder) {
-            Ok(claim) => claim,
-            Err(err) => {
-                capture
-                    .stop()
-                    .await
-                    .inspect_err(|err| tracing::warn!(?err, "failed to stop the capture"))?;
                 return Err(err);
             }
         };
@@ -269,7 +256,6 @@ impl ActiveRecording {
         Ok(Some(Self {
             take,
             folder,
-            claim,
             created: local.timestamp(),
             source,
             capture,
@@ -478,7 +464,6 @@ impl ActiveRecording {
     pub async fn stop(self, desktop: &Desktop) -> SavingRecording {
         let Self {
             folder,
-            claim,
             created,
             source,
             capture,
@@ -500,7 +485,6 @@ impl ActiveRecording {
         }
         SavingRecording {
             folder,
-            claim,
             created,
             source,
             capture,
@@ -517,7 +501,6 @@ impl ActiveRecording {
 #[derive(Debug)]
 pub struct SavingRecording {
     folder: PathBuf,
-    claim: Claim,
     created: jiff::Timestamp,
     source: Source,
     capture: Capture,
@@ -538,7 +521,6 @@ impl SavingRecording {
     pub async fn finish(self) -> StoppedRecording {
         let Self {
             folder,
-            claim,
             created,
             source,
             capture,
@@ -601,7 +583,6 @@ impl SavingRecording {
         }
         StoppedRecording {
             folder,
-            claim,
             created,
             source,
             length,
@@ -618,7 +599,6 @@ impl SavingRecording {
 #[derive(Debug)]
 pub struct StoppedRecording {
     folder: PathBuf,
-    claim: Claim,
     created: jiff::Timestamp,
     source: Source,
     /// How long the video is, unless the capture failed to finish it.
@@ -661,7 +641,6 @@ impl StoppedRecording {
     ) -> eyre::Result<Delivered> {
         let Self {
             folder,
-            claim,
             created,
             source,
             length,
@@ -702,8 +681,8 @@ impl StoppedRecording {
                 capture_failure,
             }
         };
-        document::publish(&folder, &claim, created, evidence, transcriber).await?;
-        Ok(match folder::deliver(&folder, &claim, output_dir).await {
+        document::publish(&folder, created, evidence, transcriber).await?;
+        Ok(match workplace::deliver(&folder, output_dir).await {
             Ok(folder) => Delivered {
                 folder,
                 not_moved: None,

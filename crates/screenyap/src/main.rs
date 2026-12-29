@@ -76,6 +76,8 @@ enum Command {
     /// Finishes a take that did not finish, as screenyap does when it starts: transcribes its
     /// recording.mp4 and writes its recording.arec, which says what was lost, moves the folder to
     /// where finished recordings go, and prints where it is.
+    ///
+    /// A folder that is there already, such as from an older version, stays where it is.
     Recover {
         /// The take's folder, as the notification about it names it.
         folder: PathBuf,

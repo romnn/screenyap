@@ -109,13 +109,11 @@ impl Daemon {
         self.process = screenyap(self.home.path())?;
         self.log = Log::follow(self.process.stderr.take())?;
         self.folders = Log::follow(self.process.stdout.take())?;
-        let finished = self.log.wait_for("finished an earlier recording")?;
-        let (_, folder) = finished
-            .split_once("folder=")
-            .ok_or_eyre("the log does not say where the take is")?;
-        let folder = PathBuf::from(folder);
-        assert_eq!(folder.parent(), Some(recordings.as_path()));
-        Ok(folder)
+        self.log.wait_for("finished an earlier recording")?;
+        let mut delivered = std::fs::read_dir(recordings)?;
+        let take = delivered.next().ok_or_eyre("the take has no folder")??;
+        assert!(delivered.next().is_none(), "one take has two folders");
+        Ok(take.path())
     }
 
     /// The folder of the take that was just stopped, once it is finished.

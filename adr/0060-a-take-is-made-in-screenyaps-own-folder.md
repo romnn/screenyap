@@ -19,17 +19,17 @@ A command that finishes it has to be given what the daemon knew: its configurati
   It is not a cache, which may be emptied.
 - Once its document is written, the whole folder moves to `output_dir` with a rename, so it appears there in one step.
 - On another disk, it is copied to a hidden name in `output_dir` and then renamed, and the original goes last.
-  Before the rename, and again before the original goes, screenyap waits until that disk has everything written to it, with `syncfs` on Linux and `fsync_volume_np` on macOS.
-  It asks the disk, not each folder it believes to be new.
-  Each copied file is synced by itself too, which is where a failed write is reported: `syncfs` reports none before Linux 5.8.
+  Before it goes, each copied file is synced through the handle that wrote it, which hears of every write that failed, and so is `output_dir` with every folder above it on that disk, any of which may be new.
 - A name that a folder, a file or a link has in `output_dir` gets a numbered suffix; at most an empty folder is replaced.
 - A take that cannot be finished or moved stays whole where it is.
   The notification names that folder and the reason, and for a take that was just recorded the clipboard gets that folder.
 - When the daemon starts, it finishes and moves every take that was left behind, before it delivers a take of its own.
   It says where each one is now, or where it still is and why, and leaves the clipboard as it is.
-- `screenyap recover <FOLDER>` does the same for one take, at once.
+  Quitting screenyap waits for the takes of this run, and for one that was left behind only if it is being finished.
+- `screenyap recover <FOLDER>` does the same for one take while screenyap does not run.
   A folder anywhere else gets its document and stays where it is.
-- The lock of [ADR 27](0027-screenyap-recover-finishes-a-folder-whose-take-did-not-finish.md) is held until the folder is moved, and the daemon takes it for every take that was left behind before its first take starts.
+- One process at a time works on the takes in screenyap's own folder: the daemon as long as it runs, or `recover`.
+  One lock on that folder says so, instead of the lock on each take's video in [ADR 27](0027-screenyap-recover-finishes-a-folder-whose-take-did-not-finish.md), which a take had only once its video existed.
 - The disk that has to have room during a take is the one with screenyap's own folder.
 
 ## Consequences
@@ -39,6 +39,6 @@ No notification holds a command, so nothing the daemon knows has to be passed on
 A take that cannot be finished, such as one whose video cannot be read, is reported at every start until its folder is removed.
 The first take of a run is delivered after the takes that were left behind.
 Someone whose home is on a small disk needs the room there while recording, even if `output_dir` is on a large one.
-Waiting for a whole disk also waits for what other programs wrote to it.
+`screenyap recover` refuses a take of a screenyap that is running, which tries again by itself only when it starts.
 A program that syncs `output_dir` may see the copy from another disk under its hidden name, and a daemon that is killed during the copy leaves it there.
 When the system crashes or the disk fails after the copy got its name and before the original is gone, the recording is in both places and is delivered a second time, which is better than losing it.

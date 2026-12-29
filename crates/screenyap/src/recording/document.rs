@@ -16,7 +16,7 @@ use symphonia::core::formats::{FormatOptions, FormatReader};
 use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 
-use super::folder::{self, Claim, LeftBehind};
+use super::workplace::{self, Workplace};
 use super::{FOLDER_NAME, FRAMES_DIR, speech_frames};
 
 use crate::arec::{self, Evidence, Recording, VideoInfo};
@@ -31,7 +31,6 @@ use crate::transcribe::{Transcriber, TranscriptOutcome};
 /// exists.
 pub(super) async fn publish(
     folder: &Path,
-    _claim: &Claim,
     created: jiff::Timestamp,
     evidence: impl Future<Output = Evidence>,
     transcriber: &Transcriber,
@@ -85,35 +84,32 @@ pub(super) async fn publish(
     write_new(folder, &document)
 }
 
-impl LeftBehind {
-    /// Finishes the take and returns where its folder is now: writes its `recording.arec` from the
-    /// video alone if it has none, and moves the folder to `output_dir`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the video cannot be read or the folder cannot be moved; the take then
-    /// stays where it is.
-    pub async fn finish(
-        self,
-        transcriber: &Transcriber,
-        output_dir: &Path,
-    ) -> eyre::Result<PathBuf> {
-        let Self { folder, claim } = self;
-        if !folder.join(arec::DOCUMENT_FILE).exists() {
-            write_from_video(&folder, &claim, transcriber).await?;
-        }
-        folder::deliver(&folder, &claim, output_dir).await
+/// Finishes a take that was left behind at the workplace, and returns where its folder is now:
+/// writes its `recording.arec` from the video alone if it has none, and moves it to `output_dir`.
+///
+/// # Errors
+///
+/// Returns an error when the video cannot be read or the folder cannot be moved; the take then
+/// stays where it is.
+pub async fn finish(
+    folder: &Path,
+    transcriber: &Transcriber,
+    output_dir: &Path,
+) -> eyre::Result<PathBuf> {
+    if !folder.join(arec::DOCUMENT_FILE).exists() {
+        write_from_video(folder, transcriber).await?;
     }
+    workplace::deliver(folder, output_dir).await
 }
 
-/// Finishes the take in `folder` as [`LeftBehind::finish`] does, and returns where it is now.
+/// Finishes the take in `folder` as [`finish`] does, and returns where it is now.
 ///
 /// A folder that is not at the workplace only gets its document, and stays where it is.
 ///
 /// # Errors
 ///
-/// Returns an error when the daemon is still finishing the folder, there is nothing left to do,
-/// the video cannot be read, or the folder cannot be moved.
+/// Returns an error when another process works at the workplace, there is nothing left to do, the
+/// video cannot be read, or the folder cannot be moved.
 pub async fn recover(
     folder: &Path,
     transcriber: &Transcriber,
@@ -123,11 +119,9 @@ pub async fn recover(
     let folder = folder
         .canonicalize()
         .wrap_err_with(|| format!("failed to find {}", folder.display()))?;
-    let claim = Claim::take(&folder)?;
-    if folder::is_at_workplace(&folder) {
-        return LeftBehind { folder, claim }
-            .finish(transcriber, output_dir)
-            .await;
+    if workplace::has(&folder) {
+        let _alone = Workplace::open()?;
+        return finish(&folder, transcriber, output_dir).await;
     }
     let document = folder.join(arec::DOCUMENT_FILE);
     // Checked first so that a finished folder is not transcribed again for nothing.
@@ -136,19 +130,15 @@ pub async fn recover(
         "{} already exists; move it away to recover the folder again",
         document.display()
     );
-    write_from_video(&folder, &claim, transcriber).await?;
+    write_from_video(&folder, transcriber).await?;
     Ok(folder)
 }
 
 /// Writes the document of a take of which only the video in `folder` is known.
-async fn write_from_video(
-    folder: &Path,
-    claim: &Claim,
-    transcriber: &Transcriber,
-) -> eyre::Result<()> {
+async fn write_from_video(folder: &Path, transcriber: &Transcriber) -> eyre::Result<()> {
     let created = started(folder)?;
     let evidence = std::future::ready(Evidence::VideoOnly);
-    publish(folder, claim, created, evidence, transcriber).await
+    publish(folder, created, evidence, transcriber).await
 }
 
 /// When the take in `folder` started: the time its name gives, or else when the folder was made.

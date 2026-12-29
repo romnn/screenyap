@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **A recording appears in `output_dir` once, when it is finished,** instead of growing there, which a folder that syncs between devices synced again every few seconds. Until then it is in `~/.local/state/screenyap/takes`, or on macOS in `~/Library/Application Support/screenyap/takes`; a take left there is finished and moved when screenyap starts again, or at once with `screenyap recover <FOLDER>`.
+- **A recording appears in `output_dir` once, when it is finished,** instead of growing there, which a folder that syncs between devices synced again every few seconds. Until then it is in `~/.local/state/screenyap/takes`, or on macOS in `~/Library/Application Support/screenyap/takes`; a take left there is finished and moved when screenyap starts again, or with `screenyap recover <FOLDER>` while it is not running.
 - **On macOS, a recording no longer ends by itself after a few seconds.** `recording.mp4` is a QuickTime movie there now.
 - **On macOS, `screenyap recover` no longer takes the first second of a recording that was cut off for the whole.**
 - **On macOS, a click no longer cancels choosing the area for a window recording,** as on Linux: drag out the area, or right-click to cancel.

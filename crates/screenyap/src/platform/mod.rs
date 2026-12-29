@@ -2,8 +2,7 @@
 //!
 //! Each platform module provides a [`Desktop`], which owns the overlay, the global keys, the
 //! clipboard and notifications, a [`Capture`] of one recording, [`setup`], which grants
-//! screenyap what it needs to read global keys, [`play`], which plays a chime, and [`sync_disk`],
-//! which waits for a disk.
+//! screenyap what it needs to read global keys, and [`play`], which plays a chime.
 //! They have the same signatures on every platform.
 
 use std::path::PathBuf;
@@ -30,7 +29,7 @@ cfg_select! {
     }
 }
 
-pub use imp::{Capture, Desktop, Muted, Region, block_on, play, read_frames, setup, sync_disk};
+pub use imp::{Capture, Desktop, Muted, Region, block_on, play, read_frames, setup};
 
 /// The frame rate of every recording.
 pub const FRAMES_PER_SECOND: u32 = 60;

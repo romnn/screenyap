@@ -149,7 +149,7 @@ Each click is a moment too, marked in the transcript, so the agent knows where t
 
 The folder appears once the recording is finished.
 If a take does not finish, because screenyap was killed or the machine crashed, screenyap finishes it from its video when it starts again, and says where it is.
-Until then it is in `~/.local/state/screenyap/takes` on Linux and `~/Library/Application Support/screenyap/takes` on macOS, and `screenyap recover <FOLDER>` finishes it at once.
+Until then it is in `~/.local/state/screenyap/takes` on Linux and `~/Library/Application Support/screenyap/takes` on macOS, and `screenyap recover <FOLDER>` finishes it without starting screenyap.
 
 ## Keys
 
