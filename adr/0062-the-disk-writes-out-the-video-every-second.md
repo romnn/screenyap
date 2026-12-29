@@ -19,4 +19,4 @@ In a virtual machine whose power was cut, a take of 20 seconds was gone, and one
 
 A power cut loses up to about the last two seconds of a take: the fragment that was being written, and what came after the last sync.
 On a busy disk it loses as much as the disk is behind.
-A take is finished only when the disk has its whole video, which a busy disk delays.
+A take is finished only once the last sync has ended, which a busy disk delays.

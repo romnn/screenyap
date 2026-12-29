@@ -743,8 +743,12 @@ impl StoppedRecording {
 fn keep_on_disk(folder: &Path, capturing: &mpsc::Receiver<()>) -> std::io::Result<()> {
     let sync = |path: &Path| std::fs::File::open(path)?.sync_all();
     let video = folder.join(arec::VIDEO_FILE);
+    // `and` gets what its argument has done already, so a failure keeps nothing later from the disk.
+    let mut kept = Ok(());
     // Nobody finds the video again without its name in the folder, and the folder's own above it.
-    let mut kept = folder.ancestors().take(2).try_for_each(sync);
+    for dir in folder.ancestors().take(2) {
+        kept = kept.and(sync(dir));
+    }
     loop {
         let ended = capturing.recv_timeout(SYNC) != Err(mpsc::RecvTimeoutError::Timeout);
         kept = kept.and(sync(&video));

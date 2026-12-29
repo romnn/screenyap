@@ -232,10 +232,7 @@ fn cut_off_broken_index(video: &Path) -> eyre::Result<()> {
                 File::options()
                     .write(true)
                     .open(video)
-                    .and_then(|file| {
-                        file.set_len(whole)?;
-                        file.sync_all()
-                    })
+                    .and_then(|file| file.set_len(whole))
                     .wrap_err_with(|| format!("failed to shorten {}", video.display()))?;
             }
             break;
