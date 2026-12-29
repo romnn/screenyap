@@ -510,9 +510,8 @@ impl PointerHandler for State {
                     button: PRIMARY_BUTTON,
                     ..
                 } => self.end_drag(),
-                PointerEventKind::Release { .. }
-                | PointerEventKind::Leave { .. }
-                | PointerEventKind::Axis { .. } => {}
+                PointerEventKind::Leave { .. } => tracing::debug!("the overlay lost the pointer"),
+                PointerEventKind::Release { .. } | PointerEventKind::Axis { .. } => {}
             }
         }
     }

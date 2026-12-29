@@ -9,22 +9,18 @@ use objc2_core_graphics::{
     CGEventTapLocation, CGEventType, CGMainDisplayID, CGMouseButton,
 };
 
-use super::user::Key;
+use super::daemon::Log;
+use super::user::{App, Holder, Key};
 use super::{Point, Size, at};
 
-/// What the app writes once its window shows, and for each press of a button and its release.
-pub const READY: &str = "shown";
+/// What the app writes for each press of a button and its release.
 pub const PRESSED: &str = "pressed";
 pub const RELEASED: &str = "released";
-
-/// What the app writes once it has the mouse again after a drawing: nothing, as screenyap leaves the
-/// mouse to the apps when it reads the chord's release, which comes before the next event.
-pub const GIVEN_BACK: Option<&str> = None;
 
 /// Whether a document lists the clicks that reached the apps.
 pub const LISTS_CLICKS: bool = true;
 
-pub struct Input {
+pub struct Desktop {
     /// The modifiers held down, which every event says.
     held: CGEventFlags,
     /// Where the mouse is, and whether its button is down.
@@ -32,13 +28,52 @@ pub struct Input {
     pressed: bool,
 }
 
-impl Input {
+impl Desktop {
     #[expect(clippy::unnecessary_wraps, reason = "connecting can fail elsewhere")]
     pub fn connect() -> eyre::Result<Self> {
         Ok(Self {
             held: CGEventFlags::empty(),
             at: at(0.0, 0.0),
             pressed: false,
+        })
+    }
+
+    /// Waits until the app is in front and has the mouse.
+    pub fn wait_for_app(&mut self, app: &mut App) -> eyre::Result<()> {
+        app.log.wait_for("shown")?;
+        self.move_to(at(0.5, 0.5))
+    }
+
+    /// Waits until a recording has started, before which macOS asks nothing here.
+    #[expect(clippy::unused_self, reason = "other desktops ask before")]
+    pub fn wait_for_recording(&self, daemon: &mut Log) -> eyre::Result<()> {
+        daemon.wait_for("recording started")?;
+        Ok(())
+    }
+
+    /// Waits until `holder` gets the next press, which screenyap's event tap decides alone, before
+    /// any app sees the press.
+    #[expect(clippy::unused_self, reason = "other desktops are asked")]
+    pub fn wait_for_mouse(&self, holder: Holder, daemon: &mut Log) -> eyre::Result<()> {
+        match holder {
+            Holder::Overlay => {
+                daemon.wait_for("the overlay has the pointer")?;
+            }
+            // The tap reads the release of a chord before any later event, and leaves all of
+            // those to the apps.
+            Holder::App => {}
+        }
+        Ok(())
+    }
+
+    /// The monitor's width and height in pixels.
+    #[expect(clippy::unused_self, reason = "other desktops have to be asked")]
+    pub fn monitor(&self) -> eyre::Result<Size> {
+        let mode =
+            CGDisplayCopyDisplayMode(CGMainDisplayID()).ok_or_eyre("the display has no mode")?;
+        Ok(Size {
+            width: CGDisplayMode::pixel_width(Some(&mode)).try_into()?,
+            height: CGDisplayMode::pixel_height(Some(&mode)).try_into()?,
         })
     }
 
@@ -101,13 +136,4 @@ pub fn app() -> Command {
         "/tests/takes/window.swift"
     ));
     app
-}
-
-/// The monitor's width and height in pixels.
-pub fn monitor() -> eyre::Result<Size> {
-    let mode = CGDisplayCopyDisplayMode(CGMainDisplayID()).ok_or_eyre("the display has no mode")?;
-    Ok(Size {
-        width: CGDisplayMode::pixel_width(Some(&mode)).try_into()?,
-        height: CGDisplayMode::pixel_height(Some(&mode)).try_into()?,
-    })
 }

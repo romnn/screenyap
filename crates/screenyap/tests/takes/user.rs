@@ -6,8 +6,8 @@ use std::time::Duration;
 use color_eyre::eyre;
 
 use super::daemon::{Daemon, Log};
-use super::platform::{self, Input};
-use super::{Point, at};
+use super::platform::{self, Desktop};
+use super::{Point, Size, at};
 
 /// How long a user takes from one movement of the mouse to the next.
 const BEAT: Duration = Duration::from_millis(20);
@@ -22,11 +22,20 @@ pub enum Key {
     W,
 }
 
+/// Who gets the next press of the mouse.
+#[derive(Clone, Copy, Debug)]
+pub enum Holder {
+    /// The app the user clicks in.
+    App,
+    /// screenyap's overlay, on which the user draws and drags out an area.
+    Overlay,
+}
+
 /// A user at the desktop, with an app that fills the only monitor.
 ///
 /// Positions are fractions of the monitor, from its top left corner as the user sees it.
 pub struct User {
-    input: Input,
+    desktop: Desktop,
     app: App,
 }
 
@@ -39,12 +48,27 @@ impl User {
              types; set SCREENYAP_TEST_KEYBOARD=1 only where nobody works"
         );
         let mut user = Self {
-            input: Input::connect()?,
+            desktop: Desktop::connect()?,
             app: App::open()?,
         };
-        user.move_to(at(0.5, 0.5))?;
-        user.app.log.wait_for(platform::READY)?;
+        user.desktop.wait_for_app(&mut user.app)?;
         Ok(user)
+    }
+
+    /// The monitor's width and height in pixels, as the user sees it.
+    pub fn monitor(&self) -> eyre::Result<Size> {
+        self.desktop.monitor()
+    }
+
+    /// Waits until a recording has started, and answers the desktop's questions before.
+    pub fn wait_for_recording(&mut self, daemon: &mut Daemon) -> eyre::Result<()> {
+        self.desktop.wait_for_recording(&mut daemon.log)
+    }
+
+    /// Waits until the overlay gets the next press.
+    pub fn wait_for_overlay(&mut self, daemon: &mut Daemon) -> eyre::Result<()> {
+        self.desktop
+            .wait_for_mouse(Holder::Overlay, &mut daemon.log)
     }
 
     pub fn double_tap(&mut self, key: Key) -> eyre::Result<()> {
@@ -67,14 +91,13 @@ impl User {
         // The mouse lies still from before the chord to the press.
         self.move_to(from)?;
         self.hold(chord)?;
-        daemon.log.wait_for("the overlay has the pointer")?;
+        self.wait_for_overlay(daemon)?;
         self.drag([from, to])?;
-        self.let_go(chord)?;
+        // The drawing ends with the drag, so screenyap says so before it says anything about the
+        // chord's release.
         daemon.log.wait_for("drawing finished")?;
-        if let Some(line) = platform::GIVEN_BACK {
-            self.app.log.wait_for(line)?;
-        }
-        Ok(())
+        self.let_go(chord)?;
+        self.desktop.wait_for_mouse(Holder::App, &mut daemon.log)
     }
 
     /// Drags from the first point, where the mouse is, to the second.
@@ -106,33 +129,33 @@ impl User {
     }
 
     pub fn move_to(&mut self, at: Point) -> eyre::Result<()> {
-        self.input.move_to(at)?;
+        self.desktop.move_to(at)?;
         std::thread::sleep(BEAT);
         Ok(())
     }
 
     fn button(&mut self, down: bool) -> eyre::Result<()> {
-        self.input.button(down)?;
+        self.desktop.button(down)?;
         std::thread::sleep(BEAT);
         Ok(())
     }
 
     fn hold(&mut self, keys: &[Key]) -> eyre::Result<()> {
-        keys.iter().try_for_each(|key| self.input.key(*key, true))
+        keys.iter().try_for_each(|key| self.desktop.key(*key, true))
     }
 
     fn let_go(&mut self, keys: &[Key]) -> eyre::Result<()> {
         keys.iter()
             .rev()
-            .try_for_each(|key| self.input.key(*key, false))
+            .try_for_each(|key| self.desktop.key(*key, false))
     }
 }
 
 /// A window with a pattern of light and dark squares, whose program writes what the mouse does to
 /// it.
-struct App {
-    process: Child,
-    log: Log,
+pub struct App {
+    pub process: Child,
+    pub log: Log,
 }
 
 impl App {

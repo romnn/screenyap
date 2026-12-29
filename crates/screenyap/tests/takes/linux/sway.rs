@@ -1,12 +1,8 @@
-//! The keyboard and the mouse in Sway, and an app to click in.
+//! The mouse in Sway, through the compositor's virtual pointers.
 
-use std::fs::File;
 use std::process::Command;
-use std::time::{Duration, Instant};
 
-use color_eyre::eyre::{self, OptionExt as _};
-use evdev::uinput::VirtualDevice;
-use evdev::{AttributeSet, EventType, InputEvent, KeyCode};
+use color_eyre::eyre;
 use smithay_client_toolkit::reexports::client::globals::{GlobalListContents, registry_queue_init};
 use smithay_client_toolkit::reexports::client::protocol::wl_pointer::ButtonState;
 use smithay_client_toolkit::reexports::client::protocol::wl_registry::{self, WlRegistry};
@@ -16,58 +12,38 @@ use smithay_client_toolkit::reexports::client::{
 use smithay_client_toolkit::reexports::protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1;
 use smithay_client_toolkit::reexports::protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
 
-use super::user::Key;
-use super::{Point, Size};
-
-/// What the app writes once the mouse is over its window, and for each press of a button and its
-/// release.
-pub const READY: &str = ENTERED;
-pub const PRESSED: &str = "(left), state: 1 (pressed)";
-pub const RELEASED: &str = "(left), state: 0 (released)";
-const ENTERED: &str = "wl_pointer] enter:";
-
-/// What the app writes once it has the mouse again after a drawing.
-pub const GIVEN_BACK: Option<&str> = Some(ENTERED);
-
-/// Whether a document lists the clicks that reached the apps, which nobody can tell under Wayland.
-pub const LISTS_CLICKS: bool = false;
+use super::super::daemon::Log;
+use super::super::{Point, Size, at};
 
 const PRIMARY_BUTTON: u32 = 0x110;
 
-pub struct Input {
-    keyboard: VirtualDevice,
+/// What the app writes when the mouse comes to it.
+const ENTERED: &str = "wl_pointer] enter:";
+
+pub struct Sway {
     connection: Connection,
     pointer: ZwlrVirtualPointerV1,
 }
 
-impl Input {
+impl Sway {
     pub fn connect() -> eyre::Result<Self> {
         let connection = Connection::connect_to_env()?;
         let (globals, queue) = registry_queue_init::<Deaf>(&connection)?;
         let queue = queue.handle();
         let pointers: ZwlrVirtualPointerManagerV1 = globals.bind(&queue, 1..=1, ())?;
         Ok(Self {
-            keyboard: keyboard()?,
             pointer: pointers.create_virtual_pointer(None, &queue, ()),
             connection,
         })
     }
 
-    pub fn key(&mut self, key: Key, down: bool) -> eyre::Result<()> {
-        let code = match key {
-            Key::Alt => KeyCode::KEY_LEFTALT,
-            Key::Ctrl => KeyCode::KEY_LEFTCTRL,
-            Key::Shift => KeyCode::KEY_LEFTSHIFT,
-            Key::Super => KeyCode::KEY_LEFTMETA,
-            Key::W => KeyCode::KEY_W,
-        };
-        // `emit` ends what it sends with a report, as a keyboard does.
-        let event = InputEvent::new(EventType::KEY.0, code.code(), i32::from(down));
-        self.keyboard.emit(&[event])?;
+    fn act(&self) -> eyre::Result<()> {
+        self.pointer.frame();
+        self.connection.flush()?;
         Ok(())
     }
 
-    pub fn move_to(&mut self, Point { x, y }: Point) -> eyre::Result<()> {
+    pub fn move_to(&self, Point { x, y }: Point) -> eyre::Result<()> {
         /// What a position is given out of.
         const WHOLE: u32 = 10_000;
         #[expect(
@@ -81,7 +57,7 @@ impl Input {
         self.act()
     }
 
-    pub fn button(&mut self, down: bool) -> eyre::Result<()> {
+    pub fn button(&self, down: bool) -> eyre::Result<()> {
         let state = if down {
             ButtonState::Pressed
         } else {
@@ -91,18 +67,12 @@ impl Input {
         self.act()
     }
 
-    fn act(&mut self) -> eyre::Result<()> {
-        self.pointer.frame();
-        self.connection.flush()?;
+    /// Waits until the app, which Sway gives the whole monitor, has the mouse for the first time.
+    pub fn wait_for_app(&self, app: &mut Log) -> eyre::Result<()> {
+        self.move_to(at(0.5, 0.5))?;
+        app.wait_for(ENTERED)?;
         Ok(())
     }
-}
-
-/// `wev`, which without `stdbuf` writes only once its buffer is full.
-pub fn app() -> Command {
-    let mut app = Command::new("stdbuf");
-    app.args(["-oL", "wev"]);
-    app
 }
 
 /// The monitor's width and height in pixels, as the user sees it.
@@ -132,30 +102,6 @@ pub fn monitor() -> eyre::Result<Size> {
         width: pixels(rect.width),
         height: pixels(rect.height),
     })
-}
-
-/// Plugs in a keyboard, and waits until screenyap can read it.
-fn keyboard() -> eyre::Result<VirtualDevice> {
-    // More than the tests type, as on any keyboard.
-    let keys: AttributeSet<KeyCode> = (1..128).map(KeyCode::new).collect();
-    let mut keyboard = VirtualDevice::builder()?
-        .name("screenyap test keyboard")
-        .with_keys(&keys)?
-        .build()?;
-    let device = keyboard
-        .enumerate_dev_nodes_blocking()?
-        .next()
-        .ok_or_eyre("the keyboard has no device")??;
-    let plugged_in = Instant::now();
-    while let Err(err) = File::open(&device) {
-        assert!(
-            plugged_in.elapsed() < Duration::from_secs(5),
-            "{} cannot be read: {err}",
-            device.display()
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    Ok(keyboard)
 }
 
 /// Receives what the compositor tells the mouse, which is nothing it needs.
