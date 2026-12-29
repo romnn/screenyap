@@ -205,6 +205,11 @@ pub(super) fn description(
 ) -> String {
     let video = video.display().to_string().replace('"', r#"\""#);
     let video_encoder = encoder.description();
+    let written = if std::env::var_os("PROBE_QUEUE").is_some() {
+        "! queue name=written max-size-time=0 max-size-buffers=0 max-size-bytes=0"
+    } else {
+        ""
+    };
     // The microphone's queues are unbounded, so the microphone never waits on the video encoder,
     // which `mp4mux` interleaves it with: a blocked `pulsesrc` overruns and loses speech.
     // The backlog waits after the AAC encoder, at about 10 KB a second.
@@ -257,7 +262,7 @@ pub(super) fn description(
              ! queue name=encoded_audio max-size-time=0 max-size-buffers=0 max-size-bytes=0 \
              ! mux. \
          mp4mux name=mux fragment-duration=1000 \
-         ! queue name=written max-size-time=0 max-size-buffers=0 max-size-bytes=0 \
+         {written} \
          ! filesink name=file async=false buffer-mode=unbuffered location=\"{video}\""
     )
 }

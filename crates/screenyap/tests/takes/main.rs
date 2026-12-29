@@ -103,7 +103,7 @@ mod integration_tests {
         user.wait_for_recording(&mut daemon)?;
         let started = Instant::now();
         user.draw(&mut daemon, &[Key::Ctrl], PEN)?;
-        std::thread::sleep(LOST + PAUSE);
+        std::thread::sleep(Duration::from_secs(300));
         let recorded = started.elapsed();
         let folder = daemon.killed_and_started_again()?;
         holds_until_cut_off(&folder, recorded.saturating_sub(LOST), &Drawn::Pen(PEN))

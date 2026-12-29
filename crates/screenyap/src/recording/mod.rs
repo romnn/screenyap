@@ -257,10 +257,12 @@ impl ActiveRecording {
         }
         tracing::info!(folder = %folder.display(), ?kind, "recording started");
         let cuts = watch::Sender::new(Vec::new());
-        tokio::spawn(keep_on_disk(
-            folder.join(arec::VIDEO_FILE),
-            cuts.subscribe(),
-        ));
+        if std::env::var_os("PROBE_SYNC").is_some() {
+            tokio::spawn(keep_on_disk(
+                folder.join(arec::VIDEO_FILE),
+                cuts.subscribe(),
+            ));
+        }
         Ok(Some(Self {
             take,
             folder,
@@ -714,8 +716,10 @@ async fn keep_on_disk(video: PathBuf, mut cuts: watch::Receiver<Vec<Duration>>) 
     tokio::pin!(finished);
     while tokio::time::timeout(SYNC, &mut finished).await.is_err() {
         let video = video.clone();
+        let asked = std::time::Instant::now();
         let synced =
             tokio::task::spawn_blocking(move || std::fs::File::open(video)?.sync_all()).await;
+        tracing::debug!("PROBE synced in {} ms", asked.elapsed().as_millis());
         if let Ok(Err(err)) = synced {
             tracing::warn!(?err, "the disk could not write out the video");
         }
