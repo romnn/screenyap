@@ -42,8 +42,6 @@ pub(super) async fn publish(
             // Read first, so that nothing but a video is ever shortened.
             let video = probe(&video_path)?;
             cut_off_broken_index(&video_path)?;
-            // The document says that the take is finished, so the disk has the whole video first.
-            File::open(&video_path)?.sync_all()?;
             eyre::Ok(video)
         }
     })
@@ -234,7 +232,10 @@ fn cut_off_broken_index(video: &Path) -> eyre::Result<()> {
                 File::options()
                     .write(true)
                     .open(video)
-                    .and_then(|file| file.set_len(whole))
+                    .and_then(|file| {
+                        file.set_len(whole)?;
+                        file.sync_all()
+                    })
                     .wrap_err_with(|| format!("failed to shorten {}", video.display()))?;
             }
             break;

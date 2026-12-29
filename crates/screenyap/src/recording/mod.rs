@@ -1,7 +1,7 @@
 //! One recording, from its start to its finished folder.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use color_eyre::eyre;
@@ -73,6 +73,10 @@ pub struct ActiveRecording {
     hidden: bool,
     /// Where in the video each cut is, in order, which bounds the still searches before it.
     cuts: watch::Sender<Vec<Duration>>,
+    /// Tells [`keep_on_disk`] that the capture has ended, by being dropped.
+    capturing: mpsc::Sender<()>,
+    /// What [`keep_on_disk`] says once the capture has ended.
+    on_disk: JoinHandle<std::io::Result<()>>,
     /// Where in the video the take ends, once it is stopping.
     end: Option<Duration>,
     /// When to look again whether the disk has room for more video.
@@ -238,6 +242,11 @@ impl ActiveRecording {
                 return Err(err);
             }
         };
+        let (capturing, ended) = mpsc::channel();
+        let on_disk = tokio::task::spawn_blocking({
+            let folder = folder.clone();
+            move || keep_on_disk(&folder, &ended)
+        });
         let recording_pill = match desktop.begin_overlay(&capture).await {
             Ok(recording_pill) => recording_pill,
             Err(err) => {
@@ -256,13 +265,6 @@ impl ActiveRecording {
             chimes.started(capture.mute());
         }
         tracing::info!(folder = %folder.display(), ?kind, "recording started");
-        let cuts = watch::Sender::new(Vec::new());
-        if std::env::var_os("PROBE_SYNC").is_some() {
-            tokio::spawn(keep_on_disk(
-                folder.join(arec::VIDEO_FILE),
-                cuts.subscribe(),
-            ));
-        }
         Ok(Some(Self {
             take,
             folder,
@@ -276,7 +278,9 @@ impl ActiveRecording {
             chimes,
             recording_pill,
             hidden: false,
-            cuts,
+            cuts: watch::Sender::new(Vec::new()),
+            capturing,
+            on_disk,
             end: None,
             room_checks: tokio::time::interval(ROOM_CHECK),
             out_of_room: false,
@@ -482,6 +486,8 @@ impl ActiveRecording {
             clicks,
             recording_pill,
             cuts,
+            capturing,
+            on_disk,
             out_of_room,
             ..
         } = self;
@@ -502,6 +508,8 @@ impl ActiveRecording {
             clicks,
             recording_pill,
             cuts,
+            capturing,
+            on_disk,
             out_of_room,
         }
     }
@@ -520,8 +528,12 @@ pub struct SavingRecording {
     /// Where hiding cut the video; no cut comes after the stop.
     ///
     /// It closes once the capture is finished, which ends the still searches still waiting for a
-    /// frame, and [`keep_on_disk`].
+    /// frame.
     cuts: watch::Sender<Vec<Duration>>,
+    /// Tells [`keep_on_disk`] that the capture has ended, by being dropped.
+    capturing: mpsc::Sender<()>,
+    /// What [`keep_on_disk`] says once the capture has ended.
+    on_disk: JoinHandle<std::io::Result<()>>,
     out_of_room: bool,
 }
 
@@ -538,6 +550,8 @@ impl SavingRecording {
             clicks,
             recording_pill,
             cuts,
+            capturing,
+            on_disk,
             out_of_room,
         } = self;
         // The video is finalized while the still searches run, since ending the stream releases
@@ -545,9 +559,11 @@ impl SavingRecording {
         let cut_positions = cuts.borrow().clone();
         let stopped = async move {
             let summary = capture.stop().await;
-            // Closing the cuts tells everyone who waits for it that the capture is finished.
+            // Closing the cuts tells the still searches that the capture is finished.
             // ast-grep-ignore: no-explicit-drop
             drop(cuts);
+            // ast-grep-ignore: no-explicit-drop
+            drop(capturing);
             summary
         };
         let stills = async {
@@ -597,6 +613,7 @@ impl SavingRecording {
             source,
             length,
             capture_failure,
+            on_disk,
             moments,
             clicks,
             recording_pill,
@@ -615,6 +632,8 @@ pub struct StoppedRecording {
     length: Option<Duration>,
     /// Why the recording holds less than the user meant it to.
     capture_failure: Option<String>,
+    /// Whether the disk has the whole video, once it says so.
+    on_disk: JoinHandle<std::io::Result<()>>,
     moments: Vec<DrawMoment>,
     clicks: Vec<ClickMoment>,
     recording_pill: bool,
@@ -655,6 +674,7 @@ impl StoppedRecording {
             source,
             length,
             capture_failure,
+            on_disk,
             mut moments,
             clicks,
             recording_pill,
@@ -683,6 +703,12 @@ impl StoppedRecording {
                 }
                 Err(err) => tracing::warn!(?err, "the frame strips failed"),
             }
+            // The document calls the take complete only once the disk has the whole video.
+            let on_disk = on_disk.await.unwrap_or_else(|err| Err(err.into()));
+            let unwritten = on_disk.err();
+            let capture_failure = capture_failure.or_else(|| {
+                unwritten.map(|err| format!("the disk failed to write the video: {err}"))
+            });
             Evidence::Captured {
                 source,
                 moments,
@@ -705,23 +731,25 @@ impl StoppedRecording {
     }
 }
 
-/// Has the disk write out `video` every second while a capture writes it, until the capture is
-/// finished, which closes `cuts`.
+/// Has the disk write out the video in `folder` every second while a capture writes it, and once
+/// more when the capture has ended, which drops the other end of `capturing`.
 ///
-/// Left to itself, a system keeps what was written in memory for about half a minute, and a power
-/// cut loses that much of a take, or all of a short one.
-/// The capture never waits for this: on a busy disk, a sync may take much longer than a second.
-async fn keep_on_disk(video: PathBuf, mut cuts: watch::Receiver<Vec<Duration>>) {
-    let finished = async { while cuts.changed().await.is_ok() {} };
-    tokio::pin!(finished);
-    while tokio::time::timeout(SYNC, &mut finished).await.is_err() {
-        let video = video.clone();
-        let asked = std::time::Instant::now();
-        let synced =
-            tokio::task::spawn_blocking(move || std::fs::File::open(video)?.sync_all()).await;
-        tracing::debug!("PROBE synced in {} ms", asked.elapsed().as_millis());
-        if let Ok(Err(err)) = synced {
-            tracing::warn!(?err, "the disk could not write out the video");
+/// The system keeps what was written in memory for a while, which a power cut loses.
+/// This has a thread of its own, since a busy disk can take many seconds for one sync.
+///
+/// # Errors
+///
+/// Returns the first failure, after which the disk may lack a part of the video.
+fn keep_on_disk(folder: &Path, capturing: &mpsc::Receiver<()>) -> std::io::Result<()> {
+    let sync = |path: &Path| std::fs::File::open(path)?.sync_all();
+    let video = folder.join(arec::VIDEO_FILE);
+    // Nobody finds the video again without its name in the folder, and the folder's own above it.
+    let mut kept = folder.ancestors().take(2).try_for_each(sync);
+    loop {
+        let ended = capturing.recv_timeout(SYNC) != Err(mpsc::RecvTimeoutError::Timeout);
+        kept = kept.and(sync(&video));
+        if ended {
+            return kept;
         }
     }
 }
@@ -805,5 +833,19 @@ mod tests {
             ..pen_line()
         };
         assert!(!rectangle.continues(Shape::Pen, &near, soon, &[], &SOURCE));
+    }
+
+    /// Delivery hears whether the disk has the whole video once the capture has ended.
+    #[test]
+    fn a_video_the_disk_did_not_get_is_reported() -> eyre::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let once_ended = || {
+            let (_, ended) = mpsc::channel();
+            keep_on_disk(folder.path(), &ended)
+        };
+        assert!(once_ended().is_err());
+        std::fs::write(folder.path().join(arec::VIDEO_FILE), "a video")?;
+        once_ended()?;
+        Ok(())
     }
 }
