@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **A recording that a power cut broke off always plays once screenyap has finished it.** Players could refuse the whole video.
 - **A recording appears in `output_dir` when it is finished,** instead of growing there. Recording needs room on the disk with your home folder now, and screenyap finishes a take that was left behind when it starts again.
 - **On macOS, a recording no longer ends by itself after a few seconds.** `recording.mp4` is a QuickTime movie there now.
 - **On macOS, `screenyap recover` no longer takes the first second of a recording that was cut off for the whole.**

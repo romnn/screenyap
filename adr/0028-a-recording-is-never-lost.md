@@ -1,6 +1,6 @@
 # 28. A recording is never lost
 
-**Status:** accepted; the muxing amended by [ADR 38](0038-linux-mixes-the-microphone-over-silence.md), which mixes the microphone over silence so a stalled microphone holds back nothing, and by [ADR 58](0058-macos-writes-its-video-as-quicktime-fragments.md), which changes the file on macOS · **Date:** 2026-12-07 · **Amends:** [ADR 6](0006-capture-with-the-portal-and-gstreamer-on-linux-and-screencapturekit-on-macos.md) and [ADR 7](0007-write-each-recording-as-an-arec-folder-around-the-full-video.md)
+**Status:** accepted; the muxing amended by [ADR 38](0038-linux-mixes-the-microphone-over-silence.md), which mixes the microphone over silence so a stalled microphone holds back nothing, and by [ADR 58](0058-macos-writes-its-video-as-quicktime-fragments.md), which changes the file on macOS, and by [ADR 61](0061-a-broken-index-is-cut-off-when-a-take-is-finished.md), which cuts off a broken index · **Date:** 2026-12-07 · **Amends:** [ADR 6](0006-capture-with-the-portal-and-gstreamer-on-linux-and-screencapturekit-on-macos.md) and [ADR 7](0007-write-each-recording-as-an-arec-folder-around-the-full-video.md)
 
 ## Context
 

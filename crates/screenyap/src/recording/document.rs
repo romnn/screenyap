@@ -38,7 +38,10 @@ pub(super) async fn publish(
     let video_path = folder.join(arec::VIDEO_FILE);
     let video = tokio::task::spawn_blocking({
         let video_path = video_path.clone();
-        move || probe(&video_path)
+        move || {
+            cut_off_broken_index(&video_path)?;
+            probe(&video_path)
+        }
     })
     .await??;
     let (transcript, evidence) = tokio::join!(transcriber.transcribe(&video_path), evidence);
@@ -206,6 +209,33 @@ fn write_new(folder: &Path, contents: &str) -> eyre::Result<()> {
     }
 }
 
+/// Cuts the index of the last fragment off the video if it is not whole, as a power cut can leave
+/// it.
+///
+/// ffmpeg, which the document tells agents to use, does not open a video with such an index at all.
+/// Nothing else goes: a video that breaks off anywhere else plays up to there.
+fn cut_off_broken_index(video: &Path) -> eyre::Result<()> {
+    let failed = || format!("failed to read {}", video.display());
+    let mut file = File::open(video).wrap_err_with(failed)?;
+    let length = file.metadata().wrap_err_with(failed)?.len();
+    let mut start = 0;
+    while let Some((name, next)) = part(&mut file, start) {
+        if next > length {
+            if name == *b"moof" {
+                tracing::warn!(video = %video.display(), length, whole = start, "cutting off an index that is not whole");
+                File::options()
+                    .write(true)
+                    .open(video)
+                    .and_then(|file| file.set_len(start))
+                    .wrap_err_with(|| format!("failed to shorten {}", video.display()))?;
+            }
+            break;
+        }
+        start = next;
+    }
+    Ok(())
+}
+
 /// Where the last whole packet of any track ends.
 fn last_packet_end(format: &mut dyn FormatReader) -> Duration {
     let time_bases: Vec<_> = format
@@ -350,6 +380,35 @@ mod tests {
             length >= Duration::from_secs(2) && length <= Duration::from_secs_f64(31.0 / 12.0),
             "the cut-off video is {length:?} long"
         );
+        Ok(())
+    }
+
+    /// Only an index that is not whole goes, and with it nothing that plays.
+    #[test]
+    fn a_video_loses_a_broken_index_and_nothing_else() -> eyre::Result<()> {
+        let fixture = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/recording/fixtures/three-seconds.mp4"),
+        )?;
+        let mut parts = std::io::Cursor::new(&fixture);
+        let (mut start, mut index) = (0, 0..0);
+        while let Some((name, next)) = part(&mut parts, start) {
+            if name == *b"moof" {
+                index = start..next;
+            }
+            start = next;
+        }
+        let left_of = |length: u64| {
+            let video = tempfile::NamedTempFile::new()?;
+            std::fs::write(video.path(), &fixture)?;
+            video.as_file().set_len(length)?;
+            cut_off_broken_index(video.path())?;
+            Ok::<_, eyre::Report>(video.path().metadata()?.len())
+        };
+        assert_eq!(left_of(index.end - 1)?, index.start);
+        assert_eq!(left_of(index.start + 8)?, index.start);
+        for whole in [index.start, index.end, index.end + 100, start] {
+            assert_eq!(left_of(whole)?, whole);
+        }
         Ok(())
     }
 
