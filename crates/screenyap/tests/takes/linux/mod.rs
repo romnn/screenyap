@@ -12,6 +12,7 @@ use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, EventType, InputEvent, KeyCode};
 
 use super::daemon::Log;
+use super::take::run;
 use super::user::{App, Holder, Key};
 use super::{Point, Size};
 
@@ -22,6 +23,9 @@ pub const RELEASED: &str = "(left), state: 0 (released)";
 /// Whether a document lists the clicks that reached the apps, which screenyap cannot tell under
 /// Wayland.
 pub const LISTS_CLICKS: bool = false;
+
+/// How long the microphone hears a [`beep`], which `scripts/headless-desktop.sh` makes.
+pub const BEEP: Duration = Duration::from_millis(200);
 
 /// The desktop the tests run in, each with a mouse of its own kind.
 enum Compositor {
@@ -119,6 +123,12 @@ impl Desktop {
         }
         Ok(())
     }
+}
+
+/// Makes a short sound that the microphone hears.
+pub fn beep() -> eyre::Result<()> {
+    run(Command::new("pactl").args(["play-sample", "beep", "microphone"]))?;
+    Ok(())
 }
 
 /// `wev`, which without `stdbuf` writes only once its buffer is full.

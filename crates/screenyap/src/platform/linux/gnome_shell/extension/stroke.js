@@ -8,9 +8,9 @@ import Cairo from 'cairo';
 // The eraser removes a drawing whose stroke passes within this many logical pixels.
 const ERASER_RADIUS = 12;
 
-// How many points along a finished drawing are reported, so screenyap can find the first
-// captured frame that shows it.
-const SAMPLE_COUNT = 24;
+// How many points along a finished drawing are reported, so screenyap can find a captured frame
+// that shows it to its end, as in screenyap's own strokes (`drawing/stroke.rs`).
+const SAMPLE_COUNT = 240;
 
 // A drawing is painted in square tiles of this many logical pixels, on a grid fixed to the
 // stage.

@@ -7,12 +7,18 @@ use std::time::Duration;
 use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
 
 use super::daemon::SPOKEN;
-use super::{Point, Size, at};
+use super::{Point, Size, at, platform};
 
 const VIDEO: &str = "recording.mp4";
 
 /// How long before a drawing begins the video is looked at.
 const BEFORE_MS: u64 = 100;
+
+/// How many pixels off a rectangle may be in a picture, where the mouse stops at whole pixels.
+const SHIFT: f64 = 2.0;
+
+/// How far apart the video may have a drawing and the beep that was made with it.
+const APART: Duration = Duration::from_millis(150);
 
 /// A drawing the user made between two points, as fractions of what was recorded.
 pub enum Drawn {
@@ -29,12 +35,29 @@ impl Drawn {
         }
     }
 
+    fn middle(&self) -> Point {
+        let (_, [from, to]) = self.tool();
+        at(f64::midpoint(from.x, to.x), f64::midpoint(from.y, to.y))
+    }
+
     /// Points it goes through, and points beside those that it leaves free.
     fn points(&self) -> (Vec<Point>, Vec<Point>) {
         let (_, [from, to]) = self.tool();
-        let middle = at(f64::midpoint(from.x, to.x), f64::midpoint(from.y, to.y));
+        let middle = self.middle();
         match self {
-            Self::Pen(_) => (vec![middle], vec![at(to.x, from.y), at(from.x, to.y)]),
+            Self::Pen(_) => {
+                // As near to its end as the mouse there leaves it free.
+                let along = |share| {
+                    at(
+                        from.x + (to.x - from.x) * share,
+                        from.y + (to.y - from.y) * share,
+                    )
+                };
+                (
+                    vec![middle, along(0.97)],
+                    vec![at(to.x, from.y), at(from.x, to.y)],
+                )
+            }
             Self::Rectangle(_) => (
                 vec![
                     at(middle.x, from.y),
@@ -112,6 +135,9 @@ impl Take {
     /// the pictures show each where and when it was made, over the app.
     pub fn shows(&self, size: Size, drawings: &[Drawn]) -> eyre::Result<()> {
         assert_eq!(self.drawings.len(), drawings.len(), "{:?}", self.drawings);
+        if !platform::BEEP.is_zero() {
+            self.beeps_with_each_drawing()?;
+        }
         for (moment, drawn) in self.drawings.iter().zip(drawings) {
             let (tool, [from, to]) = drawn.tool();
             assert_eq!(moment.tool, tool);
@@ -147,6 +173,15 @@ impl Take {
                         "no ink at {point:?} in the {name}: {moment:?}"
                     );
                 }
+                // The mouse covers the end of a line, but only one corner of a rectangle, so its
+                // edges tell exactly which part of the screen the picture shows.
+                if let Drawn::Rectangle(_) = drawn {
+                    let (off_x, off_y) = frame.ink_beside(drawn.middle(), moment.bbox);
+                    assert!(
+                        off_x.abs() <= SHIFT && off_y.abs() <= SHIFT,
+                        "the ink is {off_x}, {off_y} pixels off in the {name}: {moment:?}"
+                    );
+                }
                 for point in &free {
                     assert!(
                         !frame.has_ink(*point),
@@ -169,6 +204,53 @@ impl Take {
                 assert!(crop.has_ink(at), "no ink at {at:?} in the crop: {moment:?}");
             }
         }
+        Ok(())
+    }
+
+    /// The video has a beep where the user began each drawing, and no other sound.
+    fn beeps_with_each_drawing(&self) -> eyre::Result<()> {
+        let heard = run(ffmpeg().arg("-i").arg(self.folder.join(VIDEO)).args([
+            "-map",
+            "0:a",
+            "-af",
+            "silencedetect=noise=-30dB:duration=0.03,ametadata=print:file=-",
+            "-f",
+            "null",
+            "-",
+        ]))?;
+        let heard = String::from_utf8(heard)?;
+        let times = |what: &str| {
+            heard
+                .lines()
+                .filter_map(|line| line.strip_prefix(what))
+                .map(|second| Ok(Duration::from_secs_f64(second.parse()?)))
+                .collect::<eyre::Result<Vec<_>>>()
+        };
+        // The video begins and ends silent, so each beep is between two silences.
+        let begins = times("lavfi.silence_end=")?;
+        let silences = times("lavfi.silence_start=")?;
+        let (first, ends) = silences
+            .split_first()
+            .ok_or_eyre("the video is never silent")?;
+        assert!(
+            *first < Duration::from_millis(30),
+            "the video begins with a sound"
+        );
+        let drawn: Vec<_> = self
+            .drawings
+            .iter()
+            .map(|drawing| Duration::from_millis(drawing.started_ms))
+            .collect();
+        let in_time = |(begin, drawn): (&Duration, &Duration)| begin.abs_diff(*drawn) <= APART;
+        let whole = |(begin, end): (&Duration, &Duration)| {
+            end.saturating_sub(*begin).abs_diff(platform::BEEP) <= Duration::from_millis(30)
+        };
+        assert!(
+            (begins.len(), ends.len()) == (drawn.len(), drawn.len())
+                && begins.iter().zip(&drawn).all(in_time)
+                && begins.iter().zip(ends).all(whole),
+            "the video beeps from {begins:?} to {ends:?}, and the drawings began at {drawn:?}"
+        );
         Ok(())
     }
 
@@ -300,11 +382,38 @@ impl Frame {
         })
     }
 
-    /// Whether the ink's saturated red shows at `at`, which the video's compression changes a
-    /// little.
     fn has_ink(&self, at: Point) -> bool {
-        self.around(at, 2)
-            .any(|[red, green, blue]| red > 170 && green < 110 && blue < 140)
+        self.around(at, 2).any(is_ink)
+    }
+
+    /// How many pixels the middle of the ink in and around `bbox` is to the right of and below
+    /// `middle`.
+    fn ink_beside(&self, middle: Point, [left, top, width, height]: [f64; 4]) -> (f64, f64) {
+        /// How far around `bbox` the ink is looked for, which reaches no other drawing.
+        const AROUND: f64 = 0.03;
+        let (across, down) = (f64::from(self.size.width), f64::from(self.size.height));
+        let columns =
+            place(left - AROUND, self.size.width)..place(left + width + AROUND, self.size.width);
+        let rows =
+            place(top - AROUND, self.size.height)..place(top + height + AROUND, self.size.height);
+        let (pixels, _) = self.pixels.as_chunks();
+        let has_ink = |column: usize, row: usize| {
+            let pixel = pixels.get(row * self.size.width as usize + column);
+            pixel.is_some_and(|pixel| is_ink(*pixel))
+        };
+        let inked_columns = || {
+            columns
+                .clone()
+                .filter(|column| rows.clone().any(|row| has_ink(*column, row)))
+        };
+        let inked_rows = || {
+            rows.clone()
+                .filter(|row| columns.clone().any(|column| has_ink(column, *row)))
+        };
+        (
+            middle_of(inked_columns()) - middle.x * across,
+            middle_of(inked_rows()) - middle.y * down,
+        )
     }
 
     /// Whether the light and the dark squares of the app's window show at `at`, neither dimmed nor
@@ -319,12 +428,6 @@ impl Frame {
 
     /// The pixels up to `reach` beside the one at `at`, in fractions of the picture.
     fn around(&self, Point { x, y }: Point, reach: usize) -> impl Iterator<Item = [u8; 3]> + '_ {
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "a place in a picture of a few thousand pixels"
-        )]
-        let place = |fraction: f64, length: u32| (fraction * f64::from(length)) as usize;
         let Size { width, height } = self.size;
         let (x, y) = (place(x, width), place(y, height));
         let rows = y.saturating_sub(reach)..=y + reach;
@@ -337,6 +440,35 @@ impl Frame {
     }
 }
 
+/// The pixel at a `fraction` of a picture's width or height.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a place in a picture of a few thousand pixels"
+)]
+fn place(fraction: f64, length: u32) -> usize {
+    (fraction * f64::from(length)) as usize
+}
+
+/// The middle of the rows or columns from the first to the last of `inked`, or not a number.
+fn middle_of(mut inked: impl Iterator<Item = usize>) -> f64 {
+    let first = inked.next();
+    let last = inked.last().or(first);
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a place in a picture of a few thousand pixels"
+    )]
+    let middle = |first: usize, last: usize| (first + last + 1) as f64 / 2.0;
+    first
+        .zip(last)
+        .map_or(f64::NAN, |(first, last)| middle(first, last))
+}
+
+/// Whether a pixel is the ink's saturated red, which the video's compression changes a little.
+fn is_ink([red, green, blue]: [u8; 3]) -> bool {
+    red > 170 && green < 110 && blue < 140
+}
+
 fn ffmpeg() -> Command {
     let mut ffmpeg = Command::new("ffmpeg");
     ffmpeg.args(["-nostdin", "-v", "error"]);
@@ -344,7 +476,7 @@ fn ffmpeg() -> Command {
 }
 
 /// Runs a program that has to succeed without a complaint, and returns what it wrote.
-fn run(command: &mut Command) -> eyre::Result<Vec<u8>> {
+pub fn run(command: &mut Command) -> eyre::Result<Vec<u8>> {
     let output = command
         .output()
         .wrap_err_with(|| format!("failed to run {command:?}"))?;
