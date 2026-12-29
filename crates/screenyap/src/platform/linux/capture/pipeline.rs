@@ -391,20 +391,6 @@ pub(super) fn size_from_negotiated_caps(
         }
         let plan = CropPlan::new(monitor, region, pixels);
         tracing::info!(?pixels, ?plan, "capture negotiated");
-        let shift: i32 = std::env::var("PROBE_SHIFT")
-            .ok()
-            .and_then(|by| by.parse().ok())
-            .unwrap_or(0);
-        let shift = if plan.left > shift && plan.right > shift {
-            shift
-        } else {
-            0
-        };
-        let plan = CropPlan {
-            left: plan.left + shift,
-            right: plan.right - shift,
-            ..plan
-        };
         crop.set_property("left", plan.left);
         crop.set_property("right", plan.right);
         crop.set_property("top", plan.top);

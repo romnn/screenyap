@@ -8,9 +8,9 @@
 - **On macOS, `screenyap recover` no longer takes the first second of a recording that was cut off for the whole.**
 - **On macOS, a click no longer cancels choosing the area for a window recording,** as on Linux: drag out the area, or right-click to cancel.
 - **On KDE Plasma, recordings start.**
-- **The picture of a drawing shows it to its end.** The last part of a quick stroke could be missing.
 - **The Linux binary also runs on Ubuntu 22.04, Debian 12 and other systems with glibc 2.35 or newer.** It needed glibc 2.39.
 - **Under Wayland, a recording that starts on a busy machine no longer shows only a few pictures a second for its whole length.**
+- **The picture of a drawing shows it to its end.** The last part of a quick stroke could be missing.
 - **Under Wayland, a rare deadlock no longer freezes a recording and keeps it from stopping.**
 - **Under Wayland, a recording whose screen goes away ends and is saved, instead of never finishing.** That happens when the sharing is ended from the desktop, or PipeWire restarts.
 - **In X11 sessions, a recording logs clicks, as on macOS.** Each press of a mouse button that reaches an app is a moment in `recording.arec` with its time and place; Wayland sessions still log none.

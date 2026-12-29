@@ -113,6 +113,8 @@ mod integration_tests {
     fn an_area_recording_holds_the_area_dragged_out() -> eyre::Result<()> {
         // Half as wide and half as high as the monitor, and not in its middle.
         const AREA: [Point; 2] = [at(0.125, 0.25), at(0.625, 0.75)];
+        // Far enough from the edges that the picture around it has it in its middle.
+        const RECTANGLE: [Point; 2] = [at(0.4, 0.55), at(0.6, 0.75)];
         let [corner, _] = AREA;
         let on_the_monitor =
             |in_area: Point| at(corner.x + in_area.x / 2.0, corner.y + in_area.y / 2.0);
@@ -129,9 +131,8 @@ mod integration_tests {
         user.wait_for_recording(&mut daemon)?;
 
         user.draw(&mut daemon, &[Key::Ctrl], PEN.map(on_the_monitor))?;
-        let [rectangle, _] = RECTANGLES;
         let chord = [Key::Shift, Key::Ctrl];
-        user.draw(&mut daemon, &chord, rectangle.map(on_the_monitor))?;
+        user.draw(&mut daemon, &chord, RECTANGLE.map(on_the_monitor))?;
         std::thread::sleep(PAUSE);
 
         user.press_together(&RECORD_WINDOW)?;
@@ -143,6 +144,6 @@ mod integration_tests {
             width: width / 2,
             height: height / 2,
         };
-        take.shows(half, &[Drawn::Pen(PEN), Drawn::Rectangle(rectangle)])
+        take.shows(half, &[Drawn::Pen(PEN), Drawn::Rectangle(RECTANGLE)])
     }
 }

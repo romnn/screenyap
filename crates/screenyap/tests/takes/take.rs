@@ -177,7 +177,6 @@ impl Take {
                 // edges tell exactly which part of the screen the picture shows.
                 if let Drawn::Rectangle(_) = drawn {
                     let (off_x, off_y) = frame.ink_beside(drawn.middle(), moment.bbox);
-                    eprintln!("PROBE {} {name} off {off_x:.1} {off_y:.1}", moment.tool);
                     assert!(
                         off_x.abs() <= SHIFT && off_y.abs() <= SHIFT,
                         "the ink is {off_x}, {off_y} pixels off in the {name}: {moment:?}"
@@ -229,24 +228,12 @@ impl Take {
         };
         // The video begins and ends silent, so each beep is between two silences.
         let begins = times("lavfi.silence_end=")?;
-        let ends = times("lavfi.silence_start=")?.split_off(1);
+        let ends: Vec<_> = times("lavfi.silence_start=")?.into_iter().skip(1).collect();
         let drawn: Vec<_> = self
             .drawings
             .iter()
             .map(|drawing| Duration::from_millis(drawing.started_ms))
             .collect();
-        for (begin, drawn) in begins.iter().zip(&drawn) {
-            eprintln!(
-                "PROBE beep {:.0} ms after the drawing began",
-                (begin.as_secs_f64() - drawn.as_secs_f64()) * 1000.0
-            );
-        }
-        for (begin, end) in begins.iter().zip(&ends) {
-            eprintln!(
-                "PROBE beep lasts {:.0} ms",
-                (end.as_secs_f64() - begin.as_secs_f64()) * 1000.0
-            );
-        }
         let in_time = |(begin, drawn): (&Duration, &Duration)| begin.abs_diff(*drawn) <= APART;
         let whole = |(begin, end): (&Duration, &Duration)| {
             end.saturating_sub(*begin).abs_diff(platform::BEEP) <= Duration::from_millis(30)
