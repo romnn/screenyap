@@ -205,6 +205,7 @@ pub(super) fn description(
 ) -> String {
     let video = video.display().to_string().replace('"', r#"\""#);
     let video_encoder = encoder.description();
+    let probe_late = std::env::var("PROBE_LATE").ok().and_then(|ms| ms.parse().ok()).unwrap_or(0_u64) * 1_000_000;
     // The microphone's queues are unbounded, so the microphone never waits on the video encoder,
     // which `mp4mux` interleaves it with: a blocked `pulsesrc` overruns and loses speech.
     // The backlog waits after the AAC encoder, at about 10 KB a second.
@@ -242,7 +243,7 @@ pub(super) fn description(
              ! appsink name=frames max-buffers=1 drop=true sync=false async=false \
          split.src_1 ! {video_encoder} \
              ! video/x-h264,profile=high ! queue name=encoded_video ! mux. \
-         {microphone} ! audioconvert ! audioresample \
+         {microphone} ! identity ts-offset={probe_late} ! audioconvert ! audioresample \
              ! audio/x-raw,rate=48000,channels=1 \
              ! queue name=audio max-size-time=0 max-size-buffers=0 max-size-bytes=0 ! speech. \
          audiotestsrc name=silence is-live=true wave=silence \
@@ -391,6 +392,9 @@ pub(super) fn size_from_negotiated_caps(
         }
         let plan = CropPlan::new(monitor, region, pixels);
         tracing::info!(?pixels, ?plan, "capture negotiated");
+        let shift: i32 = std::env::var("PROBE_SHIFT").ok().and_then(|by| by.parse().ok()).unwrap_or(0);
+        let shift = if plan.left > shift && plan.right > shift { shift } else { 0 };
+        let plan = &CropPlan { left: plan.left + shift, right: plan.right - shift, ..*plan };
         crop.set_property("left", plan.left);
         crop.set_property("right", plan.right);
         crop.set_property("top", plan.top);

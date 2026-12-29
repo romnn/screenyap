@@ -163,6 +163,7 @@ impl Take {
                 }
                 // A picture of a slightly different part of the screen has the ink elsewhere.
                 let (off_x, off_y) = frame.ink_beside(drawn.middle(), moment.bbox);
+                eprintln!("PROBE {} {name} off {off_x:.1} {off_y:.1}", moment.tool);
                 assert!(
                     off_x.abs() <= SHIFT && off_y.abs() <= SHIFT,
                     "the ink is {off_x}, {off_y} pixels off in the {name}: {moment:?}"
@@ -214,6 +215,9 @@ impl Take {
             .iter()
             .map(|drawing| Duration::from_millis(drawing.started_ms))
             .collect();
+        for (beep, drawn) in beeps.iter().zip(&drawn) {
+            eprintln!("PROBE beep {:.0} ms after the drawing began", (beep.as_secs_f64() - drawn.as_secs_f64()) * 1000.0);
+        }
         let together = |(beep, drawn): (&Duration, &Duration)| beep.abs_diff(*drawn) <= APART;
         assert!(
             beeps.len() == drawn.len() && beeps.iter().zip(&drawn).all(together),
