@@ -25,6 +25,8 @@ pub struct Options {
     pub keys: KeyTracker,
     pub transcriber: Transcriber,
     pub output_dir: PathBuf,
+    /// The file all of this comes from.
+    pub config: PathBuf,
     /// Whether a chime marks a recording's start and stop.
     pub sounds: bool,
 }
@@ -124,10 +126,11 @@ pub async fn run(options: Options) -> eyre::Result<()> {
         keys,
         transcriber,
         output_dir,
+        config,
         sounds,
     } = options;
     let _instance = lock_instance()?;
-    let workplace = Arc::new(Workplace::open()?);
+    let workplace = Arc::new(Workplace::open(config)?);
     let (toggle_sender, mut toggles) = mpsc::unbounded_channel();
     let (drawing_sender, drawings) = mpsc::unbounded_channel();
     let (stop_sender, mut stops) = mpsc::unbounded_channel();
@@ -148,6 +151,8 @@ pub async fn run(options: Options) -> eyre::Result<()> {
     let delivery = tokio::spawn(deliver_in_order(
         // Listed here, before a take of this run can start.
         workplace.left_behind()?,
+        Arc::clone(&workplace),
+        quit.clone(),
         queue,
         Arc::clone(&desktop),
         transcriber,
@@ -411,10 +416,10 @@ const TRIES_AGAIN: &str = "screenyap tries again when it starts.";
 /// Finishes the takes that earlier runs left behind, then transcribes and hands over each stopped
 /// recording, in the order they stopped.
 ///
-/// Everything that finishes a take runs here, with what this daemon was started with, so the user
-/// never has to pass any of that on.
 async fn deliver_in_order(
     left_behind: Vec<PathBuf>,
+    workplace: Arc<Workplace>,
+    quit: QuitRequest,
     mut queue: mpsc::UnboundedReceiver<StoppedRecording>,
     desktop: Arc<Desktop>,
     transcriber: Transcriber,
@@ -422,10 +427,14 @@ async fn deliver_in_order(
 ) {
     for take in left_behind {
         // Whoever quits screenyap waits for its own takes only; the rest has its next start.
-        if queue.is_closed() {
+        if quit.is_requested() {
             break;
         }
-        finish_left_behind(&desktop, &take, &transcriber, &output_dir).await;
+        let finished = match workplace.check_config(&take) {
+            Ok(()) => recording::finish(&take, &transcriber, &output_dir).await,
+            Err(err) => Err(err),
+        };
+        report_left_behind(&desktop, &take, finished).await;
     }
     while let Some(stopped) = queue.recv().await {
         let folder = stopped.folder().to_owned();
@@ -443,17 +452,11 @@ async fn deliver_in_order(
     }
 }
 
-/// Finishes a take that an earlier run left behind, and says where it is now, or where it still
-/// is and why.
+/// Says where a take that an earlier run left behind is now, or that it is still in `left` and why.
 ///
 /// The clipboard keeps what it has, since the user did not just make this recording.
-async fn finish_left_behind(
-    desktop: &Desktop,
-    left: &Path,
-    transcriber: &Transcriber,
-    output_dir: &Path,
-) {
-    match recording::finish(left, transcriber, output_dir).await {
+async fn report_left_behind(desktop: &Desktop, left: &Path, finished: eyre::Result<PathBuf>) {
+    match finished {
         Ok(folder) => {
             tracing::info!(folder = %folder.display(), "finished an earlier recording");
             let body = format!("It is in {}.", folder.display());

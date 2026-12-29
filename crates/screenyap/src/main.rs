@@ -106,6 +106,8 @@ fn run(options: Options) -> eyre::Result<()> {
         .config
         .or_else(config::default_path)
         .ok_or_eyre("no configuration directory; pass --config")?;
+    // A take remembers it, and has to find the same one from anywhere.
+    let config_path = std::path::absolute(config_path)?;
     let config = Config::load(&config_path)?;
     let keys = &config.keys;
     tracing::info!(
@@ -135,6 +137,7 @@ fn run(options: Options) -> eyre::Result<()> {
             let transcriber = Transcriber::new(&config.transcription, api_key)?;
             let folder = runtime.block_on(recording::recover(
                 &folder,
+                config_path,
                 &transcriber,
                 &config.output_dir(),
             ))?;
@@ -150,6 +153,7 @@ fn run(options: Options) -> eyre::Result<()> {
         keys: KeyTracker::new(config.bindings()?),
         transcriber: Transcriber::new(&config.transcription, api_key)?,
         output_dir: config.output_dir(),
+        config: config_path,
         sounds: config.sounds(),
     };
     platform::block_on(&runtime, daemon::run(options))

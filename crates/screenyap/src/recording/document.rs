@@ -102,7 +102,8 @@ pub async fn finish(
     workplace::deliver(folder, output_dir).await
 }
 
-/// Finishes the take in `folder` as [`finish`] does, and returns where it is now.
+/// Finishes the take in `folder` as [`finish`] does, with the configuration in the file `config`,
+/// and returns where it is now.
 ///
 /// A folder that is not at the workplace only gets its document, and stays where it is.
 ///
@@ -112,6 +113,7 @@ pub async fn finish(
 /// video cannot be read, or the folder cannot be moved.
 pub async fn recover(
     folder: &Path,
+    config: PathBuf,
     transcriber: &Transcriber,
     output_dir: &Path,
 ) -> eyre::Result<PathBuf> {
@@ -120,7 +122,7 @@ pub async fn recover(
         .canonicalize()
         .wrap_err_with(|| format!("failed to find {}", folder.display()))?;
     if workplace::has(&folder) {
-        let _alone = Workplace::open()?;
+        let _alone = Workplace::open(config)?;
         return finish(&folder, transcriber, output_dir).await;
     }
     let document = folder.join(arec::DOCUMENT_FILE);

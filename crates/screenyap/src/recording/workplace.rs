@@ -2,6 +2,7 @@
 
 use std::fs::{File, TryLockError};
 use std::io::ErrorKind;
+use std::os::unix::fs::{DirBuilderExt as _, symlink};
 use std::path::{Path, PathBuf};
 
 use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
@@ -26,8 +27,10 @@ fn location() -> eyre::Result<PathBuf> {
 
 /// Whether `folder`, a resolved path, is one of the takes at the workplace.
 pub(super) fn has(folder: &Path) -> bool {
-    let workplace = location().and_then(|workplace| Ok(workplace.canonicalize()?));
-    workplace.is_ok_and(|workplace| folder.parent() == Some(&workplace))
+    let Ok(Ok(workplace)) = location().map(|workplace| workplace.canonicalize()) else {
+        return false;
+    };
+    folder.parent() == Some(&workplace)
 }
 
 /// The workplace, held by the only process that works on the takes there: the daemon for as long as
@@ -37,6 +40,8 @@ pub(super) fn has(folder: &Path) -> bool {
 #[derive(Debug)]
 pub struct Workplace {
     dir: PathBuf,
+    /// The configuration file this process was started with.
+    config: PathBuf,
     #[expect(
         dead_code,
         reason = "held only so that the lock lasts as long as the workplace"
@@ -45,17 +50,21 @@ pub struct Workplace {
 }
 
 impl Workplace {
-    /// Opens the workplace for this process alone.
+    /// Opens the workplace for this process alone, which was started with the file `config`.
     ///
     /// # Errors
     ///
     /// Returns an error when another process has it, or it cannot be created or locked.
-    pub fn open() -> eyre::Result<Self> {
-        Self::at(location()?)
+    pub fn open(config: PathBuf) -> eyre::Result<Self> {
+        Self::at(location()?, config)
     }
 
-    fn at(dir: PathBuf) -> eyre::Result<Self> {
-        std::fs::create_dir_all(&dir)
+    fn at(dir: PathBuf, config: PathBuf) -> eyre::Result<Self> {
+        // The user may have chosen a folder for the recordings that only they can read.
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
             .wrap_err_with(|| format!("failed to create {}", dir.display()))?;
         let path = dir.join("lock");
         // Opened for writing, since an NFS mount locks only such a file.
@@ -66,7 +75,7 @@ impl Workplace {
             .open(&path)
             .wrap_err_with(|| format!("failed to open {}", path.display()))?;
         match lock.try_lock() {
-            Ok(()) => Ok(Self { dir, lock }),
+            Ok(()) => Ok(Self { dir, config, lock }),
             Err(TryLockError::WouldBlock) => eyre::bail!(
                 "another screenyap is running, and only one can work on the recordings in {}",
                 dir.display()
@@ -85,13 +94,27 @@ impl Workplace {
         for entry in std::fs::read_dir(&self.dir)? {
             let entry = entry?;
             // Without a video, nothing was recorded yet, or the take is delivered already.
-            let has_video = entry.path().join(arec::VIDEO_FILE).exists();
-            if has_video && entry.file_type()?.is_dir() {
+            // One that cannot be looked into counts, so that the user hears of it.
+            let no_video = matches!(entry.path().join(arec::VIDEO_FILE).try_exists(), Ok(false));
+            if entry.file_type()?.is_dir() && !no_video {
                 takes.push(entry.path());
             }
         }
         takes.sort();
         Ok(takes)
+    }
+
+    /// Fails for a take that was made with another configuration, which may name another folder for
+    /// recordings and another service to transcribe them.
+    pub fn check_config(&self, folder: &Path) -> eyre::Result<()> {
+        let config = std::fs::read_link(config_link(folder))
+            .wrap_err("nothing says which configuration it was made with")?;
+        eyre::ensure!(
+            config == self.config,
+            "it was made with the configuration {}, and waits until screenyap starts with that one",
+            config.display()
+        );
+        Ok(())
     }
 
     /// Creates a new folder for a take, named `name` or with a numbered suffix when one exists, and
@@ -109,7 +132,21 @@ impl Workplace {
             std::fs::create_dir(dir)
                 .wrap_err_with(|| format!("failed to create {}", dir.display()))?;
         }
+        symlink(&self.config, config_link(&folder))
+            .wrap_err_with(|| format!("failed to link {}", self.config.display()))?;
         Ok(folder)
+    }
+}
+
+/// The link beside a take's folder at the workplace to the configuration the take was made with.
+fn config_link(folder: &Path) -> PathBuf {
+    folder.with_extension("config")
+}
+
+/// Removes the link of a take that is gone from the workplace.
+fn remove_config_link(folder: &Path) {
+    if let Err(err) = std::fs::remove_file(config_link(folder)) {
+        tracing::debug!(?err, folder = %folder.display(), "failed to remove a take's link");
     }
 }
 
@@ -120,6 +157,7 @@ pub(super) fn remove_empty(folder: &Path) {
             tracing::debug!(?err, dir = %dir.display(), "failed to remove an empty folder");
         }
     }
+    remove_config_link(folder);
 }
 
 /// Moves a finished take from the workplace to `output_dir`, where it appears in one step, and
@@ -130,14 +168,16 @@ pub(super) fn remove_empty(folder: &Path) {
 /// Returns an error when the take cannot be moved; it is then still whole where it was.
 pub(super) async fn deliver(folder: &Path, output_dir: &Path) -> eyre::Result<PathBuf> {
     let (from, to) = (folder.to_owned(), output_dir.to_owned());
-    tokio::task::spawn_blocking(move || move_into(&from, &to))
-        .await?
-        .wrap_err_with(|| {
-            format!(
-                "the finished recording could not be moved to {}",
-                output_dir.display()
-            )
-        })
+    let moved = tokio::task::spawn_blocking(move || move_into(&from, &to)).await?;
+    if moved.is_ok() {
+        remove_config_link(folder);
+    }
+    moved.wrap_err_with(|| {
+        format!(
+            "the finished recording could not be moved to {}",
+            output_dir.display()
+        )
+    })
 }
 
 fn move_into(folder: &Path, output_dir: &Path) -> eyre::Result<PathBuf> {
@@ -148,17 +188,21 @@ fn move_into(folder: &Path, output_dir: &Path) -> eyre::Result<PathBuf> {
     // The user gets the path that this returns, which has to lead to the folder from anywhere.
     let output_dir = std::path::absolute(output_dir)?;
     create_synced(&output_dir)?;
-    match rename(folder, &output_dir, name) {
+    let moved = match rename(folder, &output_dir, name) {
         Err(err) if err.kind() == ErrorKind::CrossesDevices => {
-            Ok(move_to_other_disk(folder, &output_dir, name)?)
+            move_to_other_disk(folder, &output_dir, name)
         }
-        renamed => Ok(renamed?),
-    }
+        renamed => renamed,
+    };
+    Ok(moved?)
 }
 
 /// Creates the folder `dir` and every missing one above it, and waits until the disk has each.
 fn create_synced(dir: &Path) -> std::io::Result<()> {
-    let Some(above) = dir.parent().filter(|_| !dir.is_dir()) else {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    let Some(above) = dir.parent() else {
         return Ok(());
     };
     create_synced(above)?;
@@ -190,10 +234,13 @@ fn move_to_other_disk(folder: &Path, dir: &Path, name: &str) -> std::io::Result<
         .permissions(folder.metadata()?.permissions())
         .tempdir_in(dir)?;
     copy_into(folder, copy.path())?;
-    // From here on, the cleanup of the hidden name finds nothing there.
     let delivered = rename(copy.path(), dir, name)?;
     output_dir.sync_all()?;
-    if let Err(err) = std::fs::remove_dir_all(folder) {
+    // Its video goes first, since a folder with one is a take that was left behind, and this one
+    // may stay half removed.
+    let removed = std::fs::remove_file(folder.join(arec::VIDEO_FILE))
+        .and_then(|()| std::fs::remove_dir_all(folder));
+    if let Err(err) = removed {
         tracing::warn!(?err, folder = %folder.display(), "failed to remove the original");
     }
     Ok(delivered)
@@ -271,17 +318,36 @@ mod tests {
         let home = tempfile::tempdir()?;
         let dir = home.path().join("takes");
         {
-            let _daemon = Workplace::at(dir.clone())?;
-            assert!(Workplace::at(dir.clone()).is_err());
+            let _daemon = Workplace::at(dir.clone(), "config.toml".into())?;
+            assert!(Workplace::at(dir.clone(), "config.toml".into()).is_err());
         }
-        Workplace::at(dir)?;
+        Workplace::at(dir, "config.toml".into())?;
+        Ok(())
+    }
+
+    /// A take that recorded for one transcriber and one folder never goes to those of another
+    /// configuration by itself.
+    #[test]
+    fn a_take_belongs_to_the_configuration_it_was_made_with() -> eyre::Result<()> {
+        let home = tempfile::tempdir()?;
+        let dir = home.path().join("takes");
+        let take = {
+            let private = Workplace::at(dir.clone(), "/home/me/private.toml".into())?;
+            let take = private.create(NAME)?;
+            std::fs::write(take.join(arec::VIDEO_FILE), "video")?;
+            private.check_config(&take)?;
+            take
+        };
+        let usual = Workplace::at(dir, "/home/me/config.toml".into())?;
+        assert_eq!(usual.left_behind()?, std::slice::from_ref(&take));
+        assert!(usual.check_config(&take).is_err());
         Ok(())
     }
 
     /// A take never replaces what has its name, be it another take, such as from a second computer
     /// that shares the folder, a file or a link that leads nowhere.
     #[test]
-    fn a_delivered_take_never_replaces_anything() -> eyre::Result<()> {
+    fn a_delivered_take_replaces_nothing_it_finds() -> eyre::Result<()> {
         let dir = tempfile::tempdir()?;
         let output_dir = dir.path().join("synced").join("recordings");
         let first = move_into(&take(dir.path(), "first")?, &output_dir)?;
@@ -302,7 +368,7 @@ mod tests {
     /// A take that cannot be moved stays whole, and looking for a free name where there is no
     /// folder ends with an error rather than never.
     #[test]
-    fn a_take_stays_when_the_recordings_folder_is_none() -> eyre::Result<()> {
+    fn a_file_in_place_of_the_output_folder_leaves_the_take_where_it_was() -> eyre::Result<()> {
         let dir = tempfile::tempdir()?;
         let folder = take(dir.path(), "take")?;
         let output_dir = dir.path().join("recordings");
