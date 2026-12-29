@@ -90,7 +90,10 @@ pub(super) fn in_logical(placement: Placement, logical: Rect) -> Placement {
 /// The X screen is the compositor's logical layout scaled by one factor, which is one under X11
 /// and the monitor scale under XWayland with native scaling, so the match is the monitor whose
 /// position and size are `logical` times the same factor.
-pub(super) fn matching_monitor(logical: Rect, monitors: &[Rect]) -> Option<Rect> {
+pub(in crate::platform::linux) fn matching_monitor(
+    logical: Rect,
+    monitors: &[Rect],
+) -> Option<Rect> {
     const TOLERANCE: f64 = 2.0;
     monitors.iter().copied().find(|monitor| {
         let scale = monitor.width / logical.width;

@@ -242,9 +242,9 @@ impl Overlay {
         .await
     }
 
-    /// The place on the desktop of the monitor the user works on, as the compositor sees it; `None`
-    /// when the compositor does not say in time.
-    pub async fn monitor_in_use(&self) -> eyre::Result<Option<Rect>> {
+    /// The monitor the user works on, as the compositor sees it; `None` when it does not say in
+    /// time.
+    pub async fn monitor_in_use(&self) -> eyre::Result<Option<Output>> {
         let found = self.ask(|state, answer| {
             state.find_monitor_in_use(answer);
             Ok(())

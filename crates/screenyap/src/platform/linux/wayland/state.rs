@@ -86,8 +86,8 @@ impl Mode {
 /// there, and then says which monitor the surface is on.
 struct Probe {
     surface: Cover,
-    /// Whoever waits for the monitor's place.
-    answer: oneshot::Sender<Option<Rect>>,
+    /// Whoever waits for the monitor.
+    answer: oneshot::Sender<Option<Output>>,
 }
 
 /// All overlay state, owned by its thread.
@@ -134,30 +134,21 @@ impl State {
         }
     }
 
-    /// Every monitor, told apart by the name the compositor gives it.
+    /// Every monitor of the desktop.
     pub(super) fn monitors(&self) -> Vec<Output> {
         self.outputs
             .outputs()
-            .filter_map(|output| {
-                Some(Output {
-                    place: self.place(&output)?,
-                    id: self.outputs.info(&output)?.name,
-                })
-            })
+            .filter_map(|output| self.monitor(&output))
             .collect()
     }
 
-    /// Finds which monitor is in use, and answers with its place.
-    pub(super) fn find_monitor_in_use(&mut self, answer: oneshot::Sender<Option<Rect>>) {
-        let mut outputs = self.outputs.outputs();
-        let (first, second) = (outputs.next(), outputs.next());
-        if second.is_some() {
+    /// Finds which monitor is in use, and answers with it.
+    pub(super) fn find_monitor_in_use(&mut self, answer: oneshot::Sender<Option<Output>>) {
+        let monitors = self.monitors();
+        if monitors.len() > 1 {
             let surface = Cover::new(&self.shell, None);
             self.probe = Some(Probe { surface, answer });
-        } else if answer
-            .send(first.and_then(|only| self.place(&only)))
-            .is_err()
-        {
+        } else if answer.send(monitors.into_iter().next()).is_err() {
             tracing::debug!("nobody waited for the monitor in use");
         }
     }
@@ -165,6 +156,14 @@ impl State {
     /// Gives up finding the monitor in use.
     pub(super) fn end_probe(&mut self) {
         self.probe = None;
+    }
+
+    /// The monitor `output` shows, told from the others by the name the compositor gives it.
+    fn monitor(&self, output: &WlOutput) -> Option<Output> {
+        Some(Output {
+            place: self.place(output)?,
+            id: self.outputs.info(output)?.name,
+        })
     }
 
     fn place(&self, output: &WlOutput) -> Option<Rect> {
@@ -664,7 +663,7 @@ impl CompositorHandler for State {
         let Some(probe) = self.probe.take_if(|probe| probe.surface.is(surface)) else {
             return;
         };
-        if probe.answer.send(self.place(output)).is_err() {
+        if probe.answer.send(self.monitor(output)).is_err() {
             tracing::debug!("nobody waited for the monitor in use");
         }
     }

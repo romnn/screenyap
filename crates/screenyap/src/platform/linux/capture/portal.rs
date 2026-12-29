@@ -27,8 +27,7 @@ pub(super) struct PortalSession {
 pub(super) struct PortalStream {
     pub(super) session: PortalSession,
     pub(super) node: u32,
-    /// The monitor's area in the compositor's logical coordinates.
-    pub(super) monitor: Rect,
+    pub(super) monitor: Output,
 }
 
 /// A monitor the user shared before, and the token that shares it again without a dialog.
@@ -193,7 +192,7 @@ pub(super) async fn open_portal_stream(
 /// What a started screen cast shares.
 struct Shared {
     node: u32,
-    monitor: Rect,
+    monitor: Output,
     remote: OwnedFd,
 }
 
@@ -243,9 +242,8 @@ async fn share(
     };
     let monitor =
         monitor.ok_or_eyre("the screen cast did not say which part of the desktop it shows")?;
-    let place = monitor.place;
     let mut shared = shared_monitors();
-    remember(&mut shared, monitor, streams.restore_token(), token);
+    remember(&mut shared, monitor.clone(), streams.restore_token(), token);
     // Without it, the next recording of this monitor only shows the portal's dialog again.
     if let Err(err) = save_shared_monitors(&shared) {
         tracing::warn!(?err, "failed to save which monitor was shared");
@@ -256,7 +254,7 @@ async fn share(
         .wrap_err("failed to connect to the screen cast's PipeWire stream")?;
     Ok(Shared {
         node: stream.pipe_wire_node_id(),
-        monitor: place,
+        monitor,
         remote,
     })
 }
@@ -383,6 +381,16 @@ mod tests {
         );
         assert_eq!(tokens(&shared), ["d"]);
         Ok(())
+    }
+
+    /// A monitor that took the wanted one's place meanwhile is not the wanted one.
+    #[test]
+    fn a_monitor_is_told_by_its_identity_before_its_place() {
+        let (laptop, desk) = (monitor(LEFT, Some("laptop")), monitor(LEFT, Some("desk")));
+        assert!(!laptop.is(&desk, true));
+        assert!(laptop.is(&monitor(RIGHT, Some("laptop")), false));
+        let nameless = monitor(LEFT, None);
+        assert!(laptop.is(&nameless, true) && !nameless.is(&desk, false));
     }
 
     /// The portal's name for a stream says more than its place, which Hyprland's portal gets wrong.

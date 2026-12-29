@@ -42,6 +42,7 @@ use crate::platform::placement::{Placement, place_on_monitors};
 use crate::platform::timing::Timing;
 use crate::platform::{CaptureRequest, CaptureSummary, Region};
 use crate::video::{Frame, VideoMapping};
+pub(super) use crop::matching_monitor;
 use pipeline::Progress;
 use portal::PortalSession;
 
@@ -74,7 +75,7 @@ pub enum Screen<'a> {
         monitors: &'a [Output],
         /// The monitor to record, in the same coordinates, or `None` when the desktop does not say
         /// where the pointer is, which records the monitor shared last.
-        wanted: Option<Rect>,
+        wanted: Option<Output>,
         /// Whether whoever draws the take uses the compositor's logical coordinates.
         draws_logical: bool,
         /// The layer shell's overlay, where it draws, which knows the monitors and has a still
@@ -160,7 +161,7 @@ impl Capture {
         request: CaptureRequest,
         x_monitors: Option<&[Rect]>,
         monitors: &[Output],
-        wanted: Option<Rect>,
+        wanted: Option<Output>,
         draws_logical: bool,
         overlay: Option<&wayland::Overlay>,
     ) -> eyre::Result<Self> {
@@ -171,20 +172,18 @@ impl Capture {
             None => Some(shared),
         };
         let known = portal::shared_monitors();
-        let again = match wanted {
-            Some(wanted) => {
-                let is_there = |place| find(place) == Some(wanted);
-                let monitor = monitors.iter().find(|monitor| is_there(monitor.place));
-                let id = monitor.and_then(|monitor| monitor.id.as_deref());
-                portal::shared_before(&known, id, is_there)
-            }
+        let again = match &wanted {
+            Some(wanted) => portal::shared_before(&known, wanted.id.as_deref(), |place| {
+                find(place) == Some(wanted.place)
+            }),
             None => known.first(),
         };
         let mut stream =
             portal::open_portal_stream(again, monitors, overlay, &request.cancellation).await?;
-        let right = match wanted {
-            Some(wanted) => find(stream.monitor) == Some(wanted),
-            None => place(stream.monitor, find(stream.monitor), region).is_ok(),
+        let there = find(stream.monitor.place);
+        let right = match &wanted {
+            Some(wanted) => stream.monitor.is(wanted, there == Some(wanted.place)),
+            None => place(stream.monitor.place, there, region).is_ok(),
         };
         if again.is_some() && !right {
             // The token shared another monitor, as KDE's does once the monitors have swapped
@@ -195,9 +194,9 @@ impl Capture {
                 portal::open_portal_stream(None, monitors, overlay, &request.cancellation).await?;
         }
         // For the whole screen, whichever monitor the user picked is the right one.
-        let placed = place(stream.monitor, find(stream.monitor), region);
-        let Placement { monitor, region } = match placed {
-            Ok(placement) if draws_logical => crop::in_logical(placement, stream.monitor),
+        let shared = stream.monitor.place;
+        let Placement { monitor, region } = match place(shared, find(shared), region) {
+            Ok(placement) if draws_logical => crop::in_logical(placement, shared),
             Ok(placement) => placement,
             Err(err) => {
                 portal::close_portal(stream.session).await;
@@ -217,7 +216,7 @@ impl Capture {
                 return Err(err);
             }
         };
-        capture.overlay_scale = monitor.width / stream.monitor.width;
+        capture.overlay_scale = monitor.width / shared.width;
         capture.portal = Some(stream.session);
         Ok(capture)
     }

@@ -588,15 +588,13 @@ impl Desktop {
         let region = request.region.map(Region::rect);
         let (x_monitors, monitors, wanted) = match (&*self.overlays, self.overlays.drawer()) {
             (Overlays::Layers(overlay), _) => {
-                let in_use = match region {
-                    Some(_) => None,
-                    None => overlay.monitor_in_use().await?,
-                };
-                // Asked last, since the compositor can take a while to say which one is in use.
                 let monitors = overlay.monitors().await?;
                 let wanted = match region {
-                    Some(region) => Some(monitor_of(region, &places(&monitors))?),
-                    None => in_use,
+                    Some(region) => {
+                        let place = monitor_of(region, &places(&monitors))?;
+                        Some(identified(place, &monitors, |there| there == place))
+                    }
+                    None => overlay.monitor_in_use().await?,
                 };
                 (None, monitors, wanted)
             }
@@ -605,8 +603,9 @@ impl Desktop {
             {
                 match extension.desktop().await? {
                     Some(gnome_shell::Desktop { monitors, pointer }) => {
-                        let placed = place_on_monitors(&places(&monitors), pointer, region)?;
-                        (None, monitors, Some(placed.monitor))
+                        let place = place_on_monitors(&places(&monitors), pointer, region)?.monitor;
+                        let wanted = identified(place, &monitors, |there| there == place);
+                        (None, monitors, Some(wanted))
                     }
                     None => (None, Vec::new(), None),
                 }
@@ -622,6 +621,10 @@ impl Desktop {
                     _ => None,
                 };
                 let monitors = desktop.map(|desktop| desktop.monitors).unwrap_or_default();
+                let wanted = wanted.map(|place| {
+                    let on_x = |there| capture::matching_monitor(there, &x_monitors);
+                    identified(place, &monitors, |there| on_x(there) == Some(place))
+                });
                 (Some(x_monitors), monitors, wanted)
             }
         };
@@ -666,6 +669,26 @@ pub struct Output {
     pub place: Rect,
     /// What tells it from the others wherever it is, if the desktop says so.
     pub id: Option<String>,
+}
+
+impl Output {
+    /// Whether this is the same monitor as `other`: their identities say so also when the monitors
+    /// are rearranged meanwhile, and without both, whether they are at the `same_place`.
+    fn is(&self, other: &Self, same_place: bool) -> bool {
+        match (&self.id, &other.id) {
+            (Some(id), Some(other)) => id == other,
+            _ => same_place,
+        }
+    }
+}
+
+/// The monitor at `place`, with the identity of the one of the `monitors` that `is_there`.
+fn identified(place: Rect, monitors: &[Output], is_there: impl Fn(Rect) -> bool) -> Output {
+    let there = monitors.iter().find(|monitor| is_there(monitor.place));
+    Output {
+        place,
+        id: there.and_then(|monitor| monitor.id.clone()),
+    }
 }
 
 /// Where each of the `monitors` is.
