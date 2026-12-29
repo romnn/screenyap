@@ -144,11 +144,16 @@ impl State {
 
     /// Finds which monitor is in use, and answers with it.
     pub(super) fn find_monitor_in_use(&mut self, answer: oneshot::Sender<Option<Output>>) {
-        let monitors = self.monitors();
-        if monitors.len() > 1 {
+        let mut outputs = self.outputs.outputs();
+        let (first, second) = (outputs.next(), outputs.next());
+        // Also one whose place is not known yet, as when it was just plugged in, can be in use.
+        if second.is_some() {
             let surface = Cover::new(&self.shell, None);
             self.probe = Some(Probe { surface, answer });
-        } else if answer.send(monitors.into_iter().next()).is_err() {
+        } else if answer
+            .send(first.and_then(|only| self.monitor(&only)))
+            .is_err()
+        {
             tracing::debug!("nobody waited for the monitor in use");
         }
     }
