@@ -588,10 +588,15 @@ impl Desktop {
         let region = request.region.map(Region::rect);
         let (x_monitors, monitors, wanted) = match (&*self.overlays, self.overlays.drawer()) {
             (Overlays::Layers(overlay), _) => {
+                let in_use = match region {
+                    Some(_) => None,
+                    None => overlay.monitor_in_use().await?,
+                };
+                // Asked last, since the compositor can take a while to say which one is in use.
                 let monitors = overlay.monitors().await?;
                 let wanted = match region {
                     Some(region) => Some(monitor_of(region, &places(&monitors))?),
-                    None => overlay.monitor_in_use().await?,
+                    None => in_use,
                 };
                 (None, monitors, wanted)
             }

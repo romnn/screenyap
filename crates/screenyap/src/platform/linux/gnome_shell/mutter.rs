@@ -50,28 +50,32 @@ pub(super) async fn monitors(connection: &zbus::Connection) -> zbus::Result<Vec<
 /// Tells the monitors apart as GNOME's portal does, by maker, model and serial number, which also
 /// hold on another connector; the connector tells those apart that say nothing or the same.
 fn identify(logical: &[LogicalMonitor]) -> Vec<Identified> {
-    let itself = |(_, vendor, product, serial): &Monitor| format!("{vendor} {product} {serial}");
-    let nameless = [UNKNOWN; 3].join(" ");
-    let all: Vec<String> = logical
+    let all: Vec<&Monitor> = logical
         .iter()
-        .flat_map(|(_, _, _, _, _, monitors, _)| monitors.iter().map(itself))
+        .flat_map(|(_, _, _, _, _, monitors, _)| monitors)
         .collect();
     logical
         .iter()
         .filter_map(|(x, y, _, _, _, monitors, _)| {
             // Nothing says which of the monitors that mirror each other was shared.
-            let [monitor] = monitors.as_slice() else {
+            let [(connector, maker, model, serial)] = monitors.as_slice() else {
                 return None;
             };
-            let (connector, ..) = monitor;
-            let id = itself(monitor);
-            let unique = id != nameless && all.iter().filter(|other| **other == id).count() == 1;
+            let hardware = [maker, model, serial];
+            let alike = all
+                .iter()
+                .filter(|(_, maker, model, serial)| hardware == [maker, model, serial]);
+            let id = if hardware == [UNKNOWN; 3] || alike.count() > 1 {
+                connector.clone()
+            } else {
+                format!("{maker} {model} {serial}")
+            };
             Some(Identified {
                 corner: Point {
                     x: f64::from(*x),
                     y: f64::from(*y),
                 },
-                id: if unique { id } else { connector.clone() },
+                id,
             })
         })
         .collect()
@@ -81,61 +85,41 @@ fn identify(logical: &[LogicalMonitor]) -> Vec<Identified> {
 mod tests {
     use super::*;
 
-    fn at(x: i32, monitors: &[(&str, &str)]) -> LogicalMonitor {
-        let monitors = monitors.iter().map(|(connector, itself)| {
-            let mut parts = itself.split(' ').map(str::to_owned);
-            let mut part = || parts.next().unwrap_or_default();
-            ((*connector).to_owned(), part(), part(), part())
+    const PANEL: [&str; 3] = ["A", "Panel", "1"];
+    const DESK: [&str; 3] = ["B", "Desk 27", "7"];
+
+    /// A part of the desktop at `x`, with the monitors that show it.
+    fn at(x: i32, monitors: &[(&str, [&str; 3])]) -> LogicalMonitor {
+        let monitors = monitors.iter().map(|(connector, hardware)| {
+            let [maker, model, serial] = hardware.map(str::to_owned);
+            ((*connector).to_owned(), maker, model, serial)
         });
         (x, 0, 1.0, 0, false, monitors.collect(), Properties::new())
     }
 
-    fn ids(logical: &[LogicalMonitor]) -> Vec<(f64, String)> {
+    fn ids(logical: &[LogicalMonitor]) -> Vec<String> {
         identify(logical)
             .into_iter()
-            .map(|Identified { corner, id }| (corner.x, id))
+            .map(|monitor| monitor.id)
             .collect()
     }
 
     #[test]
     fn a_monitor_is_the_same_on_another_connector() {
-        let before = ids(&[
-            at(0, &[("eDP-1", "A Panel 1")]),
-            at(1920, &[("DP-1", "B Desk 7")]),
-        ]);
-        let after = ids(&[
-            at(0, &[("DP-5", "B Desk 7")]),
-            at(2560, &[("eDP-1", "A Panel 1")]),
-        ]);
-        assert_eq!(
-            before,
-            [
-                (0.0, "A Panel 1".to_owned()),
-                (1920.0, "B Desk 7".to_owned())
-            ]
-        );
-        assert_eq!(
-            after,
-            [
-                (0.0, "B Desk 7".to_owned()),
-                (2560.0, "A Panel 1".to_owned())
-            ]
-        );
+        let before = [at(0, &[("eDP-1", PANEL)]), at(1920, &[("DP-1", DESK)])];
+        assert_eq!(ids(&before), ["A Panel 1", "B Desk 27 7"]);
+        let after = [at(0, &[("DP-5", DESK)]), at(2560, &[("eDP-1", PANEL)])];
+        assert_eq!(ids(&after), ["B Desk 27 7", "A Panel 1"]);
+        let corners = identify(&after).into_iter().map(|monitor| monitor.corner.x);
+        assert_eq!(corners.collect::<Vec<_>>(), [0.0, 2560.0]);
     }
 
     #[test]
     fn monitors_that_say_the_same_or_nothing_are_told_apart_by_their_connectors() {
-        let same = [
-            at(0, &[("DP-1", "B Desk 0")]),
-            at(1920, &[("DP-2", "B Desk 0")]),
-        ];
-        assert_eq!(
-            ids(&same),
-            [(0.0, "DP-1".to_owned()), (1920.0, "DP-2".to_owned())]
-        );
-        let nothing = [at(0, &[("HDMI-1", "unknown unknown unknown")])];
-        assert_eq!(ids(&nothing), [(0.0, "HDMI-1".to_owned())]);
-        let mirrored = [at(0, &[("eDP-1", "A Panel 1"), ("DP-1", "B Desk 7")])];
-        assert_eq!(ids(&mirrored), []);
+        let same = [at(0, &[("DP-1", DESK)]), at(1920, &[("DP-2", DESK)])];
+        assert_eq!(ids(&same), ["DP-1", "DP-2"]);
+        assert_eq!(ids(&[at(0, &[("HDMI-1", [UNKNOWN; 3])])]), ["HDMI-1"]);
+        let mirrored = [at(0, &[("eDP-1", PANEL), ("DP-1", DESK)])];
+        assert_eq!(ids(&mirrored), Vec::<String>::new());
     }
 }

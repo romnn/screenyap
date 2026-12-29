@@ -12,7 +12,7 @@ use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
 
 use crate::geometry::Rect;
 use crate::platform::Cancellation;
-use crate::platform::linux::Output;
+use crate::platform::linux::{Output, wayland};
 
 /// The portal session and the PipeWire connection it opened, kept until the video is final.
 #[derive(Debug)]
@@ -54,11 +54,10 @@ pub(super) fn shared_monitors() -> Vec<SharedMonitor> {
         .unwrap_or_default()
 }
 
-/// What is known of the monitor that `id` tells from the others, wherever it was when it was
-/// `shared`.
+/// Finds what was `shared` of the monitor `id` before, wherever the monitor was then.
 ///
-/// Where nothing tells the monitors apart, now or then, it is the one that was where the monitor is
-/// now, which `is_there` says.
+/// Without an identity now or then, it is the one that was where the monitor is now, which
+/// `is_there` says.
 pub(super) fn shared_before<'a>(
     shared: &'a [SharedMonitor],
     id: Option<&str>,
@@ -78,8 +77,8 @@ pub(super) fn shared_before<'a>(
 /// again, if the user lets the portal remember it.
 ///
 /// The token `used` for it works only once and is forgotten, and so is what was known of `monitor`.
-/// Where nothing tells the monitors apart, that is every one it overlaps, whose place is from before
-/// the monitors were rearranged.
+/// A known monitor without an identity is forgotten when `monitor` overlaps it, since its place is
+/// then from before the monitors were rearranged.
 fn remember(
     shared: &mut Vec<SharedMonitor>,
     monitor: Output,
@@ -88,9 +87,9 @@ fn remember(
 ) {
     let Output { place, id } = monitor;
     shared.retain(|known| {
-        let another = match (&known.id, &id) {
-            (Some(known), Some(id)) => known != id,
-            _ => known.monitor.intersect(&place).is_none(),
+        let another = match &known.id {
+            Some(_) => known.id != id,
+            None => known.monitor.intersect(&place).is_none(),
         };
         another && Some(known.token.as_str()) != used
     });
@@ -105,23 +104,20 @@ fn remember(
 }
 
 /// Which of the `monitors` a stream shows that the portal calls `name` and says is at `place`.
+///
+/// What the desktop says of the monitor counts, since the portal may round its size differently.
 fn shown(name: Option<&str>, place: Option<Rect>, monitors: &[Output]) -> Option<Output> {
     // Hyprland's portal puts every monitor at the desktop's corner, with its size in the picture's
     // pixels, but also names it.
     let named = monitors
         .iter()
         .find(|monitor| name.is_some() && monitor.id.as_deref() == name);
-    if let Some(named) = named {
-        return Some(named.clone());
-    }
-    let place = place?;
-    // Scaling can round the size differently.
     let corner = |place: Rect| (place.x, place.y);
     let there = monitors
         .iter()
-        .find(|monitor| corner(monitor.place) == corner(place));
-    let id = there.and_then(|monitor| monitor.id.clone());
-    Some(Output { place, id })
+        .find(|monitor| place.map(corner) == Some(corner(monitor.place)));
+    let unknown = place.map(|place| Output { place, id: None });
+    named.or(there).cloned().or(unknown)
 }
 
 fn save_shared_monitors(shared: &[SharedMonitor]) -> eyre::Result<()> {
@@ -152,13 +148,15 @@ fn shared_monitors_path() -> Option<PathBuf> {
 /// Asks the portal to share one monitor: the one shared before that `again` names, without a
 /// dialog if the portal still allows it, or else one the user picks.
 ///
-/// `monitors` are the desktop's, as far as it tells them apart.
+/// `monitors` are the desktop's, as far as it tells them apart, which the layer shell's `overlay`
+/// is asked for again, since the portal's dialog may have been open for long.
 ///
 /// Every failure after the session exists closes it, so no failed start leaves a screen cast
 /// running, and no start that is taken back leaves the portal's dialog open.
 pub(super) async fn open_portal_stream(
     again: Option<&SharedMonitor>,
     monitors: &[Output],
+    overlay: Option<&wayland::Overlay>,
     cancellation: &Cancellation,
 ) -> eyre::Result<PortalStream> {
     let token = again.map(|shared| shared.token.as_str());
@@ -170,7 +168,7 @@ pub(super) async fn open_portal_stream(
         .await
         .wrap_err("failed to open a screen cast session")?;
     let shared = tokio::select! {
-        shared = share(&portal, &session, token, monitors) => shared,
+        shared = share(&portal, &session, token, monitors, overlay) => shared,
         () = cancellation.requested() => Err(eyre::eyre!("the start was taken back")),
     };
     match shared {
@@ -205,6 +203,7 @@ async fn share(
     session: &ashpd::desktop::Session<Screencast>,
     token: Option<&str>,
     monitors: &[Output],
+    overlay: Option<&wayland::Overlay>,
 ) -> eyre::Result<Shared> {
     portal
         .select_sources(
@@ -238,8 +237,12 @@ async fn share(
         width: f64::from(width),
         height: f64::from(height),
     });
-    let monitor = shown(stream.mapping_id(), place, monitors)
-        .ok_or_eyre("the screen cast did not say which part of the desktop it shows")?;
+    let monitor = match overlay {
+        Some(overlay) => shown(stream.mapping_id(), place, &overlay.monitors().await?),
+        None => shown(stream.mapping_id(), place, monitors),
+    };
+    let monitor =
+        monitor.ok_or_eyre("the screen cast did not say which part of the desktop it shows")?;
     let place = monitor.place;
     let mut shared = shared_monitors();
     remember(&mut shared, monitor, streams.restore_token(), token);
@@ -339,6 +342,14 @@ mod tests {
         );
         assert_eq!(tokens(&shared), ["c", "a"]);
         assert_eq!(token_for(&shared, Some("beamer"), LEFT), None);
+
+        // One that the desktop cannot identify now takes no token from those it could.
+        let wide = Rect {
+            width: 3840.0,
+            ..LEFT
+        };
+        remember(&mut shared, monitor(wide, None), Some("d"), Some("c"));
+        assert_eq!(tokens(&shared), ["d", "a"]);
     }
 
     /// A file from a version that saved only places still shares its monitors, which then get
@@ -388,7 +399,11 @@ mod tests {
             shown(Some("DP-2"), Some(corner), &monitors).as_ref(),
             Some(right)
         );
-        assert_eq!(shown(None, Some(LEFT), &monitors).as_ref(), Some(left));
+        let rounded = Rect {
+            width: 1921.0,
+            ..LEFT
+        };
+        assert_eq!(shown(None, Some(rounded), &monitors).as_ref(), Some(left));
         assert_eq!(shown(Some("7"), Some(LEFT), &[]), Some(monitor(LEFT, None)));
         assert_eq!(shown(Some("7"), None, &monitors), None);
     }

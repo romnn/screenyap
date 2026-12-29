@@ -15,10 +15,12 @@ The portals honour a token by the name of the output (Sway, Hyprland), by the ma
   Where two of GNOME's monitors say the same or nothing, their connectors tell them apart.
 - Where nothing tells the monitors apart, and for tokens saved by an older version, the place decides as before.
 - With one monitor, screenyap asks for that one instead of the one shared last, which may be unplugged.
-- As before, a cast that shows another monitor than the one wanted is given back, and the portal asks.
+- As before, a token that shares another monitor than the one wanted is given back, and the portal asks.
+  What it shares then is recorded, since the user can pick another monitor on purpose.
 
 ## Consequences
 
 On Sway, Hyprland and GNOME with the extension the desktop asks once for each monitor, however the monitors are arranged later, as long as it lets the portal remember.
 KDE Plasma asks again for a monitor whose upper left corner has moved, and once for each of two that have swapped places.
 On Sway and Hyprland a monitor on another connector is another monitor, for their portals as for screenyap.
+GNOME's portal shares the first of several monitors that say the same, so it can ask again for the others.

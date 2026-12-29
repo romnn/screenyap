@@ -77,8 +77,8 @@ pub enum Screen<'a> {
         wanted: Option<Rect>,
         /// Whether whoever draws the take uses the compositor's logical coordinates.
         draws_logical: bool,
-        /// The layer shell's overlay, where it draws, which has a still screen change while its
-        /// stream starts.
+        /// The layer shell's overlay, where it draws, which knows the monitors and has a still
+        /// screen change while its stream starts.
         overlay: Option<&'a wayland::Overlay>,
     },
     /// The X server's screen, in which the overlay's coordinates are the screen's pixels.
@@ -180,7 +180,8 @@ impl Capture {
             }
             None => known.first(),
         };
-        let mut stream = portal::open_portal_stream(again, monitors, &request.cancellation).await?;
+        let mut stream =
+            portal::open_portal_stream(again, monitors, overlay, &request.cancellation).await?;
         let right = match wanted {
             Some(wanted) => find(stream.monitor) == Some(wanted),
             None => place(stream.monitor, find(stream.monitor), region).is_ok(),
@@ -190,7 +191,8 @@ impl Capture {
             // places, or the portal no longer honours it and the user picked another one, so the
             // portal asks again.
             portal::close_portal(stream.session).await;
-            stream = portal::open_portal_stream(None, monitors, &request.cancellation).await?;
+            stream =
+                portal::open_portal_stream(None, monitors, overlay, &request.cancellation).await?;
         }
         // For the whole screen, whichever monitor the user picked is the right one.
         let placed = place(stream.monitor, find(stream.monitor), region);
