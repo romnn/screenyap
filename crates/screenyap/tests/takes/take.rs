@@ -199,7 +199,7 @@ impl Take {
             "-map",
             "0:a",
             "-af",
-            "silencedetect=noise=-30dB:duration=0.1,ametadata=print:file=-",
+            "silencedetect=noise=-30dB:duration=0.03,ametadata=print:file=-",
             "-f",
             "null",
             "-",
@@ -216,7 +216,10 @@ impl Take {
             .map(|drawing| Duration::from_millis(drawing.started_ms))
             .collect();
         for (beep, drawn) in beeps.iter().zip(&drawn) {
-            eprintln!("PROBE beep {:.0} ms after the drawing began", (beep.as_secs_f64() - drawn.as_secs_f64()) * 1000.0);
+            eprintln!(
+                "PROBE beep {:.0} ms after the drawing began",
+                (beep.as_secs_f64() - drawn.as_secs_f64()) * 1000.0
+            );
         }
         let together = |(beep, drawn): (&Duration, &Duration)| beep.abs_diff(*drawn) <= APART;
         assert!(

@@ -1,7 +1,8 @@
 //! Still images of drawings: a captured frame that shows each one, saved as a JPEG, and its
 //! region around the drawing, saved as a PNG.
 //!
-//! A drawing's still is the first frame the search sees that shows it.
+//! A drawing's still is the first frame the search sees that shows all of it, or the one that shows
+//! the most soon after the first that shows it at all.
 //! The ink reaches the screen a frame after the overlay draws it and the capture a frame or two
 //! later, and the user may have clicked on to the next page by then, so a frame taken at a fixed
 //! delay can miss it.
@@ -23,6 +24,10 @@ use crate::video::{Frame, PixelRect};
 
 /// How long after a drawing is finished, in the video, a captured frame may still show it first.
 const STILL_WINDOW: Duration = Duration::from_millis(1500);
+
+/// How long after the first frame that shows a drawing, in the video, a later one may show more of
+/// it: the end of its last stroke can reach the capture some frames after the rest.
+const CATCH_UP: Duration = Duration::from_millis(200);
 
 /// The folder inside a recording that holds the still images.
 pub const FRAMES_DIR: &str = "frames";
@@ -64,24 +69,28 @@ fn inside(frame: &Frame, point: Point) -> bool {
 /// Each sample also accepts ink one pixel away, because scaling can shift a thin stroke.
 #[must_use]
 fn shows_ink(frame: &Frame, samples: &[Point], ink: Rgb) -> bool {
-    let visible: Vec<Point> = samples
+    let visible = samples
         .iter()
-        .copied()
-        .filter(|sample| inside(frame, *sample))
-        .collect();
-    if visible.is_empty() {
+        .filter(|sample| inside(frame, **sample))
+        .count();
+    if visible == 0 {
         return false;
     }
-    let inked = visible
-        .iter()
-        .filter(|sample| ink_near(frame, **sample, ink))
-        .count();
+    let inked = visible - without_ink(frame, samples, ink);
     #[expect(
         clippy::cast_precision_loss,
         reason = "sample counts are tiny, far below f64's exact integer range"
     )]
-    let share = inked as f64 / visible.len() as f64;
+    let share = inked as f64 / visible as f64;
     share >= REQUIRED_SHARE
+}
+
+/// How many of the `samples` inside `frame` show no ink.
+fn without_ink(frame: &Frame, samples: &[Point], ink: Rgb) -> usize {
+    samples
+        .iter()
+        .filter(|sample| inside(frame, **sample) && !ink_near(frame, **sample, ink))
+        .count()
 }
 
 fn ink_near(frame: &Frame, sample: Point, ink: Rgb) -> bool {
@@ -258,8 +267,11 @@ fn publish(bytes: &[u8], path: &Path) -> Result<(), StillError> {
 }
 
 /// Watches the frames from when a drawing was `finished` on and returns the first one it sees
-/// that shows its `strokes`, given as points along each in video pixels; the search sees the
-/// newest frame each time it looks, so it can skip some.
+/// that shows its `strokes`, given as points along each in video pixels, with the last one to its
+/// end; the search sees the newest frame each time it looks, so it can skip some.
+///
+/// When no frame shows that end within [`CATCH_UP`] of the first that shows the drawing, as under
+/// the mouse, the first of those that show the most of it is the one.
 ///
 /// The search is bounded in video time, not wall time, so a capture that falls behind still
 /// gets its look at every drawing.
@@ -277,6 +289,9 @@ pub async fn find_frame(
 ) -> Option<Arc<Frame>> {
     let mut capture_finished = false;
     let mut before = None;
+    let mut end = finished + STILL_WINDOW;
+    // The frame that shows the most so far, and how much of the last stroke is missing there.
+    let mut best: Option<(Arc<Frame>, usize)> = None;
     loop {
         let frame = frames.borrow_and_update().clone();
         let (last_cut, cut) = {
@@ -285,14 +300,24 @@ pub async fn find_frame(
             (earlier.last().copied(), later.first().copied())
         };
         if let Some(frame) = frame {
-            if frame.at >= finished + STILL_WINDOW || cut.is_some_and(|cut| frame.at >= cut) {
+            if frame.at >= end || cut.is_some_and(|cut| frame.at >= cut) {
                 break;
             }
             if frame.at < finished {
                 // One from before an earlier cut shows what the screen did before the cut.
                 before = last_cut.is_none_or(|cut| frame.at >= cut).then_some(frame);
             } else if shows_strokes(&frame, &strokes, INK.color) {
-                return Some(frame);
+                let last = strokes.last().map_or(&[][..], Vec::as_slice);
+                let missing = without_ink(&frame, last, INK.color);
+                if missing == 0 {
+                    return Some(frame);
+                }
+                if best.is_none() {
+                    end = end.min(frame.at + CATCH_UP);
+                }
+                if best.as_ref().is_none_or(|(_, least)| missing < *least) {
+                    best = Some((frame, missing));
+                }
             }
         }
         if capture_finished {
@@ -305,7 +330,8 @@ pub async fn find_frame(
             changed = frames.changed() => capture_finished = changed.is_err(),
         }
     }
-    before.filter(|frame| shows_strokes(frame, &strokes, INK.color))
+    best.map(|(frame, _)| frame)
+        .or_else(|| before.filter(|frame| shows_strokes(frame, &strokes, INK.color)))
 }
 
 /// Saves `frame` and its region around the drawing's `bounds`; a crop that cannot be written
@@ -504,6 +530,45 @@ mod tests {
         );
         assert!(frames_dir.join("000000001000-1-crop.png").exists());
         std::fs::remove_dir_all(&frames_dir)?;
+        Ok(())
+    }
+
+    /// The first frame that shows most of a drawing can lack its end, which follows within a few
+    /// frames; one that never shows, as under the mouse, is not waited for.
+    #[tokio::test]
+    async fn a_still_shows_a_drawing_to_its_end() -> eyre::Result<()> {
+        let up_to = |ms: u64, end: usize| {
+            let line = frame_at(Duration::from_millis(ms));
+            let mut pixels = line.pixels.as_ref().as_ref().to_vec();
+            pixels[10 * line.stride + end * 4..11 * line.stride].fill(0xFF);
+            Some(Arc::new(Frame {
+                at: line.at,
+                pixels: Box::new(pixels),
+                ..frame_with_line(64, 32)
+            }))
+        };
+        let taken = async |shown: Vec<Option<Arc<Frame>>>| -> eyre::Result<Duration> {
+            let frames_dir = tempfile::tempdir()?;
+            let frames = watch::Sender::new(None);
+            let cuts = watch::Sender::new(Vec::new());
+            let still = search(&frames, &cuts, frames_dir.path());
+            for frame in shown {
+                frames.send_replace(frame);
+                tokio::task::yield_now().await;
+            }
+            let still = still.await?.ok_or_else(|| eyre::eyre!("no still"))?;
+            Ok(still.at)
+        };
+        let lagging = vec![up_to(1_017, 40), up_to(1_033, 40), up_to(1_050, 64)];
+        assert_eq!(taken(lagging).await?, Duration::from_millis(1_050));
+
+        let hidden = vec![
+            up_to(1_017, 40),
+            up_to(1_033, 52),
+            up_to(1_050, 52),
+            up_to(1_217, 64),
+        ];
+        assert_eq!(taken(hidden).await?, Duration::from_millis(1_033));
         Ok(())
     }
 

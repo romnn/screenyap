@@ -1,6 +1,6 @@
 # 56. The frame a drawing ends on can be its still
 
-**Status:** accepted · **Date:** 2026-12-25 · **Amends:** which frames show a drawing in [ADR 23](0023-a-key-hides-everything-screenyap-draws.md) and [ADR 43](0043-the-pen-strokes-of-one-gesture-are-one-moment.md)
+**Status:** accepted; which later frame it is amended by [ADR 64](0064-a-still-shows-a-drawing-to-its-end.md) · **Date:** 2026-12-25 · **Amends:** which frames show a drawing in [ADR 23](0023-a-key-hides-everything-screenyap-draws.md) and [ADR 43](0043-the-pen-strokes-of-one-gesture-are-one-moment.md)
 
 ## Context
 
