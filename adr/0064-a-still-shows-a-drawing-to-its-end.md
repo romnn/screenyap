@@ -10,8 +10,9 @@ The ink reaches the capture one to three frames after the mouse moved, so that f
 ## Decision
 
 - The still is the first frame after the drawing's end that shows its last stroke to the end.
-- When none does within 200 ms of the first frame that shows the drawing, the first of those that show the most of it is the still.
-  The mouse can cover the end, and later frames may show the next page under the same ink.
+- The mouse often covers that end.
+  When no frame shows it within 100 ms of the first that shows the drawing, the still is the earliest one where the least of the stroke is missing.
+  Nobody turns the page that fast, which later frames could show under the same ink.
 
 ## Consequences
 

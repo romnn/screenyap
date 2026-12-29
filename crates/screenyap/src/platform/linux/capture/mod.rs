@@ -279,6 +279,15 @@ impl Capture {
         let timing = Arc::new(Timing::new());
         let mapping = pipeline::size_from_negotiated_caps(&pipeline, monitor, region)?;
         pipeline::start_tracks_together(&pipeline, &timing)?;
+        if let Some(late) = std::env::var("PROBE_LATE")
+            .ok()
+            .and_then(|ms| ms.parse::<i64>().ok())
+            && let Some(pad) = pipeline
+                .by_name("audio")
+                .and_then(|audio| audio.static_pad("src"))
+        {
+            pad.set_offset(late * 1_000_000);
+        }
         pipeline::report_sources_ending(&pipeline)?;
         let frames = pipeline::forward_frames(&pipeline, &timing)?;
         pipeline::contain_failures(&pipeline)?;

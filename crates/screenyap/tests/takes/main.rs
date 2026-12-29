@@ -129,6 +129,9 @@ mod integration_tests {
         user.wait_for_recording(&mut daemon)?;
 
         user.draw(&mut daemon, &[Key::Ctrl], PEN.map(on_the_monitor))?;
+        let [rectangle, _] = RECTANGLES;
+        let chord = [Key::Shift, Key::Ctrl];
+        user.draw(&mut daemon, &chord, rectangle.map(on_the_monitor))?;
         std::thread::sleep(PAUSE);
 
         user.press_together(&RECORD_WINDOW)?;
@@ -140,6 +143,6 @@ mod integration_tests {
             width: width / 2,
             height: height / 2,
         };
-        take.shows(half, &[Drawn::Pen(PEN)])
+        take.shows(half, &[Drawn::Pen(PEN), Drawn::Rectangle(rectangle)])
     }
 }

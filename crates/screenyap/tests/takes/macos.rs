@@ -1,6 +1,7 @@
 //! The keyboard and the mouse on macOS, and an app to click in.
 
 use std::process::Command;
+use std::time::Duration;
 
 use color_eyre::eyre::{self, OptionExt as _};
 use objc2_core_foundation::CGPoint;
@@ -20,8 +21,16 @@ pub const RELEASED: &str = "released";
 /// Whether a document lists the clicks that reached the apps.
 pub const LISTS_CLICKS: bool = true;
 
-/// Whether the microphone hears [`Desktop::beep`]: nothing plays to the one of GitHub's Macs.
-pub const HEARS_BEEPS: bool = false;
+/// How long the microphone hears a [`beep`]: nothing plays into the one of GitHub's Macs.
+pub const BEEP: Duration = Duration::ZERO;
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the microphone hears it elsewhere"
+)]
+pub fn beep() -> eyre::Result<()> {
+    Ok(())
+}
 
 pub struct Desktop {
     /// The modifiers held down, which every event says.
@@ -39,15 +48,6 @@ impl Desktop {
             at: at(0.0, 0.0),
             pressed: false,
         })
-    }
-
-    #[expect(
-        clippy::unnecessary_wraps,
-        clippy::unused_self,
-        reason = "the microphone hears it elsewhere"
-    )]
-    pub fn beep(&self) -> eyre::Result<()> {
-        Ok(())
     }
 
     /// Waits until the app is in front and has the mouse.

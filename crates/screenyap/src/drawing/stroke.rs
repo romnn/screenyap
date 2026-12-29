@@ -186,7 +186,7 @@ impl Stroke {
             .collect()
     }
 
-    /// Points spread evenly along the ink's length.
+    /// Points spread evenly along the ink's length, from its start to its end.
     fn samples(&self) -> Vec<Point> {
         let segments = self.segments();
         let lengths: Vec<f64> = segments
@@ -206,7 +206,7 @@ impl Stroke {
                 clippy::cast_precision_loss,
                 reason = "the sample index is below SAMPLE_COUNT, exact in f64"
             )]
-            let mut along = total * (index as f64 + 0.5) / SAMPLE_COUNT as f64;
+            let mut along = total * index as f64 / (SAMPLE_COUNT - 1) as f64;
             for (position, (&(start, end), &length)) in segments.iter().zip(&lengths).enumerate() {
                 if along <= length || position + 1 == segments.len() {
                     let t = if length == 0.0 {
@@ -306,7 +306,9 @@ mod tests {
         // Samples lie on the line, from near its start to near its end.
         assert_eq!(drawing.samples.len(), SAMPLE_COUNT);
         assert!(drawing.samples.iter().all(|sample| near(sample.y, 50.0)));
-        assert!(drawing.samples[0].x < 105.0 && drawing.samples[SAMPLE_COUNT - 1].x > 195.0);
+        assert!(
+            near(drawing.samples[0].x, 100.0) && near(drawing.samples[SAMPLE_COUNT - 1].x, 200.0)
+        );
     }
 
     #[test]

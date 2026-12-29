@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs a command in a headless desktop with its portal and a silent microphone, apart from the
+# Runs a command in a headless desktop with its portal and a virtual microphone, apart from the
 # desktop this runs on:
 #   scripts/headless-desktop.sh sway <what Sway's `output` command takes, such as 'scale 1.25'> <command>...
 #   scripts/headless-desktop.sh gnome <command>...
@@ -14,7 +14,7 @@ mkdir "$logs"
 export XDG_RUNTIME_DIR WAYLAND_DISPLAY=wayland-1
 export XDG_CONFIG_HOME=$XDG_RUNTIME_DIR/config XDG_DATA_HOME=$XDG_RUNTIME_DIR/data
 export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
-export PULSE_SERVER=unix:$XDG_RUNTIME_DIR/pulse/native PULSE_SOURCE=microphone
+export PULSE_SERVER=unix:$XDG_RUNTIME_DIR/pulse/native PULSE_SOURCE=microphone.monitor
 
 finish() {
 	status=$?
@@ -113,10 +113,10 @@ pipewire &>"$logs/pipewire" &
 await test -S "$XDG_RUNTIME_DIR/pipewire-0"
 wireplumber &>"$logs/wireplumber" &
 pipewire-pulse &>"$logs/pipewire-pulse" &
-# What is played to it is what the microphone hears: the only source is this sink's monitor.
+# The microphone hears what is played to this sink, such as the tests' beep.
 await pactl load-module module-null-sink sink_name=microphone
-ffmpeg -nostdin -v error -f lavfi -i sine=frequency=1000:duration=0.2 "$logs/tone.wav"
-await pactl upload-sample "$logs/tone.wav" tone
+ffmpeg -nostdin -v error -f lavfi -i sine=frequency=1000:duration=0.2 "$XDG_RUNTIME_DIR/beep.wav"
+await pactl upload-sample "$XDG_RUNTIME_DIR/beep.wav" beep
 
 # The command, such as a build, finds its own files where they always are.
 env -u XDG_CONFIG_HOME -u XDG_DATA_HOME "$@"

@@ -24,8 +24,8 @@ pub const RELEASED: &str = "(left), state: 0 (released)";
 /// Wayland.
 pub const LISTS_CLICKS: bool = false;
 
-/// Whether the microphone hears [`Desktop::beep`].
-pub const HEARS_BEEPS: bool = true;
+/// How long the microphone hears a [`beep`], which `scripts/headless-desktop.sh` makes.
+pub const BEEP: Duration = Duration::from_millis(200);
 
 /// The desktop the tests run in, each with a mouse of its own kind.
 enum Compositor {
@@ -70,13 +70,6 @@ impl Desktop {
             Compositor::Sway(sway) => sway.move_to(at),
             Compositor::Gnome(shell) => shell.move_to(at),
         }
-    }
-
-    /// Makes a short sound that the microphone hears, which has begun when this returns.
-    #[expect(clippy::unused_self, reason = "nobody but a user makes a sound")]
-    pub fn beep(&self) -> eyre::Result<()> {
-        run(Command::new("pactl").args(["play-sample", "tone", "microphone"]))?;
-        Ok(())
     }
 
     pub fn button(&mut self, down: bool) -> eyre::Result<()> {
@@ -130,6 +123,12 @@ impl Desktop {
         }
         Ok(())
     }
+}
+
+/// Makes a short sound that the microphone hears.
+pub fn beep() -> eyre::Result<()> {
+    run(Command::new("pactl").args(["play-sample", "beep", "microphone"]))?;
+    Ok(())
 }
 
 /// `wev`, which without `stdbuf` writes only once its buffer is full.

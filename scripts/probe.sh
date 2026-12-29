@@ -5,9 +5,11 @@ story() {
 	echo "PROBE == $1: $2"
 	env $1 "$T" --test-threads 1 --nocapture "$2" >/tmp/out 2>&1
 	echo "PROBE exit $?"
-	grep -a 'PROBE\|the video beeps at\|the ink is' /tmp/out | cut -c1-300
+	grep -a 'PROBE\|the video beeps from\|the ink is\|no ink\|panicked' /tmp/out | cut -c1-300
 }
 for i in $(seq 8); do story PROBE=none a_screen_recording; story PROBE=none an_area_recording; done
 story PROBE_SHIFT=3 an_area_recording
+story PROBE_SHIFT=-3 an_area_recording
 story PROBE_LATE=250 a_screen_recording
+story PROBE_LATE=-250 a_screen_recording
 exit 0

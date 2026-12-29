@@ -73,7 +73,7 @@ export class Stroke {
         return segments;
     }
 
-    // Points spread evenly along the stroke's length.
+    // Points spread evenly along the stroke's length, from its start to its end.
     samples() {
         const segments = this.segments();
         const lengths = segments.map(([a, b]) => Math.hypot(b[0] - a[0], b[1] - a[1]));
@@ -84,7 +84,7 @@ export class Stroke {
         }
         const samples = [];
         for (let index = 0; index < SAMPLE_COUNT; index++) {
-            let distance = total * (index + 0.5) / SAMPLE_COUNT;
+            let distance = total * index / (SAMPLE_COUNT - 1);
             for (let segment = 0; segment < segments.length; segment++) {
                 if (distance <= lengths[segment] || segment === segments.length - 1) {
                     const [a, b] = segments[segment];
