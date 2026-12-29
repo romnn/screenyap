@@ -27,7 +27,10 @@ fn location() -> eyre::Result<PathBuf> {
 
 /// Whether `folder`, a resolved path, is one of the takes at the workplace.
 pub(super) fn has(folder: &Path) -> bool {
-    let Ok(Ok(workplace)) = location().map(|workplace| workplace.canonicalize()) else {
+    let Ok(workplace) = location() else {
+        return false;
+    };
+    let Ok(workplace) = workplace.canonicalize() else {
         return false;
     };
     folder.parent() == Some(&workplace)
@@ -93,11 +96,15 @@ impl Workplace {
         let mut takes = Vec::new();
         for entry in std::fs::read_dir(&self.dir)? {
             let entry = entry?;
+            // Asked first, since the link to a configuration may lead to a server that is away.
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let folder = entry.path();
             // Without a video, nothing was recorded yet, or the take is delivered already.
             // One that cannot be looked into counts, so that the user hears of it.
-            let no_video = matches!(entry.path().join(arec::VIDEO_FILE).try_exists(), Ok(false));
-            if entry.file_type()?.is_dir() && !no_video {
-                takes.push(entry.path());
+            if !matches!(folder.join(arec::VIDEO_FILE).try_exists(), Ok(false)) {
+                takes.push(folder);
             }
         }
         takes.sort();
@@ -236,8 +243,7 @@ fn move_to_other_disk(folder: &Path, dir: &Path, name: &str) -> std::io::Result<
     copy_into(folder, copy.path())?;
     let delivered = rename(copy.path(), dir, name)?;
     output_dir.sync_all()?;
-    // Its video goes first, since a folder with one is a take that was left behind, and this one
-    // may stay half removed.
+    // The video goes first, so that what an interrupted removal leaves is no take any more.
     let removed = std::fs::remove_file(folder.join(arec::VIDEO_FILE))
         .and_then(|()| std::fs::remove_dir_all(folder));
     if let Err(err) = removed {

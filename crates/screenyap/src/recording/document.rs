@@ -89,13 +89,19 @@ pub(super) async fn publish(
 ///
 /// # Errors
 ///
-/// Returns an error when the video cannot be read or the folder cannot be moved; the take then
-/// stays where it is.
+/// Returns an error when there is no video, it cannot be read, or the folder cannot be moved; the
+/// take then stays where it is.
 pub async fn finish(
     folder: &Path,
     transcriber: &Transcriber,
     output_dir: &Path,
 ) -> eyre::Result<PathBuf> {
+    // A removal that was interrupted after the take was delivered can leave the document alone.
+    let video = folder.join(arec::VIDEO_FILE);
+    let has_video = video
+        .try_exists()
+        .wrap_err_with(|| format!("failed to look for {}", video.display()))?;
+    eyre::ensure!(has_video, "{} is gone", video.display());
     if !folder.join(arec::DOCUMENT_FILE).exists() {
         write_from_video(folder, transcriber).await?;
     }
@@ -321,6 +327,7 @@ fn probe(video: &Path) -> eyre::Result<VideoFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::TranscriptionConfig;
     use crate::transcribe::audio::Speech;
 
     /// A video cut off inside its last fragment, as a crash leaves one, is as long as the
@@ -379,6 +386,19 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(&parent)?;
+        Ok(())
+    }
+
+    /// What an interrupted removal leaves of a delivered take is not delivered as a second one.
+    #[tokio::test]
+    async fn a_document_without_its_video_is_no_take() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (left, output_dir) = (dir.path().join("take"), dir.path().join("recordings"));
+        std::fs::create_dir(&left)?;
+        std::fs::write(left.join(arec::DOCUMENT_FILE), "a document")?;
+        let transcriber = Transcriber::new(&TranscriptionConfig::default(), None)?;
+        assert!(finish(&left, &transcriber, &output_dir).await.is_err());
+        assert!(!output_dir.exists(), "a folder without a video was moved");
         Ok(())
     }
 

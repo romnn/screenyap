@@ -426,7 +426,7 @@ async fn deliver_in_order(
     output_dir: PathBuf,
 ) {
     for take in left_behind {
-        // Whoever quits screenyap waits for its own takes only; the rest has its next start.
+        // Whoever quits screenyap waits for no more of them; the rest has its next start.
         if quit.is_requested() {
             break;
         }
