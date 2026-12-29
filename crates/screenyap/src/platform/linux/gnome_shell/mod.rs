@@ -6,6 +6,7 @@
 //! The extension's own code is in `extension/`.
 
 mod install;
+mod mutter;
 
 use color_eyre::eyre::{self, WrapErr as _};
 use futures_util::StreamExt as _;
@@ -14,6 +15,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::clock::MonotonicTime;
 use crate::drawing::{FinishedDrawing, INK, Shape, Tool};
 use crate::geometry::{Point, Rect};
+use crate::platform::linux::Output;
 use crate::platform::{Region, TakeId, WindowInfo};
 
 /// The oldest version of the extension's interface, `PROTOCOL_VERSION` in
@@ -110,8 +112,15 @@ struct WindowJson {
 
 /// The desktop as the extension reports it, in the compositor's logical coordinates.
 #[derive(serde::Deserialize)]
-pub struct DesktopJson {
-    pub monitors: Vec<Rect>,
+struct DesktopJson {
+    monitors: Vec<Rect>,
+    pointer: Point,
+}
+
+/// GNOME's monitors, and where the pointer is among them, in logical coordinates.
+#[derive(Debug)]
+pub struct Desktop {
+    pub monitors: Vec<Output>,
     pub pointer: Point,
 }
 
@@ -337,12 +346,29 @@ impl Extension {
 
     /// The monitors and the pointer; `None` from an extension older than protocol 6, which does
     /// not say.
-    pub async fn desktop(&self) -> eyre::Result<Option<DesktopJson>> {
-        match self.overlay.desktop().await {
-            Ok(json) => Ok(Some(serde_json::from_str(&json)?)),
-            Err(err) if is_unknown_method(&err) => Ok(None),
-            Err(err) => Err(err.into()),
-        }
+    pub async fn desktop(&self) -> eyre::Result<Option<Desktop>> {
+        let json = match self.overlay.desktop().await {
+            Ok(json) => json,
+            Err(err) if is_unknown_method(&err) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let DesktopJson { monitors, pointer } = serde_json::from_str(&json)?;
+        // Without it, GNOME asks again to share a monitor once the monitors were rearranged.
+        let identified = mutter::monitors(self.overlay.inner().connection())
+            .await
+            .inspect_err(|err| tracing::warn!(?err, "nothing tells the monitors apart"))
+            .unwrap_or_default();
+        let monitors = monitors.into_iter().map(|place| Output {
+            place,
+            id: identified
+                .iter()
+                .find(|monitor| (monitor.corner.x, monitor.corner.y) == (place.x, place.y))
+                .map(|monitor| monitor.id.clone()),
+        });
+        Ok(Some(Desktop {
+            monitors: monitors.collect(),
+            pointer,
+        }))
     }
 }
 

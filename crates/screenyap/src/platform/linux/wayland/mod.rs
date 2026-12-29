@@ -29,6 +29,7 @@ use wl_clipboard_rs::copy::{MimeType, Options, Source};
 
 use crate::drawing::{FinishedDrawing, Tool};
 use crate::geometry::Rect;
+use crate::platform::linux::Output;
 use crate::platform::linux::sketch::{Pill, Sketch};
 use monitor::Shell;
 use state::{Silent, State};
@@ -230,8 +231,8 @@ impl Overlay {
         })
     }
 
-    /// Every monitor's place on the desktop.
-    pub async fn monitors(&self) -> eyre::Result<Vec<Rect>> {
+    /// Every monitor of the desktop.
+    pub async fn monitors(&self) -> eyre::Result<Vec<Output>> {
         self.ask(|state, monitors| {
             if monitors.send(state.monitors()).is_err() {
                 tracing::debug!("nobody waited for the monitors");
@@ -242,7 +243,7 @@ impl Overlay {
     }
 
     /// The place on the desktop of the monitor the user works on, as the compositor sees it; `None`
-    /// when there is only one, or the compositor does not say in time.
+    /// when the compositor does not say in time.
     pub async fn monitor_in_use(&self) -> eyre::Result<Option<Rect>> {
         let found = self.ask(|state, answer| {
             state.find_monitor_in_use(answer);
@@ -257,18 +258,6 @@ impl Overlay {
             Ok(())
         })?;
         Ok(None)
-    }
-
-    /// The place on the desktop of the monitor the compositor calls `name`.
-    pub async fn monitor_named(&self, name: &str) -> eyre::Result<Option<Rect>> {
-        let name = name.to_owned();
-        self.ask(move |state, monitor| {
-            if monitor.send(state.monitor_named(&name)).is_err() {
-                tracing::debug!("nobody waited for the monitor");
-            }
-            Ok(())
-        })
-        .await
     }
 
     fn send(

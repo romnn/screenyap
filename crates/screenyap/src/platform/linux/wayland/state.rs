@@ -29,6 +29,7 @@ use super::Command;
 use super::monitor::{Cover, Monitor, Picture, Shell};
 use crate::drawing::{FinishedDrawing, Tool};
 use crate::geometry::{Point, Rect};
+use crate::platform::linux::Output;
 use crate::platform::linux::clock::monotonic_now;
 use crate::platform::linux::sketch::{MIN_AREA_SIDE, Sketch};
 
@@ -133,31 +134,30 @@ impl State {
         }
     }
 
-    /// Every monitor's place on the desktop.
-    pub(super) fn monitors(&self) -> Vec<Rect> {
+    /// Every monitor, told apart by the name the compositor gives it.
+    pub(super) fn monitors(&self) -> Vec<Output> {
         self.outputs
             .outputs()
-            .filter_map(|output| self.place(&output))
+            .filter_map(|output| {
+                Some(Output {
+                    place: self.place(&output)?,
+                    id: self.outputs.info(&output)?.name,
+                })
+            })
             .collect()
     }
 
-    /// The place on the desktop of the monitor the compositor calls `name`.
-    pub(super) fn monitor_named(&self, name: &str) -> Option<Rect> {
-        self.outputs
-            .outputs()
-            .find(|output| {
-                let info = self.outputs.info(output);
-                info.is_some_and(|info| info.name.as_deref() == Some(name))
-            })
-            .and_then(|output| self.place(&output))
-    }
-
-    /// Finds which of several monitors is in use, and answers with its place.
+    /// Finds which monitor is in use, and answers with its place.
     pub(super) fn find_monitor_in_use(&mut self, answer: oneshot::Sender<Option<Rect>>) {
-        if self.outputs.outputs().count() > 1 {
+        let mut outputs = self.outputs.outputs();
+        let (first, second) = (outputs.next(), outputs.next());
+        if second.is_some() {
             let surface = Cover::new(&self.shell, None);
             self.probe = Some(Probe { surface, answer });
-        } else if answer.send(None).is_err() {
+        } else if answer
+            .send(first.and_then(|only| self.place(&only)))
+            .is_err()
+        {
             tracing::debug!("nobody waited for the monitor in use");
         }
     }

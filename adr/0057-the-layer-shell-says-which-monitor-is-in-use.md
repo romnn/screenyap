@@ -1,6 +1,6 @@
 # 57. The layer shell says which monitor is in use
 
-**Status:** accepted · **Date:** 2026-12-28 · **Amends:** the monitor a recording shows on KDE Plasma, Sway and Hyprland in [ADR 52](0052-a-screen-recording-under-wayland-shows-the-monitor-in-use.md)
+**Status:** accepted; what is asked for with one monitor amended by [ADR 63](0063-a-shared-monitor-is-found-again-wherever-it-is.md) · **Date:** 2026-12-28 · **Amends:** the monitor a recording shows on KDE Plasma, Sway and Hyprland in [ADR 52](0052-a-screen-recording-under-wayland-shows-the-monitor-in-use.md)
 
 ## Context
 

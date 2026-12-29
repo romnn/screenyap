@@ -33,6 +33,7 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use tokio::sync::watch;
 
+use super::Output;
 use super::wayland;
 use super::x11::Clicks;
 use crate::clock::MonotonicTime;
@@ -68,14 +69,16 @@ pub enum Screen<'a> {
         /// draws; the one the portal shares is found among them.
         /// `None` means that everything is in the compositor's logical coordinates, as the portal
         /// is.
-        monitors: Option<&'a [Rect]>,
+        x_monitors: Option<&'a [Rect]>,
+        /// The desktop's monitors, as far as it tells them apart.
+        monitors: &'a [Output],
         /// The monitor to record, in the same coordinates, or `None` when the desktop does not say
         /// where the pointer is, which records the monitor shared last.
         wanted: Option<Rect>,
         /// Whether whoever draws the take uses the compositor's logical coordinates.
         draws_logical: bool,
-        /// The layer shell's overlay, where it draws, which knows the monitors by name and has a
-        /// still screen change while its stream starts.
+        /// The layer shell's overlay, where it draws, which has a still screen change while its
+        /// stream starts.
         overlay: Option<&'a wayland::Overlay>,
     },
     /// The X server's screen, in which the overlay's coordinates are the screen's pixels.
@@ -123,11 +126,22 @@ impl Capture {
     pub async fn start(request: CaptureRequest, screen: Screen<'_>) -> eyre::Result<Self> {
         match screen {
             Screen::Portal {
+                x_monitors,
                 monitors,
                 wanted,
                 draws_logical,
                 overlay,
-            } => Self::start_portal(request, monitors, wanted, draws_logical, overlay).await,
+            } => {
+                Self::start_portal(
+                    request,
+                    x_monitors,
+                    monitors,
+                    wanted,
+                    draws_logical,
+                    overlay,
+                )
+                .await
+            }
             Screen::X11 {
                 monitors,
                 pointer,
@@ -144,34 +158,39 @@ impl Capture {
     /// Asks the portal for a monitor, then starts recording it.
     async fn start_portal(
         request: CaptureRequest,
-        monitors: Option<&[Rect]>,
+        x_monitors: Option<&[Rect]>,
+        monitors: &[Output],
         wanted: Option<Rect>,
         draws_logical: bool,
         overlay: Option<&wayland::Overlay>,
     ) -> eyre::Result<Self> {
         let region = request.region.map(Region::rect);
-        // Which of the `monitors` a monitor in the portal's coordinates is.
-        let find = |shared: Rect| match monitors {
+        // Where a monitor in the portal's coordinates is in those of the request.
+        let find = |shared: Rect| match x_monitors {
             Some(monitors) => crop::matching_monitor(shared, monitors),
             None => Some(shared),
         };
         let known = portal::shared_monitors();
         let again = match wanted {
-            Some(wanted) => known
-                .iter()
-                .find(|known| find(known.monitor) == Some(wanted)),
+            Some(wanted) => {
+                let is_there = |place| find(place) == Some(wanted);
+                let monitor = monitors.iter().find(|monitor| is_there(monitor.place));
+                let id = monitor.and_then(|monitor| monitor.id.as_deref());
+                portal::shared_before(&known, id, is_there)
+            }
             None => known.first(),
         };
-        let mut stream = portal::open_portal_stream(again, overlay, &request.cancellation).await?;
+        let mut stream = portal::open_portal_stream(again, monitors, &request.cancellation).await?;
         let right = match wanted {
             Some(wanted) => find(stream.monitor) == Some(wanted),
             None => place(stream.monitor, find(stream.monitor), region).is_ok(),
         };
         if again.is_some() && !right {
-            // The token shared another monitor, after the monitors were rearranged, or the portal
-            // no longer honours it and the user picked another one, so the portal asks again.
+            // The token shared another monitor, as KDE's does once the monitors have swapped
+            // places, or the portal no longer honours it and the user picked another one, so the
+            // portal asks again.
             portal::close_portal(stream.session).await;
-            stream = portal::open_portal_stream(None, overlay, &request.cancellation).await?;
+            stream = portal::open_portal_stream(None, monitors, &request.cancellation).await?;
         }
         // For the whole screen, whichever monitor the user picked is the right one.
         let placed = place(stream.monitor, find(stream.monitor), region);
