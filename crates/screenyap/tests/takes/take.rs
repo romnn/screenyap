@@ -7,12 +7,18 @@ use std::time::Duration;
 use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
 
 use super::daemon::SPOKEN;
-use super::{Point, Size, at};
+use super::{Point, Size, at, platform};
 
 const VIDEO: &str = "recording.mp4";
 
 /// How long before a drawing begins the video is looked at.
 const BEFORE_MS: u64 = 100;
+
+/// How many pixels off a drawing may be in a picture, where the mouse stops at whole pixels.
+const SHIFT: f64 = 2.0;
+
+/// How far apart the video may have a drawing and the beep that was made with it.
+const APART: Duration = Duration::from_millis(150);
 
 /// A drawing the user made between two points, as fractions of what was recorded.
 pub enum Drawn {
@@ -29,10 +35,15 @@ impl Drawn {
         }
     }
 
+    fn middle(&self) -> Point {
+        let (_, [from, to]) = self.tool();
+        at(f64::midpoint(from.x, to.x), f64::midpoint(from.y, to.y))
+    }
+
     /// Points it goes through, and points beside those that it leaves free.
     fn points(&self) -> (Vec<Point>, Vec<Point>) {
         let (_, [from, to]) = self.tool();
-        let middle = at(f64::midpoint(from.x, to.x), f64::midpoint(from.y, to.y));
+        let middle = self.middle();
         match self {
             Self::Pen(_) => (vec![middle], vec![at(to.x, from.y), at(from.x, to.y)]),
             Self::Rectangle(_) => (
@@ -112,6 +123,9 @@ impl Take {
     /// the pictures show each where and when it was made, over the app.
     pub fn shows(&self, size: Size, drawings: &[Drawn]) -> eyre::Result<()> {
         assert_eq!(self.drawings.len(), drawings.len(), "{:?}", self.drawings);
+        if platform::HEARS_BEEPS {
+            self.beeps_with_each_drawing()?;
+        }
         for (moment, drawn) in self.drawings.iter().zip(drawings) {
             let (tool, [from, to]) = drawn.tool();
             assert_eq!(moment.tool, tool);
@@ -147,6 +161,12 @@ impl Take {
                         "no ink at {point:?} in the {name}: {moment:?}"
                     );
                 }
+                // A picture of a slightly different part of the screen has the ink elsewhere.
+                let (off_x, off_y) = frame.ink_beside(drawn.middle(), moment.bbox);
+                assert!(
+                    off_x.abs() <= SHIFT && off_y.abs() <= SHIFT,
+                    "the ink is {off_x}, {off_y} pixels off in the {name}: {moment:?}"
+                );
                 for point in &free {
                     assert!(
                         !frame.has_ink(*point),
@@ -169,6 +189,36 @@ impl Take {
                 assert!(crop.has_ink(at), "no ink at {at:?} in the crop: {moment:?}");
             }
         }
+        Ok(())
+    }
+
+    /// The video sounds when the user began each drawing, and at no other time.
+    fn beeps_with_each_drawing(&self) -> eyre::Result<()> {
+        let heard = run(ffmpeg().arg("-i").arg(self.folder.join(VIDEO)).args([
+            "-map",
+            "0:a",
+            "-af",
+            "silencedetect=noise=-30dB:duration=0.1,ametadata=print:file=-",
+            "-f",
+            "null",
+            "-",
+        ]))?;
+        let heard = String::from_utf8(heard)?;
+        let beeps = heard
+            .lines()
+            .filter_map(|line| line.strip_prefix("lavfi.silence_end="))
+            .map(|second| Ok(Duration::from_secs_f64(second.parse()?)))
+            .collect::<eyre::Result<Vec<_>>>()?;
+        let drawn: Vec<_> = self
+            .drawings
+            .iter()
+            .map(|drawing| Duration::from_millis(drawing.started_ms))
+            .collect();
+        let together = |(beep, drawn): (&Duration, &Duration)| beep.abs_diff(*drawn) <= APART;
+        assert!(
+            beeps.len() == drawn.len() && beeps.iter().zip(&drawn).all(together),
+            "the video beeps at {beeps:?}, and the drawings began at {drawn:?}"
+        );
         Ok(())
     }
 
@@ -300,11 +350,39 @@ impl Frame {
         })
     }
 
-    /// Whether the ink's saturated red shows at `at`, which the video's compression changes a
-    /// little.
     fn has_ink(&self, at: Point) -> bool {
-        self.around(at, 2)
-            .any(|[red, green, blue]| red > 170 && green < 110 && blue < 140)
+        self.around(at, 2).any(is_ink)
+    }
+
+    /// How many pixels the middle of the ink in and around `bbox` is to the right of and below
+    /// `middle`.
+    fn ink_beside(&self, middle: Point, [left, top, width, height]: [f64; 4]) -> (f64, f64) {
+        /// How far around `bbox` the ink is looked for, which reaches no other drawing.
+        const AROUND: f64 = 0.03;
+        let columns = left - AROUND..left + width + AROUND;
+        let rows = top - AROUND..top + height + AROUND;
+        let (across, down) = (f64::from(self.size.width), f64::from(self.size.height));
+        let (mut first_column, mut last_column) = (f64::MAX, f64::MIN);
+        let (mut first_row, mut last_row) = (f64::MAX, f64::MIN);
+        let (pixels, _) = self.pixels.as_chunks();
+        let places = (0..self.size.height).flat_map(|row| {
+            (0..self.size.width).map(move |column| (f64::from(column) + 0.5, f64::from(row) + 0.5))
+        });
+        for ((column, row), pixel) in places.zip(pixels) {
+            if is_ink(*pixel)
+                && columns.contains(&(column / across))
+                && rows.contains(&(row / down))
+            {
+                first_column = first_column.min(column);
+                last_column = last_column.max(column);
+                first_row = first_row.min(row);
+                last_row = last_row.max(row);
+            }
+        }
+        (
+            f64::midpoint(first_column, last_column) - middle.x * across,
+            f64::midpoint(first_row, last_row) - middle.y * down,
+        )
     }
 
     /// Whether the light and the dark squares of the app's window show at `at`, neither dimmed nor
@@ -337,6 +415,11 @@ impl Frame {
     }
 }
 
+/// Whether a pixel is the ink's saturated red, which the video's compression changes a little.
+fn is_ink([red, green, blue]: [u8; 3]) -> bool {
+    red > 170 && green < 110 && blue < 140
+}
+
 fn ffmpeg() -> Command {
     let mut ffmpeg = Command::new("ffmpeg");
     ffmpeg.args(["-nostdin", "-v", "error"]);
@@ -344,7 +427,7 @@ fn ffmpeg() -> Command {
 }
 
 /// Runs a program that has to succeed without a complaint, and returns what it wrote.
-fn run(command: &mut Command) -> eyre::Result<Vec<u8>> {
+pub fn run(command: &mut Command) -> eyre::Result<Vec<u8>> {
     let output = command
         .output()
         .wrap_err_with(|| format!("failed to run {command:?}"))?;

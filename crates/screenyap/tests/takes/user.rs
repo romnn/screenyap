@@ -100,9 +100,10 @@ impl User {
         self.desktop.wait_for_mouse(Holder::App, &mut daemon.log)
     }
 
-    /// Drags from the first point, where the mouse is, to the second.
+    /// Drags from the first point, where the mouse is, to the second, with a beep at the start.
     pub fn drag(&mut self, [from, to]: [Point; 2]) -> eyre::Result<()> {
         const STEPS: u32 = 20;
+        self.desktop.beep()?;
         self.button(true)?;
         for step in 1..=STEPS {
             let done = f64::from(step) / f64::from(STEPS);

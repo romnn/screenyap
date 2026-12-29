@@ -12,6 +12,7 @@ use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, EventType, InputEvent, KeyCode};
 
 use super::daemon::Log;
+use super::take::run;
 use super::user::{App, Holder, Key};
 use super::{Point, Size};
 
@@ -22,6 +23,9 @@ pub const RELEASED: &str = "(left), state: 0 (released)";
 /// Whether a document lists the clicks that reached the apps, which screenyap cannot tell under
 /// Wayland.
 pub const LISTS_CLICKS: bool = false;
+
+/// Whether the microphone hears [`Desktop::beep`].
+pub const HEARS_BEEPS: bool = true;
 
 /// The desktop the tests run in, each with a mouse of its own kind.
 enum Compositor {
@@ -66,6 +70,13 @@ impl Desktop {
             Compositor::Sway(sway) => sway.move_to(at),
             Compositor::Gnome(shell) => shell.move_to(at),
         }
+    }
+
+    /// Makes a short sound that the microphone hears, which has begun when this returns.
+    #[expect(clippy::unused_self, reason = "nobody but a user makes a sound")]
+    pub fn beep(&self) -> eyre::Result<()> {
+        run(Command::new("pactl").args(["play-sample", "tone", "microphone"]))?;
+        Ok(())
     }
 
     pub fn button(&mut self, down: bool) -> eyre::Result<()> {

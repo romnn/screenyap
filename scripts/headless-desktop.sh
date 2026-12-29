@@ -113,7 +113,10 @@ pipewire &>"$logs/pipewire" &
 await test -S "$XDG_RUNTIME_DIR/pipewire-0"
 wireplumber &>"$logs/wireplumber" &
 pipewire-pulse &>"$logs/pipewire-pulse" &
-await pactl load-module module-null-sink media.class=Audio/Source/Virtual sink_name=microphone
+# What is played to it is what the microphone hears: the only source is this sink's monitor.
+await pactl load-module module-null-sink sink_name=microphone
+ffmpeg -nostdin -v error -f lavfi -i sine=frequency=1000:duration=0.2 "$logs/tone.wav"
+await pactl upload-sample "$logs/tone.wav" tone
 
 # The command, such as a build, finds its own files where they always are.
 env -u XDG_CONFIG_HOME -u XDG_DATA_HOME "$@"
