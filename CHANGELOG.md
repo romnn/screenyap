@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.3.1
+
 - **A power cut loses about the last two seconds of a recording,** instead of up to half a minute or all of a short one.
 - **A recording that a power cut broke off opens once screenyap has finished it.** Players could refuse the whole video when it broke off at an unlucky place.
 - **A recording appears in `output_dir` when it is finished,** instead of growing there. Recording needs room on the disk with your home folder now, and screenyap finishes a take that was left behind when it starts again.
