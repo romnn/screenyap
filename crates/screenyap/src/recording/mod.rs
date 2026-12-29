@@ -43,6 +43,9 @@ const GESTURE_PAUSE: Duration = Duration::from_millis(1500);
 /// megabytes.
 const ROOM_CHECK: Duration = Duration::from_secs(1);
 
+/// How often the disk is made to write out the video, which gets a fragment a second.
+const SYNC: Duration = Duration::from_secs(1);
+
 /// A recording folder's name: the local time its take started, to the second.
 const FOLDER_NAME: &str = "%Y-%m-%d_%H-%M-%S";
 
@@ -253,6 +256,11 @@ impl ActiveRecording {
             chimes.started(capture.mute());
         }
         tracing::info!(folder = %folder.display(), ?kind, "recording started");
+        let cuts = watch::Sender::new(Vec::new());
+        tokio::spawn(keep_on_disk(
+            folder.join(arec::VIDEO_FILE),
+            cuts.subscribe(),
+        ));
         Ok(Some(Self {
             take,
             folder,
@@ -266,7 +274,7 @@ impl ActiveRecording {
             chimes,
             recording_pill,
             hidden: false,
-            cuts: watch::Sender::new(Vec::new()),
+            cuts,
             end: None,
             room_checks: tokio::time::interval(ROOM_CHECK),
             out_of_room: false,
@@ -510,7 +518,7 @@ pub struct SavingRecording {
     /// Where hiding cut the video; no cut comes after the stop.
     ///
     /// It closes once the capture is finished, which ends the still searches still waiting for a
-    /// frame.
+    /// frame, and [`keep_on_disk`].
     cuts: watch::Sender<Vec<Duration>>,
     out_of_room: bool,
 }
@@ -535,7 +543,7 @@ impl SavingRecording {
         let cut_positions = cuts.borrow().clone();
         let stopped = async move {
             let summary = capture.stop().await;
-            // Closing the cuts tells the still searches that the capture is finished.
+            // Closing the cuts tells everyone who waits for it that the capture is finished.
             // ast-grep-ignore: no-explicit-drop
             drop(cuts);
             summary
@@ -692,6 +700,25 @@ impl StoppedRecording {
                 not_moved: Some(err),
             },
         })
+    }
+}
+
+/// Has the disk write out `video` every second while a capture writes it, until the capture is
+/// finished, which closes `cuts`.
+///
+/// Left to itself, a system keeps what was written in memory for about half a minute, and a power
+/// cut loses that much of a take, or all of a short one.
+/// The capture never waits for this: on a busy disk, a sync may take much longer than a second.
+async fn keep_on_disk(video: PathBuf, mut cuts: watch::Receiver<Vec<Duration>>) {
+    let finished = async { while cuts.changed().await.is_ok() {} };
+    tokio::pin!(finished);
+    while tokio::time::timeout(SYNC, &mut finished).await.is_err() {
+        let video = video.clone();
+        let synced =
+            tokio::task::spawn_blocking(move || std::fs::File::open(video)?.sync_all()).await;
+        if let Ok(Err(err)) = synced {
+            tracing::warn!(?err, "the disk could not write out the video");
+        }
     }
 }
 

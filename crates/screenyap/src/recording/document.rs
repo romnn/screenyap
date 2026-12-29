@@ -42,6 +42,8 @@ pub(super) async fn publish(
             // Read first, so that nothing but a video is ever shortened.
             let video = probe(&video_path)?;
             cut_off_broken_index(&video_path)?;
+            // The document says that the take is finished, so the disk has the whole video first.
+            File::open(&video_path)?.sync_all()?;
             eyre::Ok(video)
         }
     })
@@ -225,6 +227,9 @@ fn cut_off_broken_index(video: &Path) -> eyre::Result<()> {
         if next > length {
             if name == *b"moof" {
                 let whole = last_whole_run(&mut file, start, length);
+                if whole == length {
+                    break;
+                }
                 tracing::warn!(video = %video.display(), length, whole, "cutting off a broken index");
                 File::options()
                     .write(true)
