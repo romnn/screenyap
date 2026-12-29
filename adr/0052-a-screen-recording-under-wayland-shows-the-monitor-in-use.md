@@ -1,6 +1,6 @@
 # 52. A screen recording under Wayland shows the monitor in use
 
-**Status:** accepted; the monitor on KDE Plasma, Sway and Hyprland amended by [ADR 57](0057-the-layer-shell-says-which-monitor-is-in-use.md) · **Date:** 2026-12-25 · **Amends:** the monitor a Wayland recording shares in [ADR 12](0012-window-recordings-record-the-focused-window-or-a-dragged-area.md)
+**Status:** accepted; the monitor on KDE Plasma, Sway and Hyprland amended by [ADR 57](0057-the-layer-shell-says-which-monitor-is-in-use.md), and how a token is found by [ADR 63](0063-a-shared-monitor-is-found-again-wherever-it-is.md) · **Date:** 2026-12-25 · **Amends:** the monitor a Wayland recording shares in [ADR 12](0012-window-recordings-record-the-focused-window-or-a-dragged-area.md)
 
 ## Context
 

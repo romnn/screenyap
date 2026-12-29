@@ -586,33 +586,51 @@ impl Desktop {
     /// that is.
     async fn start_portal_capture(&self, request: CaptureRequest) -> eyre::Result<Capture> {
         let region = request.region.map(Region::rect);
-        let (x_monitors, wanted) = match (&*self.overlays, self.overlays.drawer()) {
+        let (x_monitors, monitors, wanted) = match (&*self.overlays, self.overlays.drawer()) {
             (Overlays::Layers(overlay), _) => {
+                let monitors = overlay.monitors().await?;
                 let wanted = match region {
-                    Some(region) => Some(monitor_of(region, &overlay.monitors().await?)?),
+                    Some(region) => {
+                        let place = monitor_of(region, &places(&monitors))?;
+                        Some(identified(place, &monitors, |there| there == place))
+                    }
                     None => overlay.monitor_in_use().await?,
                 };
-                (None, wanted)
+                (None, monitors, wanted)
             }
             (_, Drawer::Extension(extension))
                 if !matches!(request.region, Some(Region::OnX(_))) =>
             {
-                let desktop = extension.desktop().await?;
-                let placed = desktop
-                    .map(|desktop| place_on_monitors(&desktop.monitors, desktop.pointer, region));
-                (None, placed.transpose()?.map(|placed| placed.monitor))
+                match extension.desktop().await? {
+                    Some(gnome_shell::Desktop { monitors, pointer }) => {
+                        let place = place_on_monitors(&places(&monitors), pointer, region)?.monitor;
+                        let wanted = identified(place, &monitors, |there| there == place);
+                        (None, monitors, Some(wanted))
+                    }
+                    None => (None, Vec::new(), None),
+                }
             }
-            (Overlays::X11(x11) | Overlays::XWayland { x11, .. }, _) => {
-                let monitors = x11.monitors().await?;
+            (Overlays::X11(x11) | Overlays::XWayland { x11, .. }, drawer) => {
+                let x_monitors = x11.monitors().await?;
                 // For the whole screen nobody says which monitor is in use.
                 let wanted = region
-                    .map(|region| monitor_of(region, &monitors))
+                    .map(|region| monitor_of(region, &x_monitors))
                     .transpose()?;
-                (Some(monitors), wanted)
+                let desktop = match drawer {
+                    Drawer::Extension(extension) => extension.desktop().await?,
+                    _ => None,
+                };
+                let monitors = desktop.map(|desktop| desktop.monitors).unwrap_or_default();
+                let wanted = wanted.map(|place| {
+                    let on_x = |there| capture::matching_monitor(there, &x_monitors);
+                    identified(place, &monitors, |there| on_x(there) == Some(place))
+                });
+                (Some(x_monitors), monitors, wanted)
             }
         };
         let screen = Screen::Portal {
-            monitors: x_monitors.as_deref(),
+            x_monitors: x_monitors.as_deref(),
+            monitors: &monitors,
             wanted,
             draws_logical: !matches!(self.overlays.drawer(), Drawer::X11(_)),
             overlay: match &*self.overlays {
@@ -642,6 +660,40 @@ impl Desktop {
     ) -> eyre::Result<()> {
         self.notifier.send(summary, body, folder).await
     }
+}
+
+/// A monitor of a Wayland desktop.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Output {
+    /// Where it is, in the compositor's logical coordinates.
+    pub place: Rect,
+    /// What tells it from the others wherever it is, if the desktop says so.
+    pub id: Option<String>,
+}
+
+impl Output {
+    /// Whether this is the same monitor as `other`: their identities say so also when the monitors
+    /// are rearranged meanwhile, and without both, whether they are at the `same_place`.
+    fn is(&self, other: &Self, same_place: bool) -> bool {
+        match (&self.id, &other.id) {
+            (Some(id), Some(other)) => id == other,
+            _ => same_place,
+        }
+    }
+}
+
+/// The monitor at `place`, with the identity of the one of the `monitors` that `is_there`.
+fn identified(place: Rect, monitors: &[Output], is_there: impl Fn(Rect) -> bool) -> Output {
+    let there = monitors.iter().find(|monitor| is_there(monitor.place));
+    Output {
+        place,
+        id: there.and_then(|monitor| monitor.id.clone()),
+    }
+}
+
+/// Where each of the `monitors` is.
+fn places(monitors: &[Output]) -> Vec<Rect> {
+    monitors.iter().map(|monitor| monitor.place).collect()
 }
 
 /// The one of the `monitors` that holds the most of `region`.
