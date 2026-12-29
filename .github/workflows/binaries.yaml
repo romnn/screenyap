@@ -18,6 +18,13 @@ jobs:
         needs: [source]
         runs-on: ${{ matrix.os }}
         timeout-minutes: 45
+        # GitHub runs only five macOS jobs at once for a whole account, so a newer push to `main`
+        # cancels that of the commit before it. A run that is started again cancels none.
+        concurrency:
+            group: >-
+                binary-${{ matrix.os }}-${{ startsWith(matrix.os, 'macos') && github.run_attempt == 1
+                && github.ref || github.run_id }}
+            cancel-in-progress: true
         strategy:
             fail-fast: false
             matrix:
