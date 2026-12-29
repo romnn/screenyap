@@ -225,6 +225,9 @@ fn cut_off_broken_index(video: &Path) -> eyre::Result<()> {
         if next > length {
             if name == *b"moof" {
                 let whole = last_whole_run(&mut file, start, length);
+                if whole == length {
+                    break;
+                }
                 tracing::warn!(video = %video.display(), length, whole, "cutting off a broken index");
                 File::options()
                     .write(true)
