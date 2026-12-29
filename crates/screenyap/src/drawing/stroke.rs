@@ -9,8 +9,9 @@ use crate::clock::MonotonicTime;
 use crate::geometry::{Point, Rect};
 
 /// How many points along a finished drawing are reported, so a captured frame can be checked for
-/// the drawing.
-const SAMPLE_COUNT: usize = 24;
+/// the drawing: also on a stroke across a screen, they are closer together than the mouse is wide,
+/// which often covers its end.
+const SAMPLE_COUNT: usize = 240;
 
 /// How much wider than the ink its dark halo is, in logical pixels.
 pub const HALO: f64 = 3.0;
@@ -186,7 +187,7 @@ impl Stroke {
             .collect()
     }
 
-    /// Points spread evenly along the ink's length, from its start to its end.
+    /// Points spread evenly along the ink's length.
     fn samples(&self) -> Vec<Point> {
         let segments = self.segments();
         let lengths: Vec<f64> = segments
@@ -206,7 +207,7 @@ impl Stroke {
                 clippy::cast_precision_loss,
                 reason = "the sample index is below SAMPLE_COUNT, exact in f64"
             )]
-            let mut along = total * index as f64 / (SAMPLE_COUNT - 1) as f64;
+            let mut along = total * (index as f64 + 0.5) / SAMPLE_COUNT as f64;
             for (position, (&(start, end), &length)) in segments.iter().zip(&lengths).enumerate() {
                 if along <= length || position + 1 == segments.len() {
                     let t = if length == 0.0 {
@@ -306,9 +307,14 @@ mod tests {
         // Samples lie on the line, from near its start to near its end.
         assert_eq!(drawing.samples.len(), SAMPLE_COUNT);
         assert!(drawing.samples.iter().all(|sample| near(sample.y, 50.0)));
-        assert!(
-            near(drawing.samples[0].x, 100.0) && near(drawing.samples[SAMPLE_COUNT - 1].x, 200.0)
-        );
+        assert!(drawing.samples[0].x < 105.0 && drawing.samples[SAMPLE_COUNT - 1].x > 195.0);
+
+        // A missing end shows also on a stroke across a screen, next to the mouse that covers it.
+        let mut stroke = Stroke::new(Shape::Pen, at(0.0, 50.0), time());
+        stroke.extend(&[at(2560.0, 50.0)]);
+        let samples = stroke.finish(time(), 1.0, false).samples;
+        let near_the_end = samples.iter().filter(|sample| sample.x > 2520.0);
+        assert!(near_the_end.count() >= 3);
     }
 
     #[test]

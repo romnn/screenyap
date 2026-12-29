@@ -228,7 +228,14 @@ impl Take {
         };
         // The video begins and ends silent, so each beep is between two silences.
         let begins = times("lavfi.silence_end=")?;
-        let ends: Vec<_> = times("lavfi.silence_start=")?.into_iter().skip(1).collect();
+        let silences = times("lavfi.silence_start=")?;
+        let (first, ends) = silences
+            .split_first()
+            .ok_or_eyre("the video is never silent")?;
+        assert!(
+            *first < Duration::from_millis(30),
+            "the video begins with a sound"
+        );
         let drawn: Vec<_> = self
             .drawings
             .iter()
@@ -241,7 +248,7 @@ impl Take {
         assert!(
             (begins.len(), ends.len()) == (drawn.len(), drawn.len())
                 && begins.iter().zip(&drawn).all(in_time)
-                && begins.iter().zip(&ends).all(whole),
+                && begins.iter().zip(ends).all(whole),
             "the video beeps from {begins:?} to {ends:?}, and the drawings began at {drawn:?}"
         );
         Ok(())

@@ -12,7 +12,8 @@ The ink reaches the capture one to three frames after the mouse moved, so that f
 - The still is the first frame after the drawing's end that shows its last stroke to the end.
 - The mouse often covers that end.
   When no frame shows it within 100 ms of the first that shows the drawing, the still is the earliest one where the least of the stroke is missing.
-  Nobody turns the page that fast, which later frames could show under the same ink.
+  Later frames could show the next page under the same ink.
+- A drawing is looked for at 240 points along each stroke instead of 24, so that also on a long one a missing end is not taken for the part that the mouse covers.
 
 ## Consequences
 

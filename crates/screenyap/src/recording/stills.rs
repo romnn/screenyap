@@ -26,8 +26,8 @@ use crate::video::{Frame, PixelRect};
 const STILL_WINDOW: Duration = Duration::from_millis(1500);
 
 /// How long after the first frame that shows a drawing, in the video, a later one may show more of
-/// it: the end of its last stroke can reach the capture some frames after the rest, but nobody turns
-/// the page that fast.
+/// it: the end of its last stroke can reach the capture some frames after the rest, and the user is
+/// hardly on the next page yet.
 const CATCH_UP: Duration = Duration::from_millis(100);
 
 /// The folder inside a recording that holds the still images.

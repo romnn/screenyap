@@ -8,9 +8,9 @@ import Cairo from 'cairo';
 // The eraser removes a drawing whose stroke passes within this many logical pixels.
 const ERASER_RADIUS = 12;
 
-// How many points along a finished drawing are reported, so screenyap can find the first
-// captured frame that shows it.
-const SAMPLE_COUNT = 24;
+// How many points along a finished drawing are reported, so screenyap can find a captured frame
+// that shows it to its end, as in screenyap's own strokes (`drawing/stroke.rs`).
+const SAMPLE_COUNT = 240;
 
 // A drawing is painted in square tiles of this many logical pixels, on a grid fixed to the
 // stage.
@@ -73,7 +73,7 @@ export class Stroke {
         return segments;
     }
 
-    // Points spread evenly along the stroke's length, from its start to its end.
+    // Points spread evenly along the stroke's length.
     samples() {
         const segments = this.segments();
         const lengths = segments.map(([a, b]) => Math.hypot(b[0] - a[0], b[1] - a[1]));
@@ -84,7 +84,7 @@ export class Stroke {
         }
         const samples = [];
         for (let index = 0; index < SAMPLE_COUNT; index++) {
-            let distance = total * index / (SAMPLE_COUNT - 1);
+            let distance = total * (index + 0.5) / SAMPLE_COUNT;
             for (let segment = 0; segment < segments.length; segment++) {
                 if (distance <= lengths[segment] || segment === segments.length - 1) {
                     const [a, b] = segments[segment];
