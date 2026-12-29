@@ -5,7 +5,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
 /// Tells when screenyap is asked to quit.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct QuitRequest(watch::Receiver<bool>);
 
 impl QuitRequest {
@@ -60,6 +60,11 @@ impl QuitRequest {
             .name("quit signals".to_owned())
             .spawn(move || runtime.block_on(listen))?;
         Ok(Self(requested))
+    }
+
+    /// Whether screenyap was asked to quit.
+    pub fn is_requested(&self) -> bool {
+        *self.0.borrow()
     }
 
     /// Resolves once screenyap is asked to quit, also when it was before this was called.

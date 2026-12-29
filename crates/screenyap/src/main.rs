@@ -73,10 +73,13 @@ enum Command {
         #[arg(long, value_enum)]
         keyboard_access: Option<KeyboardAccess>,
     },
-    /// Finishes the folder of a take that did not finish: transcribes its recording.mp4 and
-    /// writes its recording.arec, which says what was lost, then prints the folder.
+    /// Finishes a take that did not finish, as screenyap does when it starts: transcribes its
+    /// recording.mp4 and writes its recording.arec, which says what was lost, moves the folder to
+    /// where finished recordings go, and prints where it is.
+    ///
+    /// A folder that is there already, such as from an older version, stays where it is.
     Recover {
-        /// The recording folder, such as ~/Videos/screenyap/2026-12-07_18-24-33.
+        /// The take's folder, as the notification about it names it.
         folder: PathBuf,
     },
 }
@@ -103,6 +106,8 @@ fn run(options: Options) -> eyre::Result<()> {
         .config
         .or_else(config::default_path)
         .ok_or_eyre("no configuration directory; pass --config")?;
+    // A take remembers it, and has to find the same one from anywhere.
+    let config_path = std::path::absolute(config_path)?;
     let config = Config::load(&config_path)?;
     let keys = &config.keys;
     tracing::info!(
@@ -130,7 +135,12 @@ fn run(options: Options) -> eyre::Result<()> {
         }
         Some(Command::Recover { folder }) => {
             let transcriber = Transcriber::new(&config.transcription, api_key)?;
-            runtime.block_on(recording::recover(&folder, &transcriber))?;
+            let folder = runtime.block_on(recording::recover(
+                &folder,
+                config_path,
+                &transcriber,
+                &config.output_dir(),
+            ))?;
             // The folder's path on stdout lets scripts pick it up, as the daemon prints it.
             println!("{}", folder.display());
             return Ok(());
@@ -143,6 +153,7 @@ fn run(options: Options) -> eyre::Result<()> {
         keys: KeyTracker::new(config.bindings()?),
         transcriber: Transcriber::new(&config.transcription, api_key)?,
         output_dir: config.output_dir(),
+        config: config_path,
         sounds: config.sounds(),
     };
     platform::block_on(&runtime, daemon::run(options))

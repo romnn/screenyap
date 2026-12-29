@@ -1,6 +1,6 @@
 # 53. A take leaves room on the disk for its document
 
-**Status:** accepted · **Date:** 2026-12-25 · **Amends:** the free space that frames of speech leave in [ADR 35](0035-speech-away-from-drawings-gets-a-frame-of-the-screen.md)
+**Status:** accepted; the disk amended by [ADR 60](0060-a-take-is-made-in-screenyaps-own-folder.md) · **Date:** 2026-12-25 · **Amends:** the free space that frames of speech leave in [ADR 35](0035-speech-away-from-drawings-gets-a-frame-of-the-screen.md)
 
 ## Context
 

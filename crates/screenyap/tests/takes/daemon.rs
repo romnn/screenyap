@@ -2,7 +2,7 @@
 
 use std::io::{BufRead as _, BufReader, Read, Write as _};
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
@@ -75,9 +75,8 @@ pub struct Daemon {
 impl Daemon {
     pub fn start() -> eyre::Result<Self> {
         let home = tempfile::tempdir()?;
-        let config = home.path().join("config.toml");
         std::fs::write(
-            &config,
+            home.path().join("config.toml"),
             formatdoc! {r#"
                 output_dir = "{recordings}"
                 sounds = false
@@ -86,18 +85,7 @@ impl Daemon {
                 endpoint = "http://127.0.0.1:{port}/v1"
             "#, recordings = home.path().join("recordings").display(), port = transcriber()?},
         )?;
-        let mut process = Command::new(env!("CARGO_BIN_EXE_screenyap"))
-            .arg("--config")
-            .arg(config)
-            .env("RUST_LOG", "screenyap=debug")
-            .env("NO_COLOR", "1")
-            // Otherwise a take restores the monitor that an earlier one shared, and the extension
-            // for GNOME is installed for whoever runs the tests.
-            .env("XDG_STATE_HOME", home.path())
-            .env("XDG_DATA_HOME", home.path())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+        let mut process = screenyap(home.path())?;
         let mut daemon = Self {
             log: Log::follow(process.stderr.take())?,
             folders: Log::follow(process.stdout.take())?,
@@ -108,23 +96,24 @@ impl Daemon {
         Ok(daemon)
     }
 
-    /// Kills screenyap in the middle of a take, and returns the take's folder once `screenyap
-    /// recover` has finished it.
-    pub fn killed_and_recovered(&mut self) -> eyre::Result<PathBuf> {
+    /// Kills screenyap in the middle of a take and starts it again, and returns the take's folder
+    /// once the new one has finished it.
+    pub fn killed_and_started_again(&mut self) -> eyre::Result<PathBuf> {
         self.process.kill()?;
         self.process.wait()?;
-        let folder = std::fs::read_dir(self.home.path().join("recordings"))?
-            .next()
-            .ok_or_eyre("the take has no folder")??
-            .path();
-        let recovered = Command::new(env!("CARGO_BIN_EXE_screenyap"))
-            .arg("--config")
-            .arg(self.home.path().join("config.toml"))
-            .arg("recover")
-            .arg(&folder)
-            .status()?;
-        assert!(recovered.success(), "screenyap recover failed: {recovered}");
-        Ok(folder)
+        let recordings = self.home.path().join("recordings");
+        assert!(
+            !recordings.exists(),
+            "the user's folder shows a take that is not finished"
+        );
+        self.process = screenyap(self.home.path())?;
+        self.log = Log::follow(self.process.stderr.take())?;
+        self.folders = Log::follow(self.process.stdout.take())?;
+        self.log.wait_for("finished an earlier recording")?;
+        let mut delivered = std::fs::read_dir(recordings)?;
+        let take = delivered.next().ok_or_eyre("the take has no folder")??;
+        assert!(delivered.next().is_none(), "one take has two folders");
+        Ok(take.path())
     }
 
     /// The folder of the take that was just stopped, once it is finished.
@@ -133,6 +122,22 @@ impl Daemon {
         let folder = self.folders.wait_for(&recordings)?;
         Ok(folder.into())
     }
+}
+
+/// Starts screenyap with the configuration in `home`, where it also keeps its own files, such as
+/// the takes it makes and which monitor was shared.
+fn screenyap(home: &Path) -> std::io::Result<Child> {
+    Command::new(env!("CARGO_BIN_EXE_screenyap"))
+        .arg("--config")
+        .arg(home.join("config.toml"))
+        .env("HOME", home)
+        .env("XDG_STATE_HOME", home)
+        .env("XDG_DATA_HOME", home)
+        .env("RUST_LOG", "screenyap=debug")
+        .env("NO_COLOR", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
 }
 
 impl Drop for Daemon {

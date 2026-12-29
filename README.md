@@ -147,7 +147,10 @@ Each drawing is a moment with its time, its place on the screen, its still and t
 Whatever you said away from every drawing links a frame of the screen from when you began saying it, unless the disk is nearly full.
 Each click is a moment too, marked in the transcript, so the agent knows where to look for what it changed; clicks are logged on macOS and in X11 sessions, not under Wayland.
 
-If a take fails while it stops and its folder has no `recording.arec`, `screenyap recover <FOLDER>` transcribes its video and writes one.
+The folder appears once the recording is finished.
+Until then the take is in `~/.local/state/screenyap/takes` on Linux, or where `XDG_STATE_HOME` says, and in `~/Library/Application Support/screenyap/takes` on macOS.
+If screenyap is killed before that, it finishes the take from its video when it starts again with the same configuration, and says where it is.
+`screenyap recover <FOLDER>` finishes it without starting screenyap.
 
 ## Keys
 
@@ -176,7 +179,9 @@ Every setting is optional.
 `screenyap` reads `~/.config/screenyap/config.toml` on Linux and `~/Library/Application Support/screenyap/config.toml` on macOS, or the file `--config` names:
 
 ```toml
-# Where recording folders go.
+# Where finished recordings go.
+# On another disk than your home folder, they arrive as `.screenyap-*` first, which a program that
+# syncs this folder can leave out.
 # The default is ~/Videos/screenyap on Linux and ~/Movies/screenyap on macOS.
 output_dir = "~/Videos/screenyap"
 
