@@ -38,7 +38,12 @@ pub(super) async fn publish(
     let video_path = folder.join(arec::VIDEO_FILE);
     let video = tokio::task::spawn_blocking({
         let video_path = video_path.clone();
-        move || probe(&video_path)
+        move || {
+            // Read first, so that nothing but a video is ever shortened.
+            let video = probe(&video_path)?;
+            cut_off_broken_index(&video_path)?;
+            eyre::Ok(video)
+        }
     })
     .await??;
     let (transcript, evidence) = tokio::join!(transcriber.transcribe(&video_path), evidence);
@@ -206,6 +211,50 @@ fn write_new(folder: &Path, contents: &str) -> eyre::Result<()> {
     }
 }
 
+/// Shortens a video that breaks off inside the index of its last fragment, as a power cut can leave
+/// it, by the part of that index that is not whole.
+///
+/// ffmpeg can refuse the whole video for that part.
+/// What is whole stays, since on macOS the pictures and the sound come before their index.
+fn cut_off_broken_index(video: &Path) -> eyre::Result<()> {
+    let failed = || format!("failed to read {}", video.display());
+    let mut file = File::open(video).wrap_err_with(failed)?;
+    let length = file.metadata().wrap_err_with(failed)?.len();
+    let mut start = 0;
+    while let Some((name, next)) = part(&mut file, start) {
+        if next > length {
+            if name == *b"moof" {
+                let whole = last_whole_run(&mut file, start, length);
+                tracing::warn!(video = %video.display(), length, whole, "cutting off a broken index");
+                File::options()
+                    .write(true)
+                    .open(video)
+                    .and_then(|file| file.set_len(whole))
+                    .wrap_err_with(|| format!("failed to shorten {}", video.display()))?;
+            }
+            break;
+        }
+        start = next;
+    }
+    Ok(())
+}
+
+/// Where the last table of samples (`trun`) ends that is whole in the index at `start` of a video
+/// of this `length`, or `start` if there is none.
+fn last_whole_run(video: &mut (impl Read + Seek), start: u64, length: u64) -> u64 {
+    /// The length and the name of a part, after which the parts in it follow.
+    const HEADER: u64 = 8;
+    let (mut whole, mut at) = (start, start + HEADER);
+    while let Some((name, next)) = part(video, at) {
+        if name == *b"trun" && next <= length {
+            whole = next;
+        }
+        // The tables are inside the part of their track.
+        at = if name == *b"traf" { at + HEADER } else { next };
+    }
+    whole
+}
+
 /// Where the last whole packet of any track ends.
 fn last_packet_end(format: &mut dyn FormatReader) -> Duration {
     let time_bases: Vec<_> = format
@@ -350,6 +399,46 @@ mod tests {
             length >= Duration::from_secs(2) && length <= Duration::from_secs_f64(31.0 / 12.0),
             "the cut-off video is {length:?} long"
         );
+        Ok(())
+    }
+
+    /// Every length here was tried with ffmpeg: it refuses many of the videos cut off inside an
+    /// index, opens each of what is left of them, and then plays all it did before.
+    #[test]
+    fn a_video_loses_only_what_is_broken_of_its_last_index() -> eyre::Result<()> {
+        let left_of = |name: &str, length: usize| {
+            let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/recording/fixtures");
+            let whole = std::fs::read(fixtures.join(name))?;
+            let cut_off = whole.get(..length).ok_or_eyre("the fixture is short")?;
+            let video = tempfile::NamedTempFile::new()?;
+            std::fs::write(video.path(), cut_off)?;
+            cut_off_broken_index(video.path())?;
+            let left = std::fs::read(video.path())?;
+            assert!(cut_off.starts_with(&left), "what is left was changed");
+            Ok::<_, eyre::Report>(left.len())
+        };
+
+        // On Linux the last index is at 15,461 to 16,505, before its pictures, with one table that
+        // reaches its end.
+        for (length, left) in [(15_465, 15_465), (15_600, 15_461), (16_504, 15_461)] {
+            assert_eq!(left_of("three-seconds.mp4", length)?, left);
+        }
+        // Nothing is wrong with a video that ends elsewhere, also inside its pictures.
+        for length in [15_461, 16_505, 16_600] {
+            assert_eq!(left_of("three-seconds.mp4", length)?, length);
+        }
+        // On macOS it is at 30,106 to 30,666, after its pictures, with tables that end at 30,290,
+        // 30,374, 30,550 and its own end.
+        for (length, left) in [
+            (30_200, 30_106),
+            (30_300, 30_290),
+            (30_390, 30_374),
+            (30_557, 30_550),
+            (30_665, 30_550),
+            (30_666, 30_666),
+        ] {
+            assert_eq!(left_of("killed-on-macos.mp4", length)?, left);
+        }
         Ok(())
     }
 
