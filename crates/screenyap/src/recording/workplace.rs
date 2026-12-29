@@ -2,7 +2,6 @@
 
 use std::fs::{File, TryLockError};
 use std::io::ErrorKind;
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
@@ -58,7 +57,7 @@ impl Workplace {
     fn at(dir: PathBuf) -> eyre::Result<Self> {
         std::fs::create_dir_all(&dir)
             .wrap_err_with(|| format!("failed to create {}", dir.display()))?;
-        let path = dir.with_extension("lock");
+        let path = dir.join("lock");
         // Opened for writing, since an NFS mount locks only such a file.
         let lock = File::options()
             .create(true)
@@ -148,13 +147,24 @@ fn move_into(folder: &Path, output_dir: &Path) -> eyre::Result<PathBuf> {
         .ok_or_eyre("the folder has no name")?;
     // The user gets the path that this returns, which has to lead to the folder from anywhere.
     let output_dir = std::path::absolute(output_dir)?;
-    std::fs::create_dir_all(&output_dir)?;
+    create_synced(&output_dir)?;
     match rename(folder, &output_dir, name) {
         Err(err) if err.kind() == ErrorKind::CrossesDevices => {
             Ok(move_to_other_disk(folder, &output_dir, name)?)
         }
         renamed => Ok(renamed?),
     }
+}
+
+/// Creates the folder `dir` and every missing one above it, and waits until the disk has each.
+fn create_synced(dir: &Path) -> std::io::Result<()> {
+    let Some(above) = dir.parent().filter(|_| !dir.is_dir()) else {
+        return Ok(());
+    };
+    create_synced(above)?;
+    let above = File::open(above)?;
+    std::fs::create_dir(dir)?;
+    above.sync_all()
 }
 
 /// Renames `folder`, which is on the same disk as `dir`, to the first free name for `name` there.
@@ -168,19 +178,21 @@ fn rename(folder: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
 
 /// Moves `folder` into `dir` on another disk, through a copy under a hidden name.
 ///
-/// The original goes last, once that disk has the copy and the way to it.
+/// The original goes last, once that disk has the copy under its final name.
 /// When the system crashes or the disk fails just before, the take is in both places, and the next
 /// attempt delivers it a second time.
 fn move_to_other_disk(folder: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
-    // Readable as any folder the user makes, as the umask allows, not only by the user.
+    // Opened first, so that it is this disk that confirms the final name, also when the disk goes
+    // away meanwhile and leaves an empty folder of the same path.
+    let output_dir = File::open(dir)?;
     let copy = tempfile::Builder::new()
         .prefix(".screenyap-")
-        .permissions(std::fs::Permissions::from_mode(0o777))
+        .permissions(folder.metadata()?.permissions())
         .tempdir_in(dir)?;
     copy_into(folder, copy.path())?;
     // From here on, the cleanup of the hidden name finds nothing there.
     let delivered = rename(copy.path(), dir, name)?;
-    sync_way_to(dir)?;
+    output_dir.sync_all()?;
     if let Err(err) = std::fs::remove_dir_all(folder) {
         tracing::warn!(?err, folder = %folder.display(), "failed to remove the original");
     }
@@ -197,31 +209,14 @@ fn copy_into(from: &Path, to: &Path) -> std::io::Result<()> {
             copy_into(&entry.path(), &copy)?;
         } else {
             // Synced through the handle that wrote it, which hears of every write that failed.
+            let mut original = File::open(entry.path())?;
             let mut written = File::create_new(&copy)?;
-            std::io::copy(&mut File::open(entry.path())?, &mut written)?;
+            written.set_permissions(original.metadata()?.permissions())?;
+            std::io::copy(&mut original, &mut written)?;
             written.sync_all()?;
         }
     }
     File::open(to)?.sync_all()
-}
-
-/// Waits until the disk of `dir` has the folder and every one above it on that disk, any of which
-/// may be new.
-fn sync_way_to(dir: &Path) -> std::io::Result<()> {
-    let dir = dir.canonicalize()?;
-    let disk = dir.metadata()?.dev();
-    for folder in dir.ancestors() {
-        if folder.metadata()?.dev() != disk {
-            break;
-        }
-        match File::open(folder) {
-            Ok(folder) => folder.sync_all()?,
-            // Somebody else made it, long ago: screenyap can open every folder it makes.
-            Err(err) if err.kind() == ErrorKind::PermissionDenied => {}
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(())
 }
 
 /// The first path in the folder `dir` that nothing has, be it a folder, a file or a link that
@@ -247,6 +242,8 @@ fn free_path(dir: &Path, name: &str) -> std::io::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
     use super::*;
 
     const NAME: &str = "2026-12-07_18-24-33";
@@ -317,18 +314,24 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_to_another_disk_is_whole() -> eyre::Result<()> {
+    fn a_take_is_copied_whole() -> eyre::Result<()> {
         let dir = tempfile::tempdir()?;
         let folder = take(dir.path(), "take")?;
         let output_dir = dir.path().join("recordings");
         std::fs::create_dir(&output_dir)?;
+        // Only the user may read the video, and others may see that it is there.
+        let mode = |path: &Path| Ok::<_, eyre::Report>(path.metadata()?.permissions().mode());
+        let private = std::fs::Permissions::from_mode(0o600);
+        std::fs::set_permissions(folder.join("recording.mp4"), private)?;
+        let modes = [mode(&folder)?, mode(&folder.join("recording.mp4"))?];
         let delivered = move_to_other_disk(&folder, &output_dir, NAME)?;
         assert_eq!(delivered, output_dir.join(NAME));
+        assert_eq!(
+            [mode(&delivered)?, mode(&delivered.join("recording.mp4"))?],
+            modes
+        );
         assert!(holds(&delivered, "take")?);
         assert!(!folder.exists(), "the original is still there");
-        // Others may read it wherever they may read a folder the user made.
-        let mode = |path: &Path| Ok::<_, eyre::Report>(path.metadata()?.permissions().mode());
-        assert_eq!(mode(&delivered)?, mode(&output_dir)?);
         Ok(())
     }
 

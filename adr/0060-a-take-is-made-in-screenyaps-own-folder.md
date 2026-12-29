@@ -19,7 +19,7 @@ A command that finishes it has to be given what the daemon knew: its configurati
   It is not a cache, which may be emptied.
 - Once its document is written, the whole folder moves to `output_dir` with a rename, so it appears there in one step.
 - On another disk, it is copied to a hidden name in `output_dir` and then renamed, and the original goes last.
-  Before it goes, each copied file is synced through the handle that wrote it, which hears of every write that failed, and so is `output_dir` with every folder above it on that disk, any of which may be new.
+  Before it goes, each copied file is synced through the handle that wrote it, and each folder in which something changed after that.
 - A name that a folder, a file or a link has in `output_dir` gets a numbered suffix; at most an empty folder is replaced.
 - A take that cannot be finished or moved stays whole where it is.
   The notification names that folder and the reason, and for a take that was just recorded the clipboard gets that folder.
