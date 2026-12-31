@@ -179,20 +179,21 @@ pub(super) const BACKLOG: &str =
     "queue name=backlog max-size-buffers=0 max-size-bytes=536870912 max-size-time=3000000000";
 
 /// The queue the encoded video waits in while the disk keeps a write waiting, named
-/// `encoded_video`: 500 MB, which is many minutes of it.
+/// `encoded_video`: 500 MB, which is many minutes of it, or 300,000 frames, which is 83 minutes.
 ///
 /// A disk that never comes back does not fill the memory: once the queue is full, the encoder
 /// waits, and the backlog drops its oldest frames.
-const VIDEO_FOR_DISK: &str =
-    "queue name=encoded_video max-size-buffers=0 max-size-time=0 max-size-bytes=500000000";
+/// The number counts too, since a frame of a still screen takes far more memory than its few bytes.
+const VIDEO_FOR_DISK: &str = "queue name=encoded_video \
+     max-size-time=0 max-size-bytes=500000000 max-size-buffers=300000";
 
-/// The queue the encoded sound waits in meanwhile, named `encoded_audio`: 50 MB, which is more than
-/// an hour of it.
+/// The queue the encoded sound waits in meanwhile, named `encoded_audio`: 50 MB or 300,000 packets,
+/// which is 106 minutes, and as many of silence.
 ///
 /// Once it is full it drops new sound instead of holding back the microphone, whose uncompressed
-/// sound would wait then.
+/// sound would wait then, and [`end_without_sound`] ends the capture.
 const SOUND_FOR_DISK: &str = "queue name=encoded_audio leaky=upstream \
-     max-size-buffers=0 max-size-time=0 max-size-bytes=50000000";
+     max-size-time=0 max-size-bytes=50000000 max-size-buffers=300000";
 
 /// Makes the backlog drop its oldest frames when full, once its first frame has left it.
 ///
@@ -713,6 +714,20 @@ pub(super) fn contain_failures(pipeline: &gst::Pipeline) -> eyre::Result<()> {
     Ok(())
 }
 
+/// Ends the capture once sound is lost because the disk has taken nothing for too long.
+fn end_without_sound(
+    pipeline: &gst::Pipeline,
+    progress: &watch::Sender<Progress>,
+) -> eyre::Result<()> {
+    let progress = progress.clone();
+    element(pipeline, "encoded_audio")?.connect("overrun", false, move |_| {
+        let reason = "the disk took nothing for so long that no more sound fit in memory";
+        progress.send_if_modified(|now| now.end(Some(reason.to_owned())));
+        None
+    });
+    Ok(())
+}
+
 /// Follows the whole capture on its bus and from the encoder's first frame.
 ///
 /// When a source ends, or one of them or an encoder fails, the capture's owner stops it, which
@@ -725,6 +740,7 @@ pub(super) fn watch_progress(pipeline: &gst::Pipeline) -> eyre::Result<watch::Se
         .bus()
         .ok_or_eyre("the capture pipeline has no bus")?;
     let progress = watch::Sender::new(Progress::Starting);
+    end_without_sound(pipeline, &progress)?;
     static_pad(&element(pipeline, "encoder")?, "src")?.add_probe(gst::PadProbeType::BUFFER, {
         let progress = progress.clone();
         move |_, _| {
@@ -1272,7 +1288,7 @@ mod tests {
     /// frame it made is in the video once the write is over.
     #[test]
     fn a_write_that_hangs_costs_no_pictures() -> eyre::Result<()> {
-        let hang = Hang::start(None)?;
+        let hang = Hang::start()?;
         // Five seconds of them, which is more than the backlog holds.
         hang.wait_until(|hang| {
             let began = hang.began.get();
@@ -1284,27 +1300,36 @@ mod tests {
     }
 
     /// What waits for a disk that hangs for long stays within its limits, and the video goes on
-    /// after it, without the pictures and the sound that found no room.
+    /// after it, without the pictures and the sound that found no room; lost sound ends the take.
     #[test]
     fn what_waits_for_the_disk_is_bounded() -> eyre::Result<()> {
         const VIDEO: u32 = 50_000;
         const SOUND: u32 = 10_000;
-        let hang = Hang::start(Some((VIDEO, SOUND)))?;
-        let backlog = element(&hang.pipeline, "backlog")?;
-        let full = |queue: &gst::Element, level: &str, limit: &str| {
-            queue.property_value(level).get::<u64>().ok() >= queue.property_value(limit).get().ok()
-        };
-        hang.wait_until(|_| full(&backlog, "current-level-time", "max-size-time"));
+        let hang = Hang::start()?;
+        let progress = watch::Sender::new(Progress::Running);
+        end_without_sound(&hang.pipeline, &progress)?;
+        let [video, sound] = ["encoded_video", "encoded_audio"].map(|name| hang.element(name));
+        for (queue, limit) in [(&video, VIDEO), (&sound, SOUND)] {
+            assert!(queue.property::<u32>("max-size-bytes") > limit);
+            assert!(queue.property::<u32>("max-size-buffers") > 0);
+            queue.set_property("max-size-bytes", limit);
+        }
+
+        let backlog = hang.element("backlog");
+        let full: u64 = backlog.property("max-size-time");
+        hang.wait_until(|_| backlog.property::<u64>("current-level-time") >= full);
         let captured = hang.captured.load(Ordering::Relaxed);
         hang.wait_until(|hang| hang.captured.load(Ordering::Relaxed) >= captured + 60);
-        for (queue, limit) in [("encoded_video", VIDEO), ("encoded_audio", SOUND)] {
+        for (queue, limit) in [(&video, VIDEO), (&sound, SOUND)] {
             // It takes what fills it as a whole.
-            let bytes: u32 = element(&hang.pipeline, queue)?.property("current-level-bytes");
-            assert!(
-                (limit..limit * 2).contains(&bytes),
-                "{bytes} bytes wait in {queue}"
-            );
+            let bytes: u32 = queue.property("current-level-bytes");
+            assert!((limit..limit * 2).contains(&bytes), "{bytes} bytes wait");
         }
+        // The microphone goes on, so its uncompressed sound does not wait instead.
+        let heard = count(&static_pad(&hang.element("audio_encoder"), "src")?);
+        hang.wait_until(|_| heard.load(Ordering::Relaxed) >= 20);
+        assert!(matches!(*progress.borrow(), Progress::Ending(Some(_))));
+
         let captured = Arc::clone(&hang.captured);
         let (encoded, written) = hang.end()?;
         assert_eq!(written, encoded);
@@ -1313,7 +1338,7 @@ mod tests {
         Ok(())
     }
 
-    /// A capture whose second fragment hangs on its way to the file until [`Hang::end`].
+    /// A capture whose first write to the file after a second of video hangs until [`Hang::end`].
     struct Hang {
         pipeline: gst::Pipeline,
         folder: tempfile::TempDir,
@@ -1327,16 +1352,10 @@ mod tests {
     }
 
     impl Hang {
-        /// Starts it, with room for `limits` bytes of video and of sound that wait for the file, if
-        /// given.
-        fn start(limits: Option<(u32, u32)>) -> eyre::Result<Self> {
+        fn start() -> eyre::Result<Self> {
             gst::init()?;
             let folder = tempfile::tempdir()?;
             let pipeline = test_capture(&folder.path().join("hang.mp4"), &Arc::new(Timing::new()))?;
-            if let Some((video, sound)) = limits {
-                element(&pipeline, "encoded_video")?.set_property("max-size-bytes", video);
-                element(&pipeline, "encoded_audio")?.set_property("max-size-bytes", sound);
-            }
             let captured = count(&static_pad(&element(&pipeline, "backlog")?, "sink")?);
             let encoded = count(&static_pad(&element(&pipeline, "encoder")?, "src")?);
             let (disk, busy) = std::sync::mpsc::channel::<()>();
@@ -1348,13 +1367,13 @@ mod tests {
                     let (began, encoded) = (Arc::clone(&began), Arc::clone(&encoded));
                     move |_, _| {
                         let encoded = encoded.load(Ordering::Relaxed);
-                        // The header is written before the encoder has put out a second of video.
-                        if encoded > 60 {
-                            began.get_or_init(|| encoded);
-                            // It ends with an error once the disk is no longer busy.
-                            busy.lock().recv().unwrap_err();
+                        if encoded <= 60 {
+                            return gst::PadProbeReturn::Ok;
                         }
-                        gst::PadProbeReturn::Ok
+                        began.set(encoded).unwrap();
+                        // It ends with an error once the disk is no longer busy.
+                        busy.lock().recv().unwrap_err();
+                        gst::PadProbeReturn::Remove
                     }
                 },
             );
@@ -1367,6 +1386,10 @@ mod tests {
                 began,
                 disk,
             })
+        }
+
+        fn element(&self, name: &str) -> gst::Element {
+            element(&self.pipeline, name).unwrap()
         }
 
         fn wait_until(&self, reached: impl Fn(&Self) -> bool) {

@@ -10,10 +10,11 @@ In a virtual machine a write took 11 seconds, and the video had a gap of 4.7 ([#
 
 ## Decision
 
-- Up to 500 MB of encoded video wait for the disk.
+- Up to 500 MB or 300,000 frames of encoded video wait for the disk, whichever comes first.
   When they are full, the encoder waits and frames are dropped as before, so a disk that never comes back does not fill the memory.
-- Up to 50 MB of encoded sound wait too, which had no bound.
-  When they are full, new sound is left out, since holding back the microphone would lose it anyway.
+- Up to 50 MB or 300,000 packets of encoded sound wait too, which had no bound.
+  When they are full, sound is lost, and the take ends as Partial with the reason, as when the microphone fails.
+- The numbers count as well as the bytes, since a frame of a still screen and a packet of silence take far more memory than their few bytes.
 - What waits counts as written when a take looks whether the disk has room.
 
 The queue is before `mp4mux`: one after it would lose whole fragments when `mp4mux` fails.
@@ -21,7 +22,8 @@ The queue is before `mp4mux`: one after it would lose whole fragments when `mp4m
 ## Consequences
 
 Real recordings take about 0.14 MB a second, so 500 MB are about an hour; a screen that changes all the time takes more.
-Together with the uncompressed frames, a recording can hold about 1 GB in memory while the disk hangs.
+The sound lasts for 106 minutes.
+Together with the uncompressed frames, a recording can hold a little more than 1 GB in memory while the disk hangs.
 A stop and a quit wait until the disk has taken it all.
 What waits is lost when screenyap is killed, as the frames were that had been dropped instead.
 On macOS `AVAssetWriter` decides how much it holds.

@@ -246,7 +246,7 @@ impl Capture {
         self.recorder.timing.position_at(at, 0)
     }
 
-    /// How many bytes of the video wait in memory for the disk, which `AVAssetWriter` does not say.
+    /// How many bytes of the video and its sound wait in memory for the disk, which `AVAssetWriter` does not say.
     #[expect(clippy::unused_self, reason = "it is known elsewhere")]
     #[must_use]
     pub fn waits_for_disk(&self) -> u64 {
