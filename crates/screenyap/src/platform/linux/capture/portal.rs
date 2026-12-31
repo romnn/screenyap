@@ -246,8 +246,9 @@ async fn share(
     remember(&mut shared, monitor.clone(), streams.restore_token(), token);
     if streams.restore_token().is_none() {
         tracing::info!(
-            "the desktop remembers no permission for this monitor, so it can ask again before the \
-             next recording; the README says how to change that on Sway"
+            monitor = ?monitor.place,
+            "the desktop gave no lasting permission for this monitor, so it may ask again next \
+             time; the README says how Sway can remember it"
         );
     }
     // Without it, the next recording of this monitor only shows the portal's dialog again.
