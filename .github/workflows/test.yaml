@@ -70,6 +70,11 @@ jobs:
                   cache: true
                   env: false
             - run: mise install task aqua:nextest-rs/nextest/cargo-nextest
+            # What the mirror has newer versions of by now is downloaded again.
+            - uses: actions/cache@v6
+              with:
+                  path: ~/.cache/desktop-packages/*.deb
+                  key: desktop-packages-${{ hashFiles('taskfile.yaml') }}
             - name: Install a virtual desktop
               run: task install:linux-desktop
             - uses: dtolnay/rust-toolchain@stable

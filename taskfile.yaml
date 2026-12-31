@@ -92,8 +92,13 @@ tasks:
     platforms: [linux]
     cmds:
       - sudo apt-get update
+      # CI caches the packages, since Ubuntu's mirror can take most of an hour for them.
+      - mkdir -p ~/.cache/desktop-packages/partial
       - >-
-        sudo apt-get install --yes --no-install-recommends xvfb xauth picom
+        sudo apt-get install --yes --no-install-recommends
+        --option Dir::Cache::archives="$HOME/.cache/desktop-packages"
+        --option APT::Keep-Downloaded-Packages=true
+        xvfb xauth picom
         sway xdg-desktop-portal-wlr gnome-shell xdg-desktop-portal-gnome xwayland
         wev pipewire-pulse wireplumber pulseaudio-utils ffmpeg
       - task: install:arec-validate
