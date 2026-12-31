@@ -22,7 +22,7 @@ The queue is before `mp4mux`: one after it would lose whole fragments when `mp4m
 ## Consequences
 
 Real recordings take about 0.14 MB a second, so 500 MB are about an hour; a screen that changes all the time takes more.
-The sound lasts for 106 minutes.
+The sound lasts for up to 106 minutes.
 Together with the uncompressed frames, a recording can hold a little more than 1 GB in memory while the disk hangs.
 A stop and a quit wait until the disk has taken it all.
 What waits is lost when screenyap is killed, as the frames were that had been dropped instead.
