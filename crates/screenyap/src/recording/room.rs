@@ -14,9 +14,10 @@ const FOR_PICTURES: u64 = 256 * 1024 * 1024;
 /// The files, inodes, a take leaves free.
 const FILES: u64 = 1024;
 
-/// Whether the disk holding `folder` has room for more video.
-pub fn for_video(folder: &Path) -> bool {
-    has(folder, FOR_DOCUMENT + FOR_PICTURES)
+/// Whether the disk holding `folder` has room for more video than the `waiting` bytes that it still
+/// has to take.
+pub fn for_video(folder: &Path, waiting: u64) -> bool {
+    has(folder, FOR_DOCUMENT + FOR_PICTURES + waiting)
 }
 
 /// Whether the disk holding `folder` has room for one more picture.

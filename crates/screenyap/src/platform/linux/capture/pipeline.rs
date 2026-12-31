@@ -178,6 +178,22 @@ impl Encoder {
 pub(super) const BACKLOG: &str =
     "queue name=backlog max-size-buffers=0 max-size-bytes=536870912 max-size-time=3000000000";
 
+/// The queue the encoded video waits in while the disk keeps a write waiting, named
+/// `encoded_video`: 500 MB, which is many minutes of it.
+///
+/// A disk that never comes back does not fill the memory: once the queue is full, the encoder
+/// waits, and the backlog drops its oldest frames.
+const VIDEO_FOR_DISK: &str =
+    "queue name=encoded_video max-size-buffers=0 max-size-time=0 max-size-bytes=500000000";
+
+/// The queue the encoded sound waits in meanwhile, named `encoded_audio`: 50 MB, which is more than
+/// an hour of it.
+///
+/// Once it is full it drops new sound instead of holding back the microphone, whose uncompressed
+/// sound would wait then.
+const SOUND_FOR_DISK: &str = "queue name=encoded_audio leaky=upstream \
+     max-size-buffers=0 max-size-time=0 max-size-bytes=50000000";
+
 /// Makes the backlog drop its oldest frames when full, once its first frame has left it.
 ///
 /// A dropped frame leaves the one before it on screen longer, at the right time, and the newest
@@ -205,9 +221,10 @@ pub(super) fn description(
 ) -> String {
     let video = video.display().to_string().replace('"', r#"\""#);
     let video_encoder = encoder.description();
-    // The microphone's queues are unbounded, so the microphone never waits on the video encoder,
-    // which `mp4mux` interleaves it with: a blocked `pulsesrc` overruns and loses speech.
-    // The backlog waits after the AAC encoder, at about 10 KB a second.
+    // The microphone never waits on the video encoder, which `mp4mux` interleaves it with: a
+    // blocked `pulsesrc` overruns and loses speech.
+    // Its sound waits after the AAC encoder, at about 10 KB a second, so the queues before that
+    // need no bound.
     // The microphone is mixed over a live silent source, so the audio track goes on when the
     // microphone stops delivering without ending, and `mp4mux`, which interleaves the tracks by
     // time, keeps writing the video's fragments instead of waiting for audio that does not come.
@@ -241,7 +258,7 @@ pub(super) fn description(
              ! videoconvert ! video/x-raw,format=BGRx \
              ! appsink name=frames max-buffers=1 drop=true sync=false async=false \
          split.src_1 ! {video_encoder} \
-             ! video/x-h264,profile=high ! queue name=encoded_video ! mux. \
+             ! video/x-h264,profile=high ! {VIDEO_FOR_DISK} ! mux. \
          {microphone} ! audioconvert ! audioresample \
              ! audio/x-raw,rate=48000,channels=1 \
              ! queue name=audio max-size-time=0 max-size-buffers=0 max-size-bytes=0 ! speech. \
@@ -251,7 +268,7 @@ pub(super) fn description(
              ! audio/x-raw,rate=48000,channels=1 \
              ! queue name=mixed max-size-time=0 max-size-buffers=0 max-size-bytes=0 \
              ! avenc_aac name=audio_encoder \
-             ! queue name=encoded_audio max-size-time=0 max-size-buffers=0 max-size-bytes=0 \
+             ! {SOUND_FOR_DISK} \
              ! mux. \
          mp4mux name=mux fragment-duration=1000 \
          ! filesink name=file async=false buffer-mode=unbuffered location=\"{video}\""
@@ -1249,6 +1266,145 @@ mod tests {
             gst::PadProbeReturn::Handled
         });
         Ok(())
+    }
+
+    /// A write to the file that hangs, as on a busy disk, does not hold back the encoder, and every
+    /// frame it made is in the video once the write is over.
+    #[test]
+    fn a_write_that_hangs_costs_no_pictures() -> eyre::Result<()> {
+        let hang = Hang::start(None)?;
+        // Five seconds of them, which is more than the backlog holds.
+        hang.wait_until(|hang| {
+            let began = hang.began.get();
+            began.is_some_and(|began| hang.encoded.load(Ordering::Relaxed) >= began + 300)
+        })?;
+        let (encoded, written) = hang.end()?;
+        assert_eq!(written, encoded);
+        Ok(())
+    }
+
+    /// What waits for a disk that hangs for long stays within its limits, and the video goes on
+    /// after it, without the pictures and the sound that found no room.
+    #[test]
+    fn what_waits_for_the_disk_is_bounded() -> eyre::Result<()> {
+        const VIDEO: u32 = 50_000;
+        const SOUND: u32 = 10_000;
+        let hang = Hang::start(Some((VIDEO, SOUND)))?;
+        let backlog = element(&hang.pipeline, "backlog")?;
+        let full = |queue: &gst::Element, level: &str, limit: &str| {
+            queue.property_value(level).get::<u64>().ok() >= queue.property_value(limit).get().ok()
+        };
+        hang.wait_until(|_| full(&backlog, "current-level-time", "max-size-time"));
+        let captured = hang.captured.load(Ordering::Relaxed);
+        hang.wait_until(|hang| hang.captured.load(Ordering::Relaxed) >= captured + 60);
+        for (queue, limit) in [("encoded_video", VIDEO), ("encoded_audio", SOUND)] {
+            // It takes what fills it as a whole.
+            let bytes: u32 = element(&hang.pipeline, queue)?.property("current-level-bytes");
+            assert!(
+                (limit..limit * 2).contains(&bytes),
+                "{bytes} bytes wait in {queue}"
+            );
+        }
+        let captured = Arc::clone(&hang.captured);
+        let (encoded, written) = hang.end()?;
+        assert_eq!(written, encoded);
+        let captured = captured.load(Ordering::Relaxed);
+        assert!(written < captured, "{written} of {captured} pictures");
+        Ok(())
+    }
+
+    /// A capture whose second fragment hangs on its way to the file until [`Hang::end`].
+    struct Hang {
+        pipeline: gst::Pipeline,
+        folder: tempfile::TempDir,
+        /// How many frames have come from the screen, and how many from the encoder.
+        captured: Arc<AtomicU32>,
+        encoded: Arc<AtomicU32>,
+        /// How many had come from the encoder when the write began to hang.
+        began: Arc<OnceLock<u32>>,
+        /// Lets the write go on when it is dropped.
+        disk: std::sync::mpsc::Sender<()>,
+    }
+
+    impl Hang {
+        /// Starts it, with room for `limits` bytes of video and of sound that wait for the file, if
+        /// given.
+        fn start(limits: Option<(u32, u32)>) -> eyre::Result<Self> {
+            gst::init()?;
+            let folder = tempfile::tempdir()?;
+            let pipeline = test_capture(&folder.path().join("hang.mp4"), &Arc::new(Timing::new()))?;
+            if let Some((video, sound)) = limits {
+                element(&pipeline, "encoded_video")?.set_property("max-size-bytes", video);
+                element(&pipeline, "encoded_audio")?.set_property("max-size-bytes", sound);
+            }
+            let captured = count(&static_pad(&element(&pipeline, "backlog")?, "sink")?);
+            let encoded = count(&static_pad(&element(&pipeline, "encoder")?, "src")?);
+            let (disk, busy) = std::sync::mpsc::channel::<()>();
+            let busy = parking_lot::Mutex::new(busy);
+            let began = Arc::new(OnceLock::new());
+            static_pad(&element(&pipeline, "file")?, "sink")?.add_probe(
+                gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
+                {
+                    let (began, encoded) = (Arc::clone(&began), Arc::clone(&encoded));
+                    move |_, _| {
+                        let encoded = encoded.load(Ordering::Relaxed);
+                        // The header is written before the encoder has put out a second of video.
+                        if encoded > 60 {
+                            began.get_or_init(|| encoded);
+                            // It ends with an error once the disk is no longer busy.
+                            busy.lock().recv().unwrap_err();
+                        }
+                        gst::PadProbeReturn::Ok
+                    }
+                },
+            );
+            pipeline.set_state(gst::State::Playing)?;
+            Ok(Self {
+                pipeline,
+                folder,
+                captured,
+                encoded,
+                began,
+                disk,
+            })
+        }
+
+        fn wait_until(&self, reached: impl Fn(&Self) -> bool) {
+            let asked = std::time::Instant::now();
+            while !reached(self) {
+                assert!(
+                    asked.elapsed() < Duration::from_secs(40),
+                    "the capture stands still"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// Ends the hang and the capture, and returns how many frames the encoder made and how many
+        /// the video has.
+        fn end(self) -> eyre::Result<(u32, u32)> {
+            let Self {
+                pipeline,
+                folder,
+                encoded,
+                disk,
+                ..
+            } = self;
+            // ast-grep-ignore: no-explicit-drop
+            drop(disk);
+            end_streams(&pipeline)?;
+            let ended = pipeline.bus().ok_or_eyre("no bus")?.timed_pop_filtered(
+                gst::ClockTime::from_seconds(30),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            );
+            pipeline.set_state(gst::State::Null)?;
+            assert!(
+                matches!(&ended, Some(ended) if ended.type_() == gst::MessageType::Eos),
+                "{ended:?}"
+            );
+            let written = frames_in(&folder.path().join("hang.mp4"))?;
+            Ok((encoded.load(Ordering::Relaxed), written))
+        }
     }
 
     /// Counts the buffers that pass `pad`.

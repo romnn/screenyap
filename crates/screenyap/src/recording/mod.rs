@@ -451,7 +451,10 @@ impl ActiveRecording {
         while !self.out_of_room {
             tokio::select! {
                 () = self.capture.ended() => return,
-                _ = self.room_checks.tick() => self.out_of_room = !room::for_video(&self.folder),
+                _ = self.room_checks.tick() => {
+                    let waiting = self.capture.waits_for_disk();
+                    self.out_of_room = !room::for_video(&self.folder, waiting);
+                }
             }
         }
     }
