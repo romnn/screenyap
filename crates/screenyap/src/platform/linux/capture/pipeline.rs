@@ -1277,7 +1277,7 @@ mod tests {
         hang.wait_until(|hang| {
             let began = hang.began.get();
             began.is_some_and(|began| hang.encoded.load(Ordering::Relaxed) >= began + 300)
-        })?;
+        });
         let (encoded, written) = hang.end()?;
         assert_eq!(written, encoded);
         Ok(())
