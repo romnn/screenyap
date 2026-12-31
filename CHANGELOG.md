@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **On Linux, a disk that hangs for some seconds no longer costs a recording pictures.** Up to 500 MB of finished video wait for it in memory.
+
 ## v0.3.1
 
 - **A power cut loses about the last two seconds of a recording,** instead of up to half a minute or all of a short one.

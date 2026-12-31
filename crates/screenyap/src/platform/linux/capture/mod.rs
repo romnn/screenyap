@@ -397,6 +397,16 @@ impl Capture {
         }
     }
 
+    /// How many bytes of the video and its sound wait in memory for the disk.
+    #[must_use]
+    pub fn waits_for_disk(&self) -> u64 {
+        ["encoded_video", "encoded_audio"]
+            .iter()
+            .filter_map(|queue| self.pipeline.by_name(queue))
+            .map(|queue| u64::from(queue.property::<u32>("current-level-bytes")))
+            .sum()
+    }
+
     /// Resolves when the capture ends on its own, because a source stopped or failed.
     pub async fn ended(&self) {
         let mut progress = self.progress.clone();

@@ -128,7 +128,7 @@ impl Workplace {
     /// the frames folder inside it.
     pub(super) fn create(&self, name: &str) -> eyre::Result<PathBuf> {
         eyre::ensure!(
-            room::for_video(&self.dir),
+            room::for_video(&self.dir, 0),
             "the disk is nearly full; make room in {}",
             self.dir.display()
         );
