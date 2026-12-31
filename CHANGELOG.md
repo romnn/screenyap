@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **On Linux, a disk that hangs for some seconds no longer costs a recording pictures.** Up to 500 MB of finished video wait for it in memory.
+- **screenyap says when the desktop can ask again before the next recording,** as Sway does with `xdg-desktop-portal-wlr` 0.9, and the README how to change that there.
 
 ## v0.3.1
 

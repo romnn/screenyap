@@ -120,6 +120,12 @@ It runs on:
    Hold <kbd>Ctrl</kbd> and drag to draw where you mean.
    Tap <kbd>Alt</kbd> twice again to stop.
    On Wayland, the first recording of each monitor may ask to share it.
+   Sway asks every time if its portal, `xdg-desktop-portal-wlr`, is 0.9 or newer, until you let it remember and log in again:
+
+    ```bash
+    mkdir -p ~/.config/environment.d
+    echo XDPW_PERSIST_MODE=permanent > ~/.config/environment.d/xdg-desktop-portal-wlr.conf
+    ```
 
 4. The folder's path is on your clipboard:
 
