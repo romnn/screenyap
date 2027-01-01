@@ -244,6 +244,13 @@ async fn share(
         monitor.ok_or_eyre("the screen cast did not say which part of the desktop it shows")?;
     let mut shared = shared_monitors();
     remember(&mut shared, monitor.clone(), streams.restore_token(), token);
+    if streams.restore_token().is_none() {
+        tracing::info!(
+            monitor = ?monitor.place,
+            "the desktop gave no lasting permission for this monitor, so it may ask again next \
+             time; the README says how Sway can remember it"
+        );
+    }
     // Without it, the next recording of this monitor only shows the portal's dialog again.
     if let Err(err) = save_shared_monitors(&shared) {
         tracing::warn!(?err, "failed to save which monitor was shared");

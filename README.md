@@ -120,6 +120,15 @@ It runs on:
    Hold <kbd>Ctrl</kbd> and drag to draw where you mean.
    Tap <kbd>Alt</kbd> twice again to stop.
    On Wayland, the first recording of each monitor may ask to share it.
+   On Sway, `xdg-desktop-portal-wlr` 0.9 and newer asks before every recording.
+   To let it remember, add the line `XDPW_PERSIST_MODE=permanent` to `~/.config/environment.d/xdg-desktop-portal-wlr.conf`.
+   Every app that shares your screen through this portal can then keep its permission.
+   With systemd, this applies it at once:
+
+    ```bash
+    systemctl --user daemon-reload
+    systemctl --user restart xdg-desktop-portal-wlr.service
+    ```
 
 4. The folder's path is on your clipboard:
 
