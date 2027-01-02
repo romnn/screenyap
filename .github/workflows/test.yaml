@@ -134,3 +134,8 @@ jobs:
               run: task test:integration:takes
               env:
                   SCREENYAP_TEST_KEYBOARD: 1
+            - uses: actions/upload-artifact@v7
+              if: always()
+              with:
+                  name: pill-${{ matrix.os }}
+                  path: target/pill

@@ -71,6 +71,10 @@ impl Desktop {
         loop {
             run(Command::new("screencapture").arg("-x").arg(&screen))?;
             if Frame::read(ffmpeg().arg("-i").arg(&screen))?.has_pill() {
+                let kept =
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/pill");
+                std::fs::create_dir_all(&kept)?;
+                std::fs::copy(&screen, kept.join(format!("{}.png", std::process::id())))?;
                 return Ok(());
             }
             eyre::ensure!(Instant::now() < deadline, "the screen shows no pill");
