@@ -98,6 +98,16 @@ impl Desktop {
         }
     }
 
+    /// Waits for nothing, as the video shows the recording pill.
+    #[expect(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        reason = "other desktops have to be looked at"
+    )]
+    pub fn wait_for_pill(&self, _bottom: Point) -> eyre::Result<()> {
+        Ok(())
+    }
+
     /// Waits until a recording has started, and answers the desktop's question before.
     pub fn wait_for_recording(&mut self, daemon: &mut Log) -> eyre::Result<()> {
         // Sway's portal shares the only monitor without asking.

@@ -10,12 +10,12 @@ ScreenCaptureKit can leave single windows out of a capture, so on macOS only the
 ## Decision
 
 - The pill of a take is an `NSPanel` of its own, below the ink's: it ignores the pointer, and shows on every Space and over full-screen apps.
-  It looks and counts as on Linux, in the system font.
+  It looks as on Linux, in the system font, and shows the time of the video so far, which stands still in a cut.
 - The panel is on screen, still empty, before the capture starts, and the filter that the stream starts with leaves it out.
-  Changing the filter of a running stream could disturb its sound or its picture.
-- The panel keeps its size and its place on screen for the whole take.
+  So no frame can show the pill, and nothing about a running stream changes.
+- The panel stays on screen for the whole take.
   Only what is in it changes, as when the user hides the drawings.
-- When macOS does not list the panel, the take goes without a pill, as the video would show it.
+- When macOS does not list the panel, the take goes without a pill.
 - `recording.arec` says nothing about the pill.
 
 ## Consequences

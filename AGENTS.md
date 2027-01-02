@@ -60,7 +60,7 @@ The binary's crate is `crates/screenyap`; each module owns one part of the workf
 | Module | Owns |
 | --- | --- |
 | `keys/` | the key model, chord parsing (`chord.rs`), and the tracker that turns key events into actions (`tracker.rs`) |
-| `drawing/` | tools, shapes and the ink style; `stroke.rs` is a stroke's geometry and what a finished drawing reports, shared by the overlays; `pill.rs` is the recording pill's measures, colors and time, shared by those written in Rust |
+| `drawing/` | tools, shapes and the ink style; `stroke.rs` is a stroke's geometry and what a finished drawing reports, shared by the overlays; `pill.rs` is the recording pill's measures and colors, shared by those written in Rust |
 | `geometry.rs`, `video.rs`, `clock.rs` | desktop coordinates; video frames, sizes and the desktop-to-video mapping; the monotonic clock events and frames share |
 | `recording/` | one take, from start to delivery; `stills.rs` finds and saves each drawing's still, `strips.rs` the frame strip around it, `workplace.rs` where takes are made and how a finished one reaches the user's folder, and `room.rs` what all of it leaves free on the disk |
 | `arec/` | the AREC document |

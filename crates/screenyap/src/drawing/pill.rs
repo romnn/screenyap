@@ -1,7 +1,7 @@
-//! What the overlays written in Rust share of the recording pill: its measures, its colors and the
-//! time it shows.
+//! What the overlays written in Rust share of the recording pill: its measures, its colors and how
+//! it writes the time.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// The capsule's size and spacing, in logical pixels.
 pub const HEIGHT: f64 = 40.0;
@@ -23,46 +23,8 @@ pub const TEXT_COLOR: [u8; 4] = [242, 242, 247, 255];
 /// The widest time below ten hours.
 pub const WIDEST: &str = "0:00:00";
 
-/// The time a pill shows, which is the video's: it stands still while the recording is cut.
-pub struct Elapsed {
-    started: Instant,
-    /// Since when it stands still.
-    paused: Option<Instant>,
-}
-
-impl Elapsed {
-    /// A time that counts from now.
-    pub fn start() -> Self {
-        Self {
-            started: Instant::now(),
-            paused: None,
-        }
-    }
-
-    /// Stops the time while the recording is cut, or lets it go on where it stopped.
-    pub fn set_paused(&mut self, paused: bool) {
-        match (paused, self.paused) {
-            (true, None) => self.paused = Some(Instant::now()),
-            (false, Some(since)) => {
-                self.started += since.elapsed();
-                self.paused = None;
-            }
-            _ => {}
-        }
-    }
-
-    /// The time as the pill shows it.
-    pub fn label(&self) -> String {
-        label(
-            self.paused
-                .unwrap_or_else(Instant::now)
-                .saturating_duration_since(self.started),
-        )
-    }
-}
-
 /// `elapsed` as `M:SS`, or `H:MM:SS` from an hour on.
-fn label(elapsed: Duration) -> String {
+pub fn label(elapsed: Duration) -> String {
     let seconds = elapsed.as_secs();
     let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
     if hours > 0 {

@@ -6,13 +6,13 @@
 //! screen below.
 
 use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect as SkiaRect, Transform};
 use ttf_parser::{Face, OutlineBuilder};
 
 use crate::drawing::pill::{
-    DOT, DOT_COLOR, EDGE, Elapsed, FILL, GAP, HEIGHT, MARGIN, PADDING, TEXT_COLOR, TEXT_SIZE,
-    WIDEST,
+    DOT, DOT_COLOR, EDGE, FILL, GAP, HEIGHT, MARGIN, PADDING, TEXT_COLOR, TEXT_SIZE, WIDEST, label,
 };
 use crate::geometry::{Point, Rect};
 
@@ -30,8 +30,10 @@ pub struct Pill {
     recorded: Rect,
     /// The overlay's units per logical pixel.
     scale: f64,
-    elapsed: Elapsed,
-    /// The time shown now.
+    started: Instant,
+    /// Since when the clock stands still, while the recording is cut.
+    paused: Option<Instant>,
+    /// The time shown now, as `M:SS`.
     label: String,
 }
 
@@ -39,13 +41,13 @@ impl Pill {
     /// The pill of a recording of `recorded` that starts now, or `None` when the font does not
     /// load or the area is too small to hold it with the widest time below ten hours.
     pub fn new(recorded: Rect, scale: f64) -> Option<Self> {
-        let elapsed = Elapsed::start();
         let pill = Self {
             face: FACE.as_ref()?,
             recorded,
             scale,
-            label: elapsed.label(),
-            elapsed,
+            started: Instant::now(),
+            paused: None,
+            label: label(Duration::ZERO),
         };
         let widest = pill.width(WIDEST);
         let fits = widest <= recorded.width && HEIGHT * scale * 2.0 <= recorded.height;
@@ -55,13 +57,23 @@ impl Pill {
     /// Stops the clock while the recording is cut, or starts it again where it stopped, so the
     /// pill shows the video's time.
     pub(super) fn set_paused(&mut self, paused: bool) {
-        self.elapsed.set_paused(paused);
+        match (paused, self.paused) {
+            (true, None) => self.paused = Some(Instant::now()),
+            (false, Some(since)) => {
+                self.started += since.elapsed();
+                self.paused = None;
+            }
+            _ => {}
+        }
     }
 
     /// Updates the time shown and returns the area to repaint when it changed: the old and the
     /// new bounds, which differ when the time gains a digit.
     pub(super) fn tick(&mut self) -> Option<Rect> {
-        let shown = self.elapsed.label();
+        if self.paused.is_some() {
+            return None;
+        }
+        let shown = label(self.started.elapsed());
         if shown == self.label {
             return None;
         }

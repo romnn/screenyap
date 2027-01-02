@@ -68,6 +68,7 @@ mod integration_tests {
         let mut daemon = Daemon::start()?;
         user.double_tap(Key::Alt)?;
         user.wait_for_recording(&mut daemon)?;
+        user.wait_for_pill(at(0.5, 1.0))?;
 
         user.draw(&mut daemon, &[Key::Ctrl], PEN)?;
         for rectangle in RECTANGLES {
@@ -129,6 +130,7 @@ mod integration_tests {
         user.move_to(corner)?;
         user.drag(AREA)?;
         user.wait_for_recording(&mut daemon)?;
+        user.wait_for_pill(on_the_monitor(at(0.5, 1.0)))?;
 
         user.draw(&mut daemon, &[Key::Ctrl], PEN.map(on_the_monitor))?;
         let chord = [Key::Shift, Key::Ctrl];

@@ -254,6 +254,12 @@ impl Capture {
         self.recorder.timing.position_at(at, 0)
     }
 
+    /// Tells how long the video is so far, or `None` in a cut.
+    pub(super) fn time(&self) -> impl Fn() -> Option<Duration> + Send + use<> {
+        let recorder = Arc::clone(&self.recorder);
+        move || recorder.timing.position(clock::now().as_nanos())
+    }
+
     /// How many bytes of the video and its sound wait in memory for the disk, which `AVAssetWriter` does not say.
     #[expect(clippy::unused_self, reason = "it is known elsewhere")]
     #[must_use]

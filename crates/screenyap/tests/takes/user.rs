@@ -65,6 +65,12 @@ impl User {
         self.desktop.wait_for_recording(&mut daemon.log)
     }
 
+    /// Waits until the user sees the recording pill right above `bottom`, the middle of the recorded
+    /// area's bottom edge.
+    pub fn wait_for_pill(&self, bottom: Point) -> eyre::Result<()> {
+        self.desktop.wait_for_pill(bottom)
+    }
+
     /// Waits until the overlay gets the next press.
     pub fn wait_for_overlay(&mut self, daemon: &mut Daemon) -> eyre::Result<()> {
         self.desktop

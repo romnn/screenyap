@@ -60,21 +60,25 @@ impl Desktop {
         self.move_to(at(0.5, 0.5))
     }
 
-    /// Waits until a recording has started, before which macOS asks nothing here, and the user sees
-    /// its pill.
+    /// Waits until a recording has started, before which macOS asks nothing here.
     #[expect(clippy::unused_self, reason = "other desktops ask before")]
     pub fn wait_for_recording(&self, daemon: &mut Log) -> eyre::Result<()> {
         daemon.wait_for("recording started")?;
+        Ok(())
+    }
+
+    /// Waits until the screen shows the recording pill right above `bottom`.
+    #[expect(clippy::unused_self, reason = "the video of other desktops shows it")]
+    pub fn wait_for_pill(&self, bottom: Point) -> eyre::Result<()> {
         let folder = tempfile::tempdir()?;
         let screen = folder.path().join("screen.png");
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             run(Command::new("screencapture").arg("-x").arg(&screen))?;
-            if Frame::read(ffmpeg().arg("-i").arg(&screen))?.has_pill() {
-                let kept =
-                    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/pill");
-                std::fs::create_dir_all(&kept)?;
-                std::fs::copy(&screen, kept.join(format!("{}.png", std::process::id())))?;
+            let kept = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/pill");
+            std::fs::create_dir_all(&kept)?;
+            std::fs::copy(&screen, kept.join(format!("{}.png", std::process::id())))?;
+            if Frame::read(ffmpeg().arg("-i").arg(&screen))?.has_pill(bottom) {
                 return Ok(());
             }
             assert!(Instant::now() < deadline, "the screen shows no pill");

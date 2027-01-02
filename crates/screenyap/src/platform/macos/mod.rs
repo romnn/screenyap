@@ -92,13 +92,14 @@ impl Desktop {
     pub async fn begin_overlay(&self, capture: &Capture) -> eyre::Result<bool> {
         let (display, drawings) = (capture.display(), self.drawings.clone());
         let routing = Arc::clone(&self.routing);
+        let time = capture.time();
         // Presses go to the panel only once it is on screen; a chord held since before applies
         // at the next press.
         let shown = app::on_main(move |main| {
             let shown = overlay::begin(main, display, drawings);
             if shown {
                 routing.lock().arm(display.bounds);
-                pill::show();
+                pill::show(time);
             }
             shown
         })
