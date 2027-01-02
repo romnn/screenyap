@@ -77,7 +77,7 @@ impl Desktop {
                 std::fs::copy(&screen, kept.join(format!("{}.png", std::process::id())))?;
                 return Ok(());
             }
-            eyre::ensure!(Instant::now() < deadline, "the screen shows no pill");
+            assert!(Instant::now() < deadline, "the screen shows no pill");
         }
     }
 
