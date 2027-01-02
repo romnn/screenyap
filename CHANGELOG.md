@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **On Linux, a disk that hangs for some seconds no longer costs a recording pictures.** Up to 500 MB of finished video wait for it in memory.
+- **In X11 sessions on NVIDIA, recordings no longer flash a wrong picture of the desktop,** such as the lower windows without the upper ones.
 - **On Wayland, screenyap logs when the desktop may ask again to share a monitor.** The README says how Sway can remember your choice.
 
 ## v0.3.1

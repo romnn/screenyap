@@ -18,15 +18,19 @@ use tokio::sync::watch;
 use x11rb::connection::Connection as _;
 use x11rb::cookie::Cookie;
 use x11rb::protocol::Event;
+use x11rb::protocol::composite::ConnectionExt as _;
 use x11rb::protocol::render::{
     ConnectionExt as _, CreatePictureAux, PictOp, PictType, Pictformat, Picture, Transform,
 };
+use x11rb::protocol::shape::{self, ConnectionExt as _};
 use x11rb::protocol::shm::{ConnectionExt as _, GetImageReply, Seg};
 use x11rb::protocol::xfixes::{ConnectionExt as _, GetCursorImageReply};
 use x11rb::protocol::xproto::{
-    ConnectionExt as _, CreateGCAux, Gcontext, ImageFormat, Pixmap, SubwindowMode, Window,
+    self, ClipOrdering, ConnectionExt as _, CreateGCAux, CreateWindowAux, Gcontext, ImageFormat,
+    Pixmap, SubwindowMode, Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
+use x11rb::{COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT};
 
 use crate::geometry::Rect;
 use crate::platform::timing::Timing;
@@ -81,8 +85,9 @@ pub(super) struct Reader {
     root: Window,
     /// The recorded area as it was at one moment, at full size.
     ///
-    /// Everything is made from this copy: on NVIDIA, a composite straight from the screen saw
-    /// only every second picture the compositor showed, and a plain copy sees them all.
+    /// Everything is made from this copy: an X server without a GPU takes longer to shrink the
+    /// screen itself, and where NVIDIA's driver swaps buffers, a composite straight from the
+    /// screen sees only every second picture.
     whole: Pixmap,
     /// Copies the screen with the windows on it.
     copying: Gcontext,
@@ -144,6 +149,7 @@ impl Reader {
         connection.render_query_version(0, 11)?.reply()?;
         connection.xfixes_query_version(5, 0)?.reply()?;
         connection.shm_query_version()?.reply()?;
+        keep_screen_finished(&connection, &root)?;
         let formats = Formats::of(&connection, root.root_visual)?;
 
         let video = screen.video();
@@ -390,6 +396,59 @@ impl Copy {
             memory: File::from(memory),
         })
     }
+}
+
+/// Keeps a pixel above the compositing manager's window for as long as `connection` is open, so
+/// that the screen holds only finished pictures.
+///
+/// The compositing manager paints each picture into a second buffer.
+/// Where its window covers the whole screen, NVIDIA's driver seems to show that picture by making
+/// the buffer the screen, and a read of the screen then finds the buffer the GPU may still be
+/// painting: the lower windows without the upper ones, or an older picture.
+/// Once another window covers a pixel of it, the driver has the GPU copy each picture to the
+/// screen after painting it.
+/// Only this driver is known to need that, and the copy costs the GPU time, so others get no
+/// window.
+fn keep_screen_finished(connection: &RustConnection, screen: &xproto::Screen) -> eyre::Result<()> {
+    if !connection.query_extension(b"NV-GLX")?.reply()?.present {
+        return Ok(());
+    }
+    connection.composite_query_version(0, 4)?.reply()?;
+    let overlay = connection
+        .composite_get_overlay_window(screen.root)?
+        .reply()
+        .wrap_err("failed to find the compositing manager's window")?
+        .overlay_win;
+    // Without a background, the pixel goes on showing what it did.
+    let pixel = connection.generate_id()?;
+    connection.create_window(
+        COPY_DEPTH_FROM_PARENT,
+        pixel,
+        overlay,
+        i16::try_from(screen.width_in_pixels)? - 1,
+        i16::try_from(screen.height_in_pixels)? - 1,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        COPY_FROM_PARENT,
+        &CreateWindowAux::new(),
+    )?;
+    // The clicks in this corner belong to whatever lies below it.
+    connection.shape_rectangles(
+        shape::SO::SET,
+        shape::SK::INPUT,
+        ClipOrdering::UNSORTED,
+        pixel,
+        0,
+        0,
+        &[],
+    )?;
+    connection.map_window(pixel)?;
+    // The overlay window lasts as long as anyone holds it, and hides the desktop when nobody
+    // paints in it, so the compositing manager alone decides how long.
+    connection.composite_release_overlay_window(screen.root)?;
+    Ok(())
 }
 
 /// The picture formats the reader uses.
@@ -768,8 +827,8 @@ mod integration_tests {
         Ok((timing, base.nseconds()))
     }
 
-    /// A recording of the whole X screen moves as the screen does: it never
-    /// stands still for long, and its frames show what the screen showed at their time.
+    /// A recording of the whole X screen moves as the screen does: it never stands still for long
+    /// or goes back, and its frames show what the screen showed at their time.
     #[test]
     fn a_recording_moves_with_the_screen() -> eyre::Result<()> {
         gst::init()?;
@@ -811,14 +870,16 @@ mod integration_tests {
         // The counter wraps, so a distance between two of its values is taken around it.
         let wrap = 1_i64 << BITS;
         let distance = |from: i64, to: i64| (to - from + wrap / 2).rem_euclid(wrap) - wrap / 2;
-        let (mut on_time, mut moved, mut still, mut longest) = (0, 0, 0, 0);
-        let (mut newest, mut late) = (None, Vec::new());
+        let (mut on_time, mut moved, mut back, mut still, mut longest) = (0, 0, 0, 0, 0);
+        let (mut newest, mut last, mut late) = (None, None, Vec::new());
         for (at, counter) in &seen {
             let counter = i64::try_from(counter.ok_or_eyre("the frame is too small")?)?;
             let due = (origin + u64::try_from(at.as_nanos())?) * TICKS / 1_000_000_000;
             let behind = distance(counter, i64::try_from(due % (1 << BITS))?);
             on_time += u32::from((-1..=4).contains(&behind));
             late.push(behind);
+            back += u32::from(last.is_some_and(|last| distance(last, counter) < 0));
+            last = Some(counter);
             // Only a newer picture than any before it is progress.
             if newest.is_none_or(|newest| distance(newest, counter) > 0) {
                 newest = Some(counter);
@@ -832,14 +893,15 @@ mod integration_tests {
         late.sort_unstable();
         let middle = late.get(late.len() / 2).copied().unwrap_or_default();
         let report = format!(
-            "of {} frames, {moved} show a newer picture and {on_time} are on time, the middle one \
-             {middle} frames late; the longest standstill is {longest} frames",
+            "of {} frames, {moved} show a newer picture, {back} go back and {on_time} are on time, \
+             the middle one {middle} frames late; the longest standstill is {longest} frames",
             seen.len()
         );
         eprintln!("{report}");
         // How many pictures a second there are depends on the machine: one without a GPU shows few.
-        // Whichever they are, they are current, and none stays for half a second.
-        assert!(on_time >= 120 && longest < 30, "{report}");
+        // Whichever they are, they are current, none stays for half a second, and none is from a
+        // screen that was still being painted.
+        assert!(on_time >= 120 && longest < 30 && back == 0, "{report}");
         Ok(())
     }
 }
