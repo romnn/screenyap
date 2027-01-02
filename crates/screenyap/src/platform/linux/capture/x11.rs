@@ -112,7 +112,7 @@ struct Copy {
 /// A picture the X server was asked for, and the pointer in it.
 struct Asked<'a> {
     /// The pipeline's running time when it was asked for; `None` before the pipeline plays.
-    asked: Option<gst::ClockTime>,
+    at: Option<gst::ClockTime>,
     /// The X server's time when it copied the screen.
     time: Cookie<'a, RustConnection, QueryCounterReply>,
     copy: &'a Copy,
@@ -286,8 +286,8 @@ impl Reader {
         Ok(())
     }
 
-    /// Asks the X server for a picture of the screen in `copy`, at running time `asked`.
-    fn ask<'a>(&'a self, asked: Option<gst::ClockTime>, copy: &'a Copy) -> eyre::Result<Asked<'a>> {
+    /// Asks the X server for a picture of the screen in `copy`, at running time `at`.
+    fn ask<'a>(&'a self, at: Option<gst::ClockTime>, copy: &'a Copy) -> eyre::Result<Asked<'a>> {
         let area = self.screen.area;
         // The server reads its clock right before it copies the screen, as it takes the requests of
         // a connection in order.
@@ -333,7 +333,7 @@ impl Reader {
         )?;
         self.connection.flush()?;
         Ok(Asked {
-            asked,
+            at,
             time,
             copy,
             copied,
@@ -344,7 +344,7 @@ impl Reader {
     /// Waits until the X server has copied the picture.
     fn take<'a>(&self, asked: Asked<'a>, source: &gst_app::AppSrc) -> eyre::Result<Taken<'a>> {
         let Asked {
-            asked,
+            at: asked,
             time,
             copy,
             copied,
