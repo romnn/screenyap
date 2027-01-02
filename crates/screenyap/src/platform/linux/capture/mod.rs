@@ -315,7 +315,7 @@ impl Capture {
             return Err(err).wrap_err("failed to start the capture pipeline");
         }
         if let Some((reader, source)) = reader
-            && let Err(err) = reader.start(source, Arc::clone(&timing))
+            && let Err(err) = reader.start(source)
         {
             pipeline::shut_down(&pipeline);
             return Err(err);

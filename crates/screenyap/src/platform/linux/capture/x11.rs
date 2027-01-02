@@ -7,7 +7,6 @@
 
 use std::fs::File;
 use std::os::unix::fs::FileExt as _;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre::{self, OptionExt as _, WrapErr as _};
@@ -24,6 +23,7 @@ use x11rb::protocol::render::{
 };
 use x11rb::protocol::shape::{self, ConnectionExt as _};
 use x11rb::protocol::shm::{ConnectionExt as _, GetImageReply, Seg};
+use x11rb::protocol::sync::{ConnectionExt as _, Counter, Int64, QueryCounterReply};
 use x11rb::protocol::xfixes::{ConnectionExt as _, GetCursorImageReply};
 use x11rb::protocol::xproto::{
     self, ClipOrdering, ConnectionExt as _, CreateGCAux, CreateWindowAux, Gcontext, ImageFormat,
@@ -33,7 +33,6 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::{COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT};
 
 use crate::geometry::Rect;
-use crate::platform::timing::Timing;
 use crate::platform::{FRAMES_PER_SECOND, MAX_LONG_EDGE};
 use crate::video::VideoSize;
 
@@ -83,6 +82,8 @@ pub(super) struct Reader {
     screen: Screen,
     video: VideoSize,
     root: Window,
+    /// The X server's clock, in milliseconds.
+    clock: Counter,
     /// The recorded area as it was at one moment, at full size.
     ///
     /// Everything is made from this copy: an X server without a GPU takes longer to shrink the
@@ -111,7 +112,9 @@ struct Copy {
 /// A picture the X server was asked for, and the pointer in it.
 struct Asked<'a> {
     /// The pipeline's running time when it was asked for; `None` before the pipeline plays.
-    at: Option<gst::ClockTime>,
+    asked: Option<gst::ClockTime>,
+    /// The X server's time when it copied the screen.
+    time: Cookie<'a, RustConnection, QueryCounterReply>,
     copy: &'a Copy,
     copied: Cookie<'a, RustConnection, GetImageReply>,
     pointer: Cookie<'a, RustConnection, GetCursorImageReply>,
@@ -119,9 +122,8 @@ struct Asked<'a> {
 
 /// A picture the X server has copied into shared memory.
 struct Taken<'a> {
+    /// The pipeline's running time when the X server copied the screen.
     at: Option<gst::ClockTime>,
-    /// The pipeline's running time once the X server had copied it.
-    read: Option<gst::ClockTime>,
     copy: &'a Copy,
     pointer: GetCursorImageReply,
 }
@@ -149,6 +151,15 @@ impl Reader {
         connection.render_query_version(0, 11)?.reply()?;
         connection.xfixes_query_version(5, 0)?.reply()?;
         connection.shm_query_version()?.reply()?;
+        connection.sync_initialize(3, 1)?.reply()?;
+        let clock = connection
+            .sync_list_system_counters()?
+            .reply()?
+            .counters
+            .into_iter()
+            .find(|counter| counter.name == b"SERVERTIME")
+            .ok_or_eyre("the X server does not tell its time")?
+            .counter;
         keep_screen_finished(&connection, &root)?;
         let formats = Formats::of(&connection, root.root_visual)?;
 
@@ -204,6 +215,7 @@ impl Reader {
             screen,
             video,
             root: root.root,
+            clock,
             whole,
             copying,
             steps,
@@ -215,11 +227,11 @@ impl Reader {
 
     /// Feeds `source` from a thread of its own until the pipeline stops taking frames or the
     /// screen changes.
-    pub(super) fn start(self, source: gst_app::AppSrc, timing: Arc<Timing>) -> eyre::Result<()> {
+    pub(super) fn start(self, source: gst_app::AppSrc) -> eyre::Result<()> {
         std::thread::Builder::new()
             .name("x11-capture".to_owned())
             .spawn(move || {
-                if let Err(err) = self.feed(&source, &timing) {
+                if let Err(err) = self.feed(&source) {
                     gst::element_error!(source, gst::ResourceError::Read, ("{err:#}"));
                 }
                 // Already ended when the capture stopped.
@@ -231,7 +243,7 @@ impl Reader {
         Ok(())
     }
 
-    fn feed(&self, source: &gst_app::AppSrc, timing: &Timing) -> eyre::Result<()> {
+    fn feed(&self, source: &gst_app::AppSrc) -> eyre::Result<()> {
         let period = Duration::from_secs(1) / FRAMES_PER_SECOND;
         let output = source
             .static_pad("src")
@@ -244,20 +256,12 @@ impl Reader {
             let frame = match last.take() {
                 Some(Taken {
                     at: Some(at),
-                    read: Some(read),
                     copy,
                     pointer,
-                    // The X server copied the screen somewhere between the two, so a cut that began
-                    // in between may already be in the picture.
-                }) if timing.kept(at.nseconds(), read.nseconds())
-                    == [(at.nseconds(), read.nseconds())] =>
-                {
-                    Some(self.frame(copy, &pointer, at)?)
-                }
+                }) => Some(self.frame(copy, &pointer, at)?),
                 _ => None,
             };
-            // Checked last, so no picture is recorded once the change is known, and also inside a
-            // cut, which records none.
+            // Checked last, so no picture is recorded once the change is known.
             if self.screen.changes.has_changed().unwrap_or(true) {
                 tracing::warn!("the X screen changed under the recording; ending it");
                 return Ok(());
@@ -282,12 +286,12 @@ impl Reader {
         Ok(())
     }
 
-    /// Asks the X server for a picture of the screen in `copy`.
-    ///
-    /// The picture's time is when it is asked for, not when its copy is done: overlay events are
-    /// placed on the same clock.
-    fn ask<'a>(&'a self, at: Option<gst::ClockTime>, copy: &'a Copy) -> eyre::Result<Asked<'a>> {
+    /// Asks the X server for a picture of the screen in `copy`, at running time `asked`.
+    fn ask<'a>(&'a self, asked: Option<gst::ClockTime>, copy: &'a Copy) -> eyre::Result<Asked<'a>> {
         let area = self.screen.area;
+        // The server reads its clock right before it copies the screen, as it takes the requests of
+        // a connection in order.
+        let time = self.connection.sync_query_counter(self.clock)?;
         self.connection.copy_area(
             self.root,
             self.whole,
@@ -329,7 +333,8 @@ impl Reader {
         )?;
         self.connection.flush()?;
         Ok(Asked {
-            at,
+            asked,
+            time,
             copy,
             copied,
             pointer,
@@ -339,11 +344,18 @@ impl Reader {
     /// Waits until the X server has copied the picture.
     fn take<'a>(&self, asked: Asked<'a>, source: &gst_app::AppSrc) -> eyre::Result<Taken<'a>> {
         let Asked {
-            at,
+            asked,
+            time,
             copy,
             copied,
             pointer,
         } = asked;
+        let Int64 { hi, lo } = time
+            .reply()
+            .wrap_err("failed to read the X server's time")?
+            .counter_value;
+        let time =
+            gst::ClockTime::from_mseconds(u64::from(hi.cast_unsigned()) << 32 | u64::from(lo));
         let pointer = pointer.reply().wrap_err("failed to read the pointer")?;
         copied.reply().wrap_err("failed to copy the screen")?;
         // The copy and the composites have no reply, so their errors arrive as events.
@@ -352,12 +364,16 @@ impl Reader {
                 eyre::bail!("the X server failed to shrink the screen: {err:?}");
             }
         }
-        Ok(Taken {
-            at,
-            read: source.current_running_time(),
-            copy,
-            pointer,
-        })
+        // The server's clock is the monotonic one, as the pipeline's is, and lags by up to two
+        // milliseconds.
+        // The picture is from between the request and now, whatever that clock says.
+        let at = match (source.base_time(), asked, source.current_running_time()) {
+            (Some(base), Some(asked), Some(now)) => {
+                Some(time.saturating_sub(base).max(asked).min(now))
+            }
+            _ => None,
+        };
+        Ok(Taken { at, copy, pointer })
     }
 
     /// The picture in `copy` with `pointer` on it, at running time `at`, in memory of its own.
@@ -808,7 +824,7 @@ mod integration_tests {
         frames.set_property("wait-on-eos", false);
         let reader = Reader::open(screen)?;
         pipeline.set_state(gst::State::Playing)?;
-        reader.start(pipeline::app_source(&pipeline)?, Arc::clone(&timing))?;
+        reader.start(pipeline::app_source(&pipeline)?)?;
         std::thread::sleep(length);
         let base = pipeline.base_time().ok_or_eyre("the pipeline never ran")?;
         pipeline::end_streams(&pipeline)?;
@@ -825,6 +841,50 @@ mod integration_tests {
             "the capture did not finish: {ended:?}"
         );
         Ok((timing, base.nseconds()))
+    }
+
+    /// A picture has the time at which the X server copied the screen, however long the request for
+    /// it waited there.
+    #[test]
+    fn a_picture_has_the_time_of_its_copy() -> eyre::Result<()> {
+        gst::init()?;
+        let (_unchanged, changes) = watch::channel(0);
+        let area = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 64.0,
+            height: 64.0,
+        };
+        let screen = Screen { area, changes };
+        let pipeline = gst::parse::launch(&format!("{} ! fakesink", screen.source()))?
+            .downcast::<gst::Pipeline>()
+            .map_err(|_| eyre::eyre!("not a pipeline"))?;
+        pipeline.use_clock(Some(&gst::SystemClock::obtain()));
+        let source = pipeline::app_source(&pipeline)?;
+        let reader = Reader::open(screen)?;
+        pipeline.set_state(gst::State::Playing)?;
+
+        // The X server serves nobody else while this connection holds it.
+        let (holder, _) = x11rb::connect(None)?;
+        holder.grab_server()?.check()?;
+        let asked = source.current_running_time();
+        let [copy, _] = &reader.copies;
+        let waiting = reader.ask(asked, copy)?;
+        std::thread::sleep(Duration::from_millis(100));
+        let released = source.current_running_time();
+        holder.ungrab_server()?.check()?;
+        let taken = reader.take(waiting, &source)?;
+        pipeline.set_state(gst::State::Null)?;
+
+        let (Some(released), Some(at)) = (released, taken.at) else {
+            eyre::bail!("the pipeline does not play");
+        };
+        // The X server's clock lags by up to two milliseconds.
+        assert!(
+            at + 5 * gst::ClockTime::MSECOND >= released,
+            "copied at {at}, asked at {asked:?} and served from {released}"
+        );
+        Ok(())
     }
 
     /// A recording of the whole X screen moves as the screen does: it never stands still for long

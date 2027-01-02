@@ -1,6 +1,6 @@
 # 45. X11 frames are shrunk by the X server before they are copied
 
-**Status:** accepted; amended by [ADR 66](0066-while-recording-on-nvidia-the-screen-holds-only-finished-pictures.md), which changes what the screen holds on NVIDIA · **Date:** 2026-12-23 · **Amends:** the X11 capture in [ADR 6](0006-capture-with-the-portal-and-gstreamer-on-linux-and-screencapturekit-on-macos.md) and [ADR 14](0014-x11-sessions-record-the-pointers-monitor-and-need-a-compositing-manager.md)
+**Status:** accepted; amended by [ADR 66](0066-while-recording-on-nvidia-the-screen-holds-only-finished-pictures.md), which changes what the screen holds on NVIDIA, and by [ADR 67](0067-an-x11-picture-has-the-time-at-which-the-x-server-copied-the-screen.md), which changes a frame's time · **Date:** 2026-12-23 · **Amends:** the X11 capture in [ADR 6](0006-capture-with-the-portal-and-gstreamer-on-linux-and-screencapturekit-on-macos.md) and [ADR 14](0014-x11-sessions-record-the-pointers-monitor-and-need-a-compositing-manager.md)
 
 ## Context
 
