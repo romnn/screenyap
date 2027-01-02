@@ -894,16 +894,19 @@ mod integration_tests {
         std::thread::sleep(WAIT);
         let released = source.current_running_time();
         holder.ungrab_server()?.check()?;
+        // The server answers this after the copy.
+        reader.connection.get_input_focus()?.reply()?;
+        let copied = source.current_running_time();
         std::thread::sleep(WAIT);
         let taken = reader.take(waiting, &source)?;
         pipeline.set_state(gst::State::Null)?;
 
-        let (Some(released), Some(at)) = (released, taken.at) else {
+        let (Some(released), Some(copied), Some(at)) = (released, copied, taken.at) else {
             eyre::bail!("the pipeline does not play");
         };
         assert!(
-            Duration::from(at).abs_diff(released.into()) < WAIT / 3,
-            "copied at {at}, asked at {asked:?} and served from {released}"
+            Duration::from(at) + WAIT / 3 > released.into() && at <= copied,
+            "the picture of {at} was asked for at {asked:?} and copied from {released} to {copied}"
         );
         Ok(())
     }

@@ -18,5 +18,5 @@ In one CI run nearly every picture of a smooth video was two frames ahead ([#167
 
 ## Consequences
 
-A picture's time is a few milliseconds early at most, as the server counts whole ones and may do something else between the two requests.
+A picture's time is slightly early: the server counts whole milliseconds, and may do something else between the two requests.
 The X server must offer the SYNC extension too, as Xorg and Xvfb do.
