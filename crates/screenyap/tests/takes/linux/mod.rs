@@ -24,6 +24,9 @@ pub const RELEASED: &str = "(left), state: 0 (released)";
 /// Wayland.
 pub const LISTS_CLICKS: bool = false;
 
+/// Whether the video shows the recording pill.
+pub const RECORDS_PILL: bool = true;
+
 /// How long the microphone hears a [`beep`], which `scripts/headless-desktop.sh` makes.
 pub const BEEP: Duration = Duration::from_millis(200);
 
@@ -93,6 +96,16 @@ impl Desktop {
             Compositor::Sway(sway) => sway.wait_for_app(&mut app.log),
             Compositor::Gnome(shell) => shell.wait_for_app(app.process.id()),
         }
+    }
+
+    /// Waits for nothing, as the video shows the recording pill.
+    #[expect(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        reason = "other desktops have to be looked at"
+    )]
+    pub fn wait_for_pill(&self, _bottom: Point) -> eyre::Result<()> {
+        Ok(())
     }
 
     /// Waits until a recording has started, and answers the desktop's question before.

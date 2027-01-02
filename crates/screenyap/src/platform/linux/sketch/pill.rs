@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect as SkiaRect, Transform};
 use ttf_parser::{Face, OutlineBuilder};
 
+use crate::drawing::pill::{
+    DOT, DOT_COLOR, EDGE, FILL, GAP, HEIGHT, MARGIN, PADDING, TEXT_COLOR, TEXT_SIZE, WIDEST, label,
+};
 use crate::geometry::{Point, Rect};
 
 /// The digits and the colon of the Inter font in its semibold weight, under the SIL Open Font
@@ -19,23 +22,6 @@ static FONT: &[u8] = include_bytes!("../../../../assets/Inter-SemiBold-digits.tt
 
 /// The font, or `None` when it does not parse, which leaves the pill out.
 static FACE: LazyLock<Option<Face<'static>>> = LazyLock::new(|| Face::parse(FONT, 0).ok());
-
-/// The capsule's size and spacing, in logical pixels.
-const HEIGHT: f64 = 40.0;
-const PADDING: f64 = 16.0;
-const DOT: f64 = 14.0;
-const GAP: f64 = 10.0;
-const TEXT_SIZE: f64 = 20.0;
-/// How far the capsule sits above the recorded area's bottom edge.
-const MARGIN: f64 = 24.0;
-
-/// The capsule, a near-black with a little transparency.
-const FILL: [u8; 4] = [28, 28, 30, 230];
-/// A faint edge, so the capsule stays visible on a dark screen.
-const EDGE: [u8; 4] = [255, 255, 255, 36];
-/// The dot: a warm red with no blue, unlike the ink's pink.
-const DOT_COLOR: [u8; 4] = [255, 56, 0, 255];
-const TEXT_COLOR: [u8; 4] = [242, 242, 247, 255];
 
 /// The pill of one recording.
 pub struct Pill {
@@ -63,7 +49,7 @@ impl Pill {
             paused: None,
             label: label(Duration::ZERO),
         };
-        let widest = pill.width("0:00:00");
+        let widest = pill.width(WIDEST);
         let fits = widest <= recorded.width && HEIGHT * scale * 2.0 <= recorded.height;
         fits.then_some(pill)
     }
@@ -198,17 +184,6 @@ impl Pill {
     }
 }
 
-/// `elapsed` as `M:SS`, or `H:MM:SS` from an hour on.
-fn label(elapsed: Duration) -> String {
-    let seconds = elapsed.as_secs();
-    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
-    if hours > 0 {
-        format!("{hours}:{minutes:02}:{seconds:02}")
-    } else {
-        format!("{minutes}:{seconds:02}")
-    }
-}
-
 /// How much room `character` takes at `size`: every digit the widest digit's, so the time keeps
 /// its width, and anything else its own.
 fn advance(face: &Face<'_>, character: char, size: f64) -> f64 {
@@ -313,14 +288,6 @@ impl OutlineBuilder for Outline<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_label_counts_minutes_and_then_hours() {
-        assert_eq!(label(Duration::from_secs(0)), "0:00");
-        assert_eq!(label(Duration::from_secs(42)), "0:42");
-        assert_eq!(label(Duration::from_secs(605)), "10:05");
-        assert_eq!(label(Duration::from_secs(3725)), "1:02:05");
-    }
 
     /// An area that holds the first minutes' pill but not an hour's leaves the pill out, so it
     /// never outgrows the area.

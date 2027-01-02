@@ -167,6 +167,11 @@ impl Take {
             let still = self.picture(&moment.frame_url)?;
             for (name, frame) in [("video", &video), ("still", &still)] {
                 assert_eq!(frame.size, size, "the {name}'s size");
+                assert_eq!(
+                    frame.has_pill(at(0.5, 1.0)),
+                    platform::RECORDS_PILL,
+                    "the pill in the {name}: {moment:?}"
+                );
                 for point in &inked {
                     assert!(
                         frame.has_ink(*point),
@@ -351,14 +356,14 @@ fn document(folder: &Path, status: &str) -> eyre::Result<String> {
 }
 
 /// A picture, with three bytes for each pixel.
-struct Frame {
+pub struct Frame {
     size: Size,
     pixels: Vec<u8>,
 }
 
 impl Frame {
     /// Reads the first picture of what `ffmpeg` is given.
-    fn read(ffmpeg: &mut Command) -> eyre::Result<Self> {
+    pub fn read(ffmpeg: &mut Command) -> eyre::Result<Self> {
         let picture = run(ffmpeg.args([
             "-frames:v",
             "1",
@@ -384,6 +389,21 @@ impl Frame {
 
     fn has_ink(&self, at: Point) -> bool {
         self.around(at, 2).any(is_ink)
+    }
+
+    /// Whether the red dot of the recording pill shows right above `bottom`, the middle of the
+    /// recorded area's bottom edge.
+    pub fn has_pill(&self, bottom: Point) -> bool {
+        let Size { width, height } = self.size;
+        let rows = place(bottom.y - 0.14, height)..place(bottom.y, height);
+        let columns = place(bottom.x - 0.1, width)..place(bottom.x + 0.1, width);
+        let (pixels, _) = self.pixels.as_chunks();
+        pixels
+            .chunks(width as usize)
+            .skip(rows.start)
+            .take(rows.len())
+            .filter_map(|row| row.get(columns.clone()))
+            .any(|row| row.iter().copied().any(is_ink))
     }
 
     /// How many pixels the middle of the ink in and around `bbox` is to the right of and below
@@ -469,7 +489,7 @@ fn is_ink([red, green, blue]: [u8; 3]) -> bool {
     red > 170 && green < 110 && blue < 140
 }
 
-fn ffmpeg() -> Command {
+pub fn ffmpeg() -> Command {
     let mut ffmpeg = Command::new("ffmpeg");
     ffmpeg.args(["-nostdin", "-v", "error"]);
     ffmpeg

@@ -1,5 +1,6 @@
 //! The drawing tools, the ink, and the drawings an overlay reports.
 
+pub mod pill;
 pub mod stroke;
 
 use crate::clock::MonotonicTime;

@@ -169,7 +169,7 @@ If screenyap is killed before that, it finishes the take from its video when it 
 | --- | --- |
 | Tap <kbd>Alt</kbd> twice | Start or stop recording a screen |
 | <kbd>Ctrl</kbd>+<kbd>Super</kbd>+<kbd>W</kbd> | Start or stop recording a window or an area |
-| <kbd>Ctrl</kbd>+<kbd>Super</kbd>+<kbd>H</kbd> | Hide the drawings and the pill and, on Linux, pause the recording; again to go on |
+| <kbd>Ctrl</kbd>+<kbd>Super</kbd>+<kbd>H</kbd> | Hide the drawings and the pill and pause the recording; again to go on |
 | Hold <kbd>Ctrl</kbd> and drag | Draw with a pen |
 | Hold <kbd>Ctrl</kbd>+<kbd>Shift</kbd> and drag | Draw a rectangle |
 | Hold <kbd>Ctrl</kbd>+<kbd>Alt</kbd> and drag | Erase |

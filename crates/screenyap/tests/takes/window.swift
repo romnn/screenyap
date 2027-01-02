@@ -26,6 +26,8 @@ app.setActivationPolicy(.regular)
 let window = NSWindow(
     contentRect: NSScreen.main!.frame, styleMask: .borderless, backing: .buffered, defer: false)
 window.contentView = Squares()
+// Above the Dock, whose icons have the colors of the ink and of the recording pill.
+window.level = .mainMenu
 window.orderFrontRegardless()
 
 // The app in front has no focused window, since a window without a title takes no focus, so

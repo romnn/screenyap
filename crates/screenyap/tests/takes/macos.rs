@@ -1,7 +1,7 @@
 //! The keyboard and the mouse on macOS, and an app to click in.
 
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use color_eyre::eyre::{self, OptionExt as _};
 use objc2_core_foundation::CGPoint;
@@ -11,6 +11,7 @@ use objc2_core_graphics::{
 };
 
 use super::daemon::Log;
+use super::take::{Frame, ffmpeg, run};
 use super::user::{App, Holder, Key};
 use super::{Point, Size, at};
 
@@ -20,6 +21,9 @@ pub const RELEASED: &str = "released";
 
 /// Whether a document lists the clicks that reached the apps.
 pub const LISTS_CLICKS: bool = true;
+
+/// Whether the video shows the recording pill, which only the user sees here.
+pub const RECORDS_PILL: bool = false;
 
 /// How long the microphone hears a [`beep`]: nothing plays into the one of GitHub's Macs.
 pub const BEEP: Duration = Duration::ZERO;
@@ -61,6 +65,21 @@ impl Desktop {
     pub fn wait_for_recording(&self, daemon: &mut Log) -> eyre::Result<()> {
         daemon.wait_for("recording started")?;
         Ok(())
+    }
+
+    /// Waits until the screen shows the recording pill right above `bottom`.
+    #[expect(clippy::unused_self, reason = "the video of other desktops shows it")]
+    pub fn wait_for_pill(&self, bottom: Point) -> eyre::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let screen = folder.path().join("screen.png");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            run(Command::new("screencapture").arg("-x").arg(&screen))?;
+            if Frame::read(ffmpeg().arg("-i").arg(&screen))?.has_pill(bottom) {
+                return Ok(());
+            }
+            assert!(Instant::now() < deadline, "the screen shows no pill");
+        }
     }
 
     /// Waits until `holder` gets the next press, which screenyap's event tap decides alone, before

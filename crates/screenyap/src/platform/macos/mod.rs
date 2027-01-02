@@ -9,6 +9,7 @@ mod frames;
 mod indicator;
 mod input;
 mod overlay;
+mod pill;
 mod setup;
 mod sound;
 mod system;
@@ -82,8 +83,8 @@ impl Desktop {
         std::future::ready(Ok(()))
     }
 
-    /// Shows the overlay over the recorded display and arms drawing, and says whether it shows a
-    /// recording pill the capture records, which macOS does not yet.
+    /// Shows the overlay over the recorded display and arms drawing, and says whether the capture
+    /// records a recording pill, which it leaves out on macOS.
     ///
     /// # Errors
     ///
@@ -91,18 +92,19 @@ impl Desktop {
     pub async fn begin_overlay(&self, capture: &Capture) -> eyre::Result<bool> {
         let (display, drawings) = (capture.display(), self.drawings.clone());
         let routing = Arc::clone(&self.routing);
+        let time = capture.time();
         // Presses go to the panel only once it is on screen; a chord held since before applies
         // at the next press.
         let shown = app::on_main(move |main| {
             let shown = overlay::begin(main, display, drawings);
             if shown {
                 routing.lock().arm(display.bounds);
+                pill::show(time);
             }
             shown
         })
         .await?;
         eyre::ensure!(shown, "the overlay could not be shown");
-        // No recording pill yet on macOS.
         Ok(false)
     }
 
@@ -145,6 +147,7 @@ impl Desktop {
             }
             // Showing leaves drawing disarmed until `resume_drawing`.
             overlay::set_hidden(hidden);
+            pill::set_hidden(hidden);
         })
         .await
     }
@@ -165,7 +168,7 @@ impl Desktop {
         .await
     }
 
-    /// Disarms drawing for this take and finishes a stroke in progress.
+    /// Disarms drawing for this take, finishes a stroke in progress and removes the recording pill.
     ///
     /// It is the barrier a stop waits for: once it returns, every drawing finished before it has
     /// been sent, because the overlay handles pointer events in order on the main thread.
@@ -175,7 +178,7 @@ impl Desktop {
     /// Returns an error when AppKit's loop has stopped.
     pub async fn end_drawing(&self) -> eyre::Result<()> {
         self.routing.lock().disarm();
-        app::on_main(|_| ()).await
+        app::on_main(|_| pill::end()).await
     }
 
     /// What a window recording records: the frontmost app's focused window, or else an area the
@@ -228,7 +231,11 @@ impl Desktop {
     ///
     /// Returns an error when macOS refuses the capture or it delivers nothing.
     pub async fn start_capture(&self, request: CaptureRequest) -> eyre::Result<Capture> {
-        Capture::start(request, pointer()).await
+        let started = Capture::start(request, pointer()).await;
+        if started.is_err() {
+            app::on_main(|_| pill::end()).await?;
+        }
+        started
     }
 
     /// Never returns: the overlay on macOS needs nothing that can go away.
