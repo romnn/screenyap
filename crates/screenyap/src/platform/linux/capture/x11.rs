@@ -350,12 +350,10 @@ impl Reader {
             copied,
             pointer,
         } = asked;
-        let Int64 { hi, lo } = time
+        let Int64 { lo: time, .. } = time
             .reply()
             .wrap_err("failed to read the X server's time")?
             .counter_value;
-        let time =
-            gst::ClockTime::from_mseconds(u64::from(hi.cast_unsigned()) << 32 | u64::from(lo));
         let pointer = pointer.reply().wrap_err("failed to read the pointer")?;
         copied.reply().wrap_err("failed to copy the screen")?;
         // The copy and the composites have no reply, so their errors arrive as events.
@@ -364,12 +362,11 @@ impl Reader {
                 eyre::bail!("the X server failed to shrink the screen: {err:?}");
             }
         }
-        // The server's clock is the monotonic one, as the pipeline's is, and lags by up to two
-        // milliseconds.
-        // The picture is from between the request and now, whatever that clock says.
         let at = match (source.base_time(), asked, source.current_running_time()) {
             (Some(base), Some(asked), Some(now)) => {
-                Some(time.saturating_sub(base).max(asked).min(now))
+                let time = last_time(time, base + now);
+                // The server's clock counts whole milliseconds, so it can be behind the request.
+                Some(time.saturating_sub(base).max(asked))
             }
             _ => None,
         };
@@ -665,6 +662,16 @@ fn fixed(number: f64) -> i32 {
     (number * 65_536.0).round() as i32
 }
 
+/// The last time up to `now` at which the X server's clock said `milliseconds`.
+///
+/// It is the monotonic clock, as the pipeline's is, but a server starts with only its lowest 32
+/// bits, which begin again every 49.7 days.
+fn last_time(milliseconds: u32, now: gst::ClockTime) -> gst::ClockTime {
+    let now = now.mseconds();
+    let ago = now.wrapping_sub(u64::from(milliseconds)) % (1 << 32);
+    gst::ClockTime::from_mseconds(now.saturating_sub(ago))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -711,6 +718,18 @@ mod tests {
         assert_eq!(color, [127, 127, 255, 255]);
         let (at_the_corner, _) = drawn(100, 0);
         assert_eq!(at_the_corner, [(0, 0)]);
+    }
+
+    /// A server that starts after 60 days tells a time of 10 days, and begins again at 0 later.
+    #[test]
+    fn the_servers_time_is_right_at_any_uptime() {
+        let day = gst::ClockTime::from_seconds(24 * 60 * 60);
+        let wrap = gst::ClockTime::from_mseconds(1 << 32);
+        for now in [day, 60 * day, wrap + 3 * gst::ClockTime::MSECOND] {
+            let copied = now - 16 * gst::ClockTime::MSECOND;
+            let [.., a, b, c, d] = copied.mseconds().to_be_bytes();
+            assert_eq!(last_time(u32::from_be_bytes([a, b, c, d]), now), copied);
+        }
     }
 }
 
@@ -844,9 +863,11 @@ mod integration_tests {
     }
 
     /// A picture has the time at which the X server copied the screen, however long the request for
-    /// it waited there.
+    /// it waited there and however late the answer is read.
     #[test]
     fn a_picture_has_the_time_of_its_copy() -> eyre::Result<()> {
+        const WAIT: Duration = Duration::from_millis(300);
+
         gst::init()?;
         let (_unchanged, changes) = watch::channel(0);
         let area = Rect {
@@ -870,18 +891,18 @@ mod integration_tests {
         let asked = source.current_running_time();
         let [copy, _] = &reader.copies;
         let waiting = reader.ask(asked, copy)?;
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(WAIT);
         let released = source.current_running_time();
         holder.ungrab_server()?.check()?;
+        std::thread::sleep(WAIT);
         let taken = reader.take(waiting, &source)?;
         pipeline.set_state(gst::State::Null)?;
 
         let (Some(released), Some(at)) = (released, taken.at) else {
             eyre::bail!("the pipeline does not play");
         };
-        // The X server's clock lags by up to two milliseconds.
         assert!(
-            at + 5 * gst::ClockTime::MSECOND >= released,
+            Duration::from(at).abs_diff(released.into()) < WAIT / 3,
             "copied at {at}, asked at {asked:?} and served from {released}"
         );
         Ok(())

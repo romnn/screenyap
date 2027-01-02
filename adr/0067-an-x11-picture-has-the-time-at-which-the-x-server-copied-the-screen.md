@@ -7,18 +7,16 @@
 A picture had the time at which the X server was asked for it.
 A busy X server serves the request later, and the picture shows the screen of that moment: it is ahead of its time by as long as the request waited.
 In one CI run nearly every picture of a smooth video was two frames ahead ([#167](https://github.com/romnn/screenyap/issues/167)).
-With requests that wait 15 ms, 3 of 5 recordings on a virtual desktop were like that.
 
 ## Decision
 
-- Each request for a picture also asks for the X server's time, right before the copy of the screen.
-  The server takes the requests of a connection in order, so that is when it copies the screen, and it costs no further round trip.
-- The time comes from the `SERVERTIME` counter of the SYNC extension.
-  Xorg and Xvfb count it on the monotonic clock in milliseconds, which is also the clock of the pipeline and of overlay events.
-- It is kept between the time at which the picture was asked for and the time at which it was there, so a server with another clock can put a picture no further off than that.
-- With its exact time, a picture in a cut is left out where those of every other source are, at the gate of the pipeline.
+- Each request for a picture also asks for the X server's time, right before the copy of the screen, and that is the picture's time.
+  The server takes the requests of a connection in order, and it costs no further round trip.
+- The time comes from the `SERVERTIME` counter of the SYNC extension, which counts the milliseconds of the monotonic clock, as the pipeline and overlay events do.
+  Only its lowest 32 bits count: a server that starts after 49.7 days of uptime does not know the others.
+- A picture in a cut is left out where those of every other source are, at the gate of the pipeline.
 
 ## Consequences
 
-A picture's time can lag by up to two milliseconds, as the server counts whole ones and may read a coarser clock.
+A picture's time is a few milliseconds early at most, as the server counts whole ones and may do something else between the two requests.
 The X server must offer the SYNC extension too, as Xorg and Xvfb do.
