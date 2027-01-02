@@ -5,7 +5,6 @@
 - **On Linux, a disk that hangs for some seconds no longer costs a recording pictures.** Up to 500 MB of finished video wait for it in memory.
 - **In X11 sessions on NVIDIA, recordings no longer flash a wrong picture of the desktop,** such as the lower windows without the upper ones.
 - **In X11 sessions on a busy computer, the picture of a recording keeps in step with its sound and drawings.** It could be ahead by as long as the desktop took to answer.
-||||||| parent of e451962 (feat(overlay): show the recording pill on macOS, and only to the user)
 - **On macOS, a recording pill with the elapsed time shows at the bottom of what is recorded,** as on Linux, but only on your screen: the video is without it.
 - **On Wayland, screenyap logs when the desktop may ask again to share a monitor.** The README says how Sway can remember your choice.
 
