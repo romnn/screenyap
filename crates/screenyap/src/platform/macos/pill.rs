@@ -15,6 +15,7 @@ use objc2_app_kit::{
 };
 use objc2_core_graphics::CGWindowID;
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2_quartz_core::CATransaction;
 
 use super::displays;
 use super::overlay::make_panel;
@@ -84,6 +85,8 @@ pub fn prepare(main: MainThreadMarker, recorded: Rect) -> Option<CGWindowID> {
     pill.panel
         .setFrame_display(displays::to_appkit(bounds), true);
     pill.panel.orderFrontRegardless();
+    // The panel is in the list of windows the capture asks for next only once macOS has this.
+    CATransaction::flush();
     let window = pill.window;
     PILL.set(Some(pill));
     Some(window)

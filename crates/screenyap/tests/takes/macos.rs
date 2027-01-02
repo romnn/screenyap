@@ -75,9 +75,6 @@ impl Desktop {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             run(Command::new("screencapture").arg("-x").arg(&screen))?;
-            let kept = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/pill");
-            std::fs::create_dir_all(&kept)?;
-            std::fs::copy(&screen, kept.join(format!("{}.png", std::process::id())))?;
             if Frame::read(ffmpeg().arg("-i").arg(&screen))?.has_pill(bottom) {
                 return Ok(());
             }
