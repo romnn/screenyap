@@ -60,7 +60,7 @@ The binary's crate is `crates/screenyap`; each module owns one part of the workf
 | Module | Owns |
 | --- | --- |
 | `keys/` | the key model, chord parsing (`chord.rs`), and the tracker that turns key events into actions (`tracker.rs`) |
-| `drawing/` | tools, shapes and the ink style; `stroke.rs` is a stroke's geometry and what a finished drawing reports, shared by the overlays |
+| `drawing/` | tools, shapes and the ink style; `stroke.rs` is a stroke's geometry and what a finished drawing reports, shared by the overlays; `pill.rs` is the recording pill's measures, colors and time, shared by those written in Rust |
 | `geometry.rs`, `video.rs`, `clock.rs` | desktop coordinates; video frames, sizes and the desktop-to-video mapping; the monotonic clock events and frames share |
 | `recording/` | one take, from start to delivery; `stills.rs` finds and saves each drawing's still, `strips.rs` the frame strip around it, `workplace.rs` where takes are made and how a finished one reaches the user's folder, and `room.rs` what all of it leaves free on the disk |
 | `arec/` | the AREC document |
@@ -76,7 +76,7 @@ The binary's crate is `crates/screenyap`; each module owns one part of the workf
 | `platform/linux/wayland/` | the overlay on compositors with the layer shell: its API, connection and clipboard (`mod.rs`), pointer and modes (`state.rs`), and one monitor's surface and painting (`monitor.rs`) |
 | `platform/linux/x11/` | the X11 overlay: its API (`mod.rs`), X resources (`setup.rs`), pointer and modes (`state.rs`), the presses the X server hands over (`chords.rs`), the clicks it delivers to the apps (`clicks.rs`), painting (`paint.rs`), the clipboard (`clipboard.rs`), and what the X server says about the desktop (`desktop.rs`) |
 | `platform/linux/gnome_shell/` | the optional GNOME Shell extension: the D-Bus client (`mod.rs`), installing it (`install.rs`), and its JavaScript (`extension/`) |
-| `platform/macos/` | AppKit on the main thread (`app.rs`), the event tap (`input.rs`), the overlay panel (`overlay.rs`), ScreenCaptureKit into `AVAssetWriter` (`capture.rs`), frames read back from a finished video (`frames.rs`), the host clock (`clock.rs`), displays (`displays.rs`), the focused window (`window.rs`), and the clipboard and notifications (`system.rs`) |
+| `platform/macos/` | AppKit on the main thread (`app.rs`), the event tap (`input.rs`), the overlay panel (`overlay.rs`), the recording pill's (`pill.rs`), ScreenCaptureKit into `AVAssetWriter` (`capture.rs`), frames read back from a finished video (`frames.rs`), the host clock (`clock.rs`), displays (`displays.rs`), the focused window (`window.rs`), and the clipboard and notifications (`system.rs`) |
 
 ## Platform code
 

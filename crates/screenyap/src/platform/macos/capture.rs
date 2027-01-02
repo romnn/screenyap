@@ -33,6 +33,7 @@ use objc2_core_audio_types::kAudioFormatMPEG4AAC;
 use objc2_core_foundation::{
     CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize, Type,
 };
+use objc2_core_graphics::CGWindowID;
 use objc2_core_media::{
     CMBlockBuffer, CMClock, CMSampleBuffer, CMSampleTimingInfo, CMTime, kCMTimeInvalid,
 };
@@ -46,13 +47,13 @@ use objc2_foundation::{
 };
 use objc2_screen_capture_kit::{
     SCContentFilter, SCDisplay, SCFrameStatus, SCShareableContent, SCStream, SCStreamConfiguration,
-    SCStreamDelegate, SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType,
+    SCStreamDelegate, SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 use parking_lot::Mutex;
 use tokio::sync::{oneshot, watch};
 
-use super::clock;
 use super::displays::{self, Display};
+use super::{app, clock, pill};
 use crate::clock::MonotonicTime;
 use crate::geometry::{Point, Rect};
 use crate::platform::placement::{Placement, place_on_monitors};
@@ -149,7 +150,14 @@ impl Capture {
             video,
         };
 
-        let shared = shareable_display(display).await?;
+        let pill = app::on_main(move |main| pill::prepare(main, region)).await?;
+        let shared = shareable_display(display, pill).await?;
+        if pill.is_some() && shared.pill.is_none() {
+            tracing::warn!(
+                "macOS does not list the recording pill, so this recording goes without"
+            );
+            app::on_main(|_| pill::end()).await?;
+        }
         let (frames_sender, frames) = watch::channel(None);
         let (progress_sender, progress) = watch::channel(Progress::Running);
         let recorder = Arc::new(Recorder {
@@ -164,7 +172,7 @@ impl Capture {
             CGPoint::new(region.x - display.bounds.x, region.y - display.bounds.y),
             CGSize::new(region.width, region.height),
         );
-        let stream = match open_stream(&shared.0, source, video, &queue, &recorder) {
+        let stream = match open_stream(&shared, source, video, &queue, &recorder) {
             Ok(stream) => stream,
             Err(err) => {
                 discard(&queue, &recorder).await;
@@ -926,13 +934,17 @@ unsafe impl Send for Stream {}
 #[expect(unsafe_code, reason = "ScreenCaptureKit objects carry no Sync marker")]
 unsafe impl Sync for Stream {}
 
-/// A display ScreenCaptureKit listed, handed from its completion handler to the capture.
-struct SharedDisplay(Retained<SCDisplay>);
+/// What ScreenCaptureKit listed, handed from its completion handler to the capture.
+struct Shared {
+    display: Retained<SCDisplay>,
+    /// The recording pill's window, if macOS lists it.
+    pill: Option<Retained<SCWindow>>,
+}
 
-// SAFETY: a listed display is an immutable description, read only for its ID and to build a
-// content filter.
+// SAFETY: a listed display or window is an immutable description, read only for its ID and to
+// build a content filter.
 #[expect(unsafe_code, reason = "ScreenCaptureKit objects carry no Send marker")]
-unsafe impl Send for SharedDisplay {}
+unsafe impl Send for Shared {}
 
 impl Writing {
     /// Hands the writer the sound that waits, as far as it takes it; says whether it took any.
@@ -1154,20 +1166,23 @@ impl Writing {
     }
 }
 
-/// The ScreenCaptureKit display for `display`.
-async fn shareable_display(display: Display) -> eyre::Result<SharedDisplay> {
-    request_display(display)
+/// What ScreenCaptureKit lists for `display` and the recording pill's window.
+async fn shareable_display(display: Display, pill: Option<CGWindowID>) -> eyre::Result<Shared> {
+    request_display(display, pill)
         .await
         .map_err(|_| eyre::eyre!("the displays were never listed by ScreenCaptureKit"))?
 }
 
-/// Asks ScreenCaptureKit for the display `display`; the handler, which may not cross threads,
-/// lives only for the call.
+/// Asks ScreenCaptureKit for the display `display` and the window `pill`; the handler, which may
+/// not cross threads, lives only for the call.
 #[expect(
     unsafe_code,
     reason = "listing shareable content is an FFI call objc2 marks unsafe"
 )]
-fn request_display(display: Display) -> oneshot::Receiver<eyre::Result<SharedDisplay>> {
+fn request_display(
+    display: Display,
+    pill: Option<CGWindowID>,
+) -> oneshot::Receiver<eyre::Result<Shared>> {
     let (answer, reply) = oneshot::channel();
     let answer = Mutex::new(Some(answer));
     let handler = RcBlock::new(
@@ -1176,11 +1191,16 @@ fn request_display(display: Display) -> oneshot::Receiver<eyre::Result<SharedDis
             // to keep past the call.
             let (content, error) = unsafe { (Retained::retain(content), Retained::retain(error)) };
             let found = match content {
-                // SAFETY: reading a display's ID has no preconditions.
+                // SAFETY: reading the ID of a display or a window has no preconditions.
                 Some(content) => unsafe { content.displays() }
                     .iter()
                     .find(|candidate| unsafe { candidate.displayID() } == display.id)
-                    .map(SharedDisplay)
+                    .map(|display| Shared {
+                        display,
+                        pill: unsafe { content.windows() }
+                            .iter()
+                            .find(|candidate| Some(unsafe { candidate.windowID() }) == pill),
+                    })
                     .ok_or_else(|| eyre::eyre!("the display to record is not shareable")),
                 None => Err(eyre::eyre!(
                     "macOS refused to share the screen: {}; allow screenyap under System Settings > \
@@ -1200,14 +1220,14 @@ fn request_display(display: Display) -> oneshot::Receiver<eyre::Result<SharedDis
     reply
 }
 
-/// Creates the stream of `source`, in points of `display`, scaled to `video`, with the screen
+/// Creates the stream of `source`, in points of the display, scaled to `video`, with the screen
 /// and the microphone delivered to `recorder` on `queue`.
 #[expect(
     unsafe_code,
     reason = "configuring and creating a stream are FFI calls objc2 marks unsafe"
 )]
 fn open_stream(
-    display: &SCDisplay,
+    shared: &Shared,
     source: CGRect,
     video: VideoSize,
     queue: &DispatchQueue,
@@ -1219,8 +1239,8 @@ fn open_stream(
     let stream = unsafe {
         let filter = SCContentFilter::initWithDisplay_excludingWindows(
             SCContentFilter::alloc(),
-            display,
-            &NSArray::new(),
+            &shared.display,
+            &NSArray::from_retained_slice(shared.pill.as_slice()),
         );
         let config = SCStreamConfiguration::new();
         config.setSourceRect(source);

@@ -1,6 +1,6 @@
 # 22. A recording pill shows the elapsed time
 
-**Status:** accepted · **Date:** 2026-12-05 · **Amends:** the feedback in [ADR 1](0001-record-talk-and-draw-feedback-into-one-folder-for-agents.md)
+**Status:** accepted; amended for macOS by [ADR 68](0068-macos-leaves-the-recording-pill-out-of-the-video.md) · **Date:** 2026-12-05 · **Amends:** the feedback in [ADR 1](0001-record-talk-and-draw-feedback-into-one-folder-for-agents.md)
 
 ## Context
 

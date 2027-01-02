@@ -27,6 +27,8 @@ let window = NSWindow(
     contentRect: NSScreen.main!.frame, styleMask: .borderless, backing: .buffered, defer: false)
 window.contentView = Squares()
 window.orderFrontRegardless()
+// The Dock would lie above the window, with colors of its own.
+app.presentationOptions = .hideDock
 
 // The app in front has no focused window, since a window without a title takes no focus, so
 // screenyap's window key asks for an area.

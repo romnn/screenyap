@@ -24,6 +24,9 @@ pub const RELEASED: &str = "(left), state: 0 (released)";
 /// Wayland.
 pub const LISTS_CLICKS: bool = false;
 
+/// Whether the video shows the recording pill.
+pub const RECORDS_PILL: bool = true;
+
 /// How long the microphone hears a [`beep`], which `scripts/headless-desktop.sh` makes.
 pub const BEEP: Duration = Duration::from_millis(200);
 
